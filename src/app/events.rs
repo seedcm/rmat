@@ -89,65 +89,10 @@ impl App {
                 }
             }
             AppEvent::LocalDone { seq, session_id, assistant_id, result } => {
-                if seq != self.local_seq || session_id != self.local_session.id {
-                    return;
-                }
-                self.local_generating = false;
-                self.local_task = None;
-                let mut error_toast: Option<String> = None;
-                let mut new_tps: Option<f64> = None;
-                if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
-                    msg.pending = false;
-                    match result {
-                        Ok(outcome) => {
-                            let secs = outcome.elapsed_ms as f64 / 1000.0;
-                            let tps = outcome
-                                .usage
-                                .completion_tokens
-                                .map(|c| if secs > 0.0 { c as f64 / secs } else { 0.0 })
-                                .filter(|v| *v > 0.0);
-                            let total = outcome.usage.total_tokens.or_else(|| {
-                                match (outcome.usage.prompt_tokens, outcome.usage.completion_tokens) {
-                                    (Some(p), Some(c)) => Some(p + c),
-                                    _ => None,
-                                }
-                            });
-                            msg.stats = Some(MessageStats {
-                                prompt_tokens: outcome.usage.prompt_tokens,
-                                completion_tokens: outcome.usage.completion_tokens,
-                                total_tokens: total,
-                                cache_read_tokens: None,
-                                cache_write_tokens: None,
-                                tok_per_sec: tps,
-                                elapsed_ms: Some(outcome.elapsed_ms),
-                            });
-                            if msg.content.trim().is_empty()
-                                && msg.reasoning.as_deref().unwrap_or("").trim().is_empty()
-                            {
-                                msg.content = "（模型没有返回内容）".to_string();
-                            }
-                            msg.error = None;
-                            new_tps = tps;
-                        }
-                        Err(err) => {
-                            msg.error = Some(err.clone());
-                            error_toast = Some(err);
-                        }
-                    }
-                }
-                if let Some(tps) = new_tps {
-                    self.last_tps = Some(tps);
-                }
-                if let Some(err) = error_toast {
-                    self.toast(ToastLevel::Error, format!("模型请求失败：{err}"));
-                }
-                // 思考完成后自动折叠（若生成期间被历史对话选择临时展开，也在此收回）。
-                self.expanded_thinking.remove(&assistant_id);
-                let submitted = self.active_request_submitted_at.take();
-                let _ = record_request_elapsed(&mut self.local_session.messages, submitted, now_millis());
-                self.local_session.touch();
-                self.save_local_session();
-                self.on_request_finished();
+                self.handle_local_done(seq, session_id, assistant_id, result);
+            }
+            AppEvent::LocalToolDone { seq, call_id, output, is_error } => {
+                self.finish_local_tool_command(seq, call_id, output, is_error);
             }
             AppEvent::DshConnected {
                 seq,

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{now_millis, resolve_project_path, write_private_atomic};
+use crate::config::{now_millis, real_project_path, resolve_project_path, write_private_atomic};
 use crate::model::{Message, Role, title_for_messages};
 use crate::util::collapse_ws;
 
@@ -183,11 +183,12 @@ impl SessionStore {
         if root.as_os_str().is_empty() {
             return;
         }
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut projects = self.known_projects();
-        if projects.iter().any(|p| p == root) {
+        if projects.iter().any(|p| p == &root) {
             return;
         }
-        projects.push(root.to_path_buf());
+        projects.push(root);
         let list: Vec<String> = projects.iter().map(|p| p.to_string_lossy().to_string()).collect();
         if let Ok(text) = serde_json::to_string_pretty(&list) {
             let _ = write_private_atomic(&self.registry_file, text.as_bytes(), 0o600);
@@ -196,16 +197,20 @@ impl SessionStore {
 
     /// 登记项目地址（供后续按项目检索会话；不创建目录）。
     pub fn register_project(&self, project_path: &str) {
-        if let Some(root) = resolve_project_path(project_path) {
-            self.remember_project(&root);
+        if let Ok(real) = real_project_path(project_path, false)
+            && !real.is_empty()
+        {
+            self.remember_project(Path::new(&real));
         }
     }
 
     /// 严格按用户设置的项目地址创建项目目录及其 .mt/sessions。
     pub fn ensure_project(&self, project_path: &str) -> Result<()> {
-        let Some(root) = resolve_project_path(project_path) else {
+        let real = real_project_path(project_path, true).map_err(|e| anyhow::anyhow!(e))?;
+        if real.is_empty() {
             return Ok(());
-        };
+        }
+        let root = PathBuf::from(&real);
         let dir = Self::project_sessions_dir(&root);
         fs::create_dir_all(&dir)
             .with_context(|| format!("创建项目目录失败：{}（请检查项目地址是否可写）", dir.display()))?;
@@ -219,7 +224,10 @@ impl SessionStore {
 
     fn target_dir(&self, session: &Session) -> PathBuf {
         resolve_project_path(&session.project_path)
-            .map(|root| Self::project_sessions_dir(&root))
+            .map(|root| {
+                let root = fs::canonicalize(&root).unwrap_or(root);
+                Self::project_sessions_dir(&root)
+            })
             .unwrap_or_else(|| self.dir.clone())
     }
 
@@ -241,6 +249,11 @@ impl SessionStore {
                     .with_context(|| format!("解析会话失败：{}", path.display()))?;
                 if session.id.is_empty() {
                     session.id = id.to_string();
+                }
+                if !session.project_path.trim().is_empty()
+                    && let Ok(real) = real_project_path(&session.project_path, false)
+                {
+                    session.project_path = real;
                 }
                 Ok(Some(session))
             }

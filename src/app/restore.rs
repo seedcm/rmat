@@ -1,5 +1,6 @@
 //! 启动自动恢复与退出状态持久化。
 
+use super::project::normalize_project_path;
 use super::*;
 
 pub(crate) struct RestorePlan {
@@ -53,8 +54,11 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
     };
     let ws_local_id =
         ws.as_ref().map(|w| w.local_session_id.trim()).filter(|s| !s.is_empty()).map(ToString::to_string);
-    let ws_local_project =
-        ws.as_ref().map(|w| w.local_project_path.trim()).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let ws_local_project = ws
+        .as_ref()
+        .map(|w| w.local_project_path.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| real_project_path(s, false).unwrap_or_else(|_| normalize_project_path(s)));
 
     let mut local_session: Option<Session> = None;
     if let Some(id) = &ws_local_id {
@@ -86,6 +90,12 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
     {
         local_session.project_path = project.clone();
     }
+    if !local_session.project_path.trim().is_empty() {
+        match real_project_path(&local_session.project_path, true) {
+            Ok(real) => local_session.project_path = real,
+            Err(_) => local_session.project_path = normalize_project_path(&local_session.project_path),
+        }
+    }
     let restored_from_store = local_session.has_conversation();
 
     let mut selected_local_model = None;
@@ -110,8 +120,14 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
         .as_ref()
         .map(|w| w.dsh_project_path.trim())
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| initial_dsh_project(config));
+        .map(|s| real_project_path(s, false).unwrap_or_else(|_| normalize_project_path(s)))
+        .unwrap_or_else(|| normalize_project_path(&initial_dsh_project(config)));
+    if !dsh_project_path.is_empty() {
+        match real_project_path(&dsh_project_path, true) {
+            Ok(real) => dsh_project_path = real,
+            Err(_) => dsh_project_path = normalize_project_path(&dsh_project_path),
+        }
+    }
     let mut dsh_title =
         ws.as_ref().map(|w| w.dsh_title.trim()).filter(|s| !s.is_empty()).map(ToString::to_string);
     let mut dsh_messages: Vec<Message> = Vec::new();
@@ -129,7 +145,8 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
                 dsh_title = Some(cached.title);
             }
             if !cached.project_path.trim().is_empty() {
-                dsh_project_path = cached.project_path;
+                dsh_project_path = real_project_path(&cached.project_path, false)
+                    .unwrap_or_else(|_| normalize_project_path(&cached.project_path));
             }
         }
     }

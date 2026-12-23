@@ -2,13 +2,10 @@
 
 use super::*;
 
-/// 规整用户输入的项目路径：去空白/换行，去掉非根路径末尾的斜杠。
+/// 规整用户输入的项目路径：展开 ~ 与相对当前目录，词法折叠 ./..，
+/// 解析真实绝对路径（含软链接），去掉首尾空白、引号与末尾斜杠。
 pub fn normalize_project_path(raw: &str) -> String {
-    let mut path: String = raw.replace(['\r', '\n'], " ").trim().to_string();
-    while path.len() > 1 && path.ends_with('/') {
-        path.pop();
-    }
-    path
+    real_project_path(raw, false).unwrap_or_default()
 }
 
 impl App {
@@ -30,7 +27,15 @@ impl App {
     /// - DSH 已有会话的远端工作目录创建后不可变；切换项目地址时保留旧会话历史并切换到新的
     ///   项目地址，下一次发送会在新项目地址创建新的 DSH 会话；运行中禁止切换。
     pub fn set_current_project_path(&mut self, raw: &str) {
-        let path = normalize_project_path(raw);
+        // 存储与展示系统真实绝对路径（展开 ~/相对路径、折叠 ..、解析软链接），
+        // 保证界面显示的路径与硬盘上的实际目录完全一致。
+        let path = match real_project_path(raw, true) {
+            Ok(path) => path,
+            Err(e) => {
+                self.toast(ToastLevel::Error, format!("项目地址不可用：{e}"));
+                return;
+            }
+        };
         if !path.is_empty()
             && let Err(e) = self.store.ensure_project(&path)
         {
@@ -43,7 +48,8 @@ impl App {
                     self.toast(ToastLevel::Warn, "DSH 正在运行或载入会话：请等待完成/取消后再修改项目地址");
                     return;
                 }
-                let old_path = normalize_project_path(&self.dsh_project_path);
+                let old_path = real_project_path(&self.dsh_project_path, false)
+                    .unwrap_or_else(|_| normalize_project_path(&self.dsh_project_path));
                 if path == old_path {
                     self.toast(
                         ToastLevel::Info,

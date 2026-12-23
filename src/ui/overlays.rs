@@ -217,7 +217,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "F6", "在线 DSH 连接面板（未登录时打开登录表单）", p);
     help_pair(&mut lines, "F7", "模型参数设置（自动按硬件推荐 / 手动调整 / A 重新自动检测）", p);
     help_pair(&mut lines, "F8", "用量与余额：本会话 token、历史累计与在线模型余额", p);
-    help_pair(&mut lines, "F9 或 /permissions", "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围", p);
+    help_pair(
+        &mut lines,
+        "F9 或 /permissions",
+        "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围（同时约束本地模型写入/命令工具）",
+        p,
+    );
     help_pair(&mut lines, "F10 或 /queue", "排队请求管理：查看全文、编辑、排序、删除、暂停/恢复", p);
     help_pair(&mut lines, "Ctrl+B / O / L / P", "侧栏 / 思考过程窗格 / 重绘屏幕 / 命令菜单", p);
 
@@ -277,7 +282,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• DSH 权限预设来自主机 permissionPresets/catalog（通常含 read-only 只读、workspace-write 工作区可写、danger-full-access 完全访问），写入当前会话并强制应用到每次 DSH 发送/新会话。",
         "• 审批方式：ask=每次弹窗确认；auto_allow=自动批准（仍受工具类别限制）；auto_deny=自动拒绝。工具类别开关：写入/命令/网络/其他，关闭后对应审批自动拒绝；读取始终允许。",
         "• 工作区范围（Enter 编辑）作为新 DSH 会话的 cwd，限制模型可见的工作目录；留空使用 DSH 服务端默认。",
-        "• 本地 Strata 与自定义模型提供方目前只做纯对话，不执行文件/命令工具；权限配置全局保存，在对在线 DSH 会话生效。",
+        "• 本地 Strata 与自定义模型提供方也可调用本地工具：list_dir/read_file 自动允许，write_file/edit_file 受写入开关约束，run_command 受命令开关约束；审批策略 ask 时写入/修改/执行命令前弹出「本地模型工具审批」，auto_allow 自动批准、auto_deny 自动拒绝。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -314,7 +319,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• Alt+H（或 /rounds）打开「历史对话」选择器：列出当前会话每轮需求及其思考项数量与节选；选择后自动展开该需求的全部思考项，滚动到最开始的思考项并整行高亮显示，方便回看对应需求的思考过程。",
         "• 从 F3 历史记录打开历史会话（本地、DSH 缓存或在线 DSH）时，也会自动定位并展开/高亮该会话最开始的思考项；窄屏合并模式同样遵循折叠规则（可用 Alt+T / Alt+H 展开）。",
         "• 思考过程窗格下方新增「模型调用工具」区域：显示当前会话所有工具调用的名称、状态（执行中 / 等待审批 / 已完成 / 失败 / 未完成）、进度条与百分比、耗时，以及参数摘要与结果/错误摘要（过长省略）；有工具进行中时边框和状态会实时动画。",
-        "• DSH 的 tool/call 与 tool/result 事件会还原工具调用的开始/结束时间、状态与输出摘要；旧缓存或本地模型没有工具调用时显示「暂无工具调用」。",
+        "• DSH 的 tool/call 与 tool/result 事件以及本地模型 OpenAI tool_calls 都会还原工具调用的名称、参数、状态、耗时与输出摘要；没有工具调用时显示「暂无工具调用」。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -347,6 +352,17 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
+    help_section(&mut lines, "本地模型工具调用与权限", p);
+    for text in [
+        "• 本地 Strata 与自定义 OpenAI 兼容模型（交互式 TUI 对话）会收到 5 个工具：list_dir、read_file、write_file、edit_file、run_command，以及当前项目真实绝对路径的系统提示；模型创建项目/文件时必须调用工具真正写入磁盘，不能只在回复里输出代码。",
+        "• 权限：读取/列目录自动允许；写入/修改文件（Write）与执行命令（Exec）按 F9 的审批策略与工具类别开关执行——ask 弹窗「本地模型工具审批」，auto_allow 自动批准，auto_deny 自动拒绝，类别关闭则自动拒绝并作为错误结果回传模型。确认框支持 确认 / 拒绝 / 补充要求后重试（补充要求作为工具错误结果直接回传模型调整重试，无需重新排队）。",
+        "• 安全范围：本地文件工具严格限制在当前项目真实目录内（词法 .. 与软链接逃逸均会被拒绝）；run_command 在当前项目真实目录以系统 shell 一次性执行，确认后命令拥有当前用户的系统权限。所有工具调用、参数、耗时与结果显示在「模型调用工具」面板并随会话保存；最多 16 轮工具调用，单次命令输出截断到 20000 字符；不支持 tools 字段的提供方会自动回退为纯对话。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
     help_section(&mut lines, "系统命令行窗口", p);
     for text in [
         "• 位置与尺寸：系统命令行窗口位于输入框右侧、模型调用工具窗格正下方，宽度与模型调用工具窗口一致；默认高度与左侧输入框对齐（底部对齐）。当焦点移到该窗口（Shift+←/→ 或 Esc 返回前）时，窗口向上延伸至占满右侧主面板可用高度（不超过主面板高度），宽度保持不变；焦点离开后恢复默认高度。",
@@ -360,7 +376,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "项目地址与项目会话", p);
     for text in [
-        "• /project [项目路径]：不带参数打开项目选择器；带路径直接设置当前会话的项目地址（自动去除首尾空白与末尾 /），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中。",
+        "• /project [项目路径]：不带参数打开项目选择器；带路径设置当前会话项目地址（展开 ~/相对路径、折叠 ./..、解析软链接，立即创建并保存/显示系统真实绝对路径），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中；本地模型工具、系统命令行与会话存储都使用同一真实路径。",
         "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，显示会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；R 刷新；Esc 关闭。",
         "• 历史记录（F3）：每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除筛选显示全部会话与新建入口。",
         "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.mt/sessions 与 <项目>/.mt/exports）；切换项目会把会话文件迁移到新项目目录。",
@@ -2091,7 +2107,7 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
         Style::default().fg(if app.backend == BackendKind::Dsh { p.green } else { p.muted }).bg(p.panel),
     )));
     for line in wrap_line(
-        "生效方式：DSH 权限预设通过主机 /permission 命令写入当前会话，并在每次发送/新建时按本配置强制应用；本地 Strata 与自定义提供方目前只做纯对话，不执行工具。",
+        "生效方式：DSH 权限预设通过主机 /permission 命令写入当前会话，并在每次发送/新建时按本配置强制应用。本地 Strata 与自定义提供方的本地工具（写入/修改文件与执行命令）同样遵循本面板的审批策略与工具类别开关，并在执行前弹窗请求授权；读取/列目录始终允许。",
         width,
     ) {
         lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -2349,7 +2365,19 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
     let Some(front) = app.approval_queue.front().cloned() else {
         return;
     };
-    let modal = draw_modal(frame, p, 102, 28, "需要你的确认 · DSH 工具审批", p.accent2);
+    let is_local = front.local_call_id.is_some();
+    let modal = draw_modal(
+        frame,
+        p,
+        102,
+        28,
+        if is_local {
+            "需要你的确认 · 本地模型工具审批"
+        } else {
+            "需要你的确认 · DSH 工具审批"
+        },
+        p.accent2,
+    );
     let inner = modal.inner;
     if inner.height < 6 || inner.width < 30 {
         return;
@@ -2382,6 +2410,14 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
                 " 会话 / Agent：{}  ·  clientId {}",
                 truncate_display(&front.agent_id, 42),
                 truncate_display(&front.client_id, 22)
+            ),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else if is_local {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " 本地模型 · 项目真实路径：{}",
+                truncate_display(&app.current_project_path(), width.saturating_sub(14))
             ),
             Style::default().fg(p.muted).bg(p.panel),
         )));
@@ -2424,7 +2460,14 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
         let options: [(&str, &str); 3] = [
             ("确认（允许本次操作）", "只允许这一次：模型继续执行当前工具调用"),
             ("拒绝（不允许本次操作）", "模型收到拒绝，可能调整方案或结束本轮"),
-            ("补充要求后重试…", "拒绝当前操作，填写补充要求并置于队列最前；本轮结束后自动重试"),
+            (
+                "补充要求后重试…",
+                if is_local {
+                    "拒绝当前工具并把补充要求回传给模型，由模型调整后重试（无需排队）"
+                } else {
+                    "拒绝当前操作，填写补充要求并置于队列最前；本轮结束后自动重试"
+                },
+            ),
         ];
         for (idx, (label, desc)) in options.iter().enumerate() {
             let selected = idx == app.confirm_selected;
@@ -2451,7 +2494,11 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
         }
     } else {
         lines.push(Line::from(Span::styled(
-            " 补充要求（将拒绝当前操作，并在当前回合结束后优先重试）：",
+            if is_local {
+                " 补充要求（将拒绝当前工具调用并回传给本地模型调整后重试）："
+            } else {
+                " 补充要求（将拒绝当前操作，并在当前回合结束后优先重试）："
+            },
             Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
         )));
         let text = editor_with_cursor(&app.confirm_editor);

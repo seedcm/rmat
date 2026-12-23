@@ -298,14 +298,24 @@ impl App {
     }
 
     pub(crate) fn clear_pending_approvals(&mut self) -> bool {
-        let had = !self.approval_queue.is_empty() || self.overlay == Some(OverlayKind::Confirm);
-        self.approval_queue.clear();
-        self.confirm_mode = ConfirmMode::Menu;
-        self.confirm_editor.clear();
-        if self.overlay == Some(OverlayKind::Confirm) {
-            self.overlay = None;
+        // 仅清理 DSH 审批；本地模型工具审批由本地工具状态机自行清理/拒绝。
+        let had_dsh = self.approval_queue.iter().any(|a| a.local_call_id.is_none());
+        let had_overlay = self.overlay == Some(OverlayKind::Confirm);
+        self.approval_queue.retain(|a| a.local_call_id.is_some());
+        if had_dsh {
+            self.confirm_mode = ConfirmMode::Menu;
+            self.confirm_editor.clear();
         }
-        had
+        if had_overlay {
+            if self.approval_queue.is_empty() {
+                self.overlay = None;
+                self.confirm_mode = ConfirmMode::Menu;
+                self.confirm_editor.clear();
+            } else {
+                self.show_next_approval();
+            }
+        }
+        had_dsh || (had_overlay && self.approval_queue.is_empty())
     }
 
     pub(crate) fn show_next_approval(&mut self) {
@@ -411,6 +421,7 @@ impl App {
             display_reason,
             request_excerpt,
             category,
+            local_call_id: None,
         });
         self.show_next_approval();
     }
@@ -463,6 +474,11 @@ impl App {
             self.show_next_approval();
             return;
         };
+        if let Some(call_id) = front.local_call_id.clone() {
+            self.resolve_local_approval(&call_id, allow, None);
+            self.show_next_approval();
+            return;
+        }
         self.spawn_approval_decision(
             &front.client_id,
             &front.event_id,
@@ -487,6 +503,13 @@ impl App {
             self.show_next_approval();
             return;
         };
+        if let Some(call_id) = front.local_call_id.clone() {
+            // 本地模型：拒绝当前工具调用并把补充要求作为工具结果错误交给模型调整后重试。
+            self.resolve_local_approval(&call_id, false, Some(&supplement));
+            self.show_next_approval();
+            self.toast(ToastLevel::Success, "已拒绝当前工具调用，并把补充要求交给模型调整后重试");
+            return;
+        }
         // 拒绝当前操作，让模型停止等待审批；补充要求插入队列最前，当前回合结束后优先执行。
         self.spawn_approval_decision(
             &front.client_id,

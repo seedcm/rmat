@@ -332,7 +332,9 @@ async fn doctor_extras(config: &Config, http: &Client, strata_base_url: &str) {
         if config.permissions.allow_network { "允许" } else { "禁止" },
         if config.permissions.allow_other { "允许" } else { "禁止" }
     );
-    println!("  说明：权限预设与审批在在线 DSH 会话生效；本地 Strata / 自定义提供方为纯对话，不执行工具。");
+    println!(
+        "  说明：权限预设与审批在在线 DSH 会话生效；本地 Strata / 自定义提供方的本地工具（写入/修改文件与执行命令）同样按审批策略与工具类别开关弹窗请求权限。"
+    );
 
     println!();
     println!("[模型提供方]");

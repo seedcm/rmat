@@ -25,7 +25,8 @@ src/
 │   ├── project.rs      会话项目地址、项目分组与按项目筛选会话
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
 │   ├── restore.rs      启动自动恢复与退出状态持久化
-│   └── terminal.rs     系统命令行状态与 shell 执行
+│   ├── terminal.rs     系统命令行状态与 shell 执行
+│   └── tools.rs        本地模型工具定义、执行、审批与工具回合状态
 ├── permissions.rs 工具类别分类、权限预设展示与范围判断
 ├── dsh_stream.rs  $events WebSocket 客户端、mux 帧与 waterfall 解析
 ├── sysmon.rs      CPU/GPU/显存/内存/磁盘与温度实时采样
@@ -86,7 +87,7 @@ src/
   - `send_dsh`：新会话在创建并选模型后应用预设；已有会话若摘要权限与配置不一致则先应用；应用失败发送 `DshTurnFinished` 错误并中止本次执行（事件处理会把队列暂停）。工作区优先取 `permissions.workspace`，否则 `dsh.default_cwd`。
   - CLI `mt ask --backend dsh` 同样应用工作区与预设。
 - 工具类别：`permissions::classify_tool` 按名称启发式归为 Read / Write / Exec / Network / Other；`category_allowed` 检查开关（Read 恒允许）。`F9` 行 0 预设、行 1 审批策略、行 2–5 类别开关、行 6 工作区（Enter 编辑）。
-- 说明：本地 Strata/自定义提供方为纯对话，不执行工具；权限配置保存在全局供 DSH 使用，界面明确提示。
+- 本地模型工具：`classify_tool` 对 `list_dir/read_file` 归 Read（恒允许且不弹窗），`write_file/edit_file` 归 Write、`run_command` 归 Exec；本地工具在写入/命令前按同一 `app.config.permissions.approval` 与类别开关处理（ask 弹窗、auto_allow 自动批准、auto_deny 自动拒绝），审批弹层复用 `ApprovalQueue` 并以 `local_call_id` 区分 DSH 审批。
 
 ### 5.5 需求队列与自动续跑
 
@@ -183,9 +184,9 @@ src/
 
 - 状态恢复：`Paths::workspace_file()` 指向数据目录 `workspace.json`（0600），`WorkspaceState { backend, local_session_id, local_project_path, dsh_session_id, dsh_project_path, dsh_title, updated_at }`。`app/restore.rs` 的 `build_restore_plan` 在 App::new 中读取状态并优先恢复保存的后台/会话/项目/DSH 缓存；若保存的是自定义提供方，则沿用 `pending_initial_provider` 在探测完成后切换并恢复；若提供方被禁用/不存在则回退。`save_workspace_state` 在 shutdown、保存本地会话/DSH 缓存、切换后端/会话、项目变更、DSH 创建/载入/重命名、离线打开历史等路径写入状态。
 - 退出保存：`shutdown` 中止后台任务、记录当前请求截至退出的耗时（若仍在生成）、保存本地会话/DSH 缓存、输入历史与 `workspace.json`；直接退出后重启可恢复已知消息，DSH 连接后从远端刷新。DSH 从远端重新载入或轮询刷新消息时，`carry_user_request_timing` 按内容/顺序把本地提交时间与总耗时复制回新的用户消息，避免丢失计时；`DshLoaded / DshCancelDone / DshTurnUpdate` 均调用。
-- 项目会话目录：`SessionStore` 新增 `projects.json` 登记表（数据目录）。设置项目地址时 `ensure_project` 创建 `<项目>/.mt/sessions`；`save` 严格写入项目目录（未设置项目则全局 sessions）并清理旧项目/全局副本；`load / list_sessions / delete` 扫描全局 + 所有登记项目目录并按 ID 去重（列表按 updated_at 倒序）；`load_from_project` 支持按状态文件项目地址提示读取；`register_project` 仅登记项目路径。
+- 项目路径与目录：`config::real_project_path` 展开 `~`/相对路径、词法折叠 `./..`、解析软链接并返回系统真实绝对路径；设置时立即创建真实项目目录，界面/会话 JSON/`projects.json`/工作目录/本地工具统一使用该路径。`SessionStore` 的 `projects.json` 登记表记录真实项目根；`ensure_project` 创建 `<项目>/.mt/sessions`；`save` 严格写入项目目录（未设置项目则全局 sessions）并清理旧项目/全局副本；`load / list_sessions / delete` 扫描全局 + 所有登记项目目录并按 ID 去重；`load_from_project` 支持按状态文件项目地址提示读取；`register_project` 登记真实路径。
 - 导出项目约束：`export::resolve_export_path_in_project` 在项目已设置时创建项目根、默认 `<项目>/.mt/exports`、相对路径基于项目根、绝对路径必须落在项目内；`lexical_normalize` + `ensure_export_within_project` 校验词法路径与最近已存在祖先的真实路径（防 ../ 与软链接逃逸）。未设置项目时复用原 `resolve_export_path`。`open_save_overlay / spawn_export` 使用当前会话项目地址。
-- 项目变更：本地会话切换项目时 `save_local_session` 触发 `SessionStore::save` 迁移文件并删除旧副本；DSH 会话切换项目地址时禁止在运行/载入中修改，先 `save_dsh_cache` 保存旧项目缓存，再清空活动会话/dsh_messages，下一发送在新项目路径作为 cwd 创建新 DSH 会话（旧会话保留在历史）。`set_current_project_path` 对非空路径先 `ensure_project`，失败则提示且不改项目。
+- 项目变更：本地会话切换项目时 `save_local_session` 触发 `SessionStore::save` 迁移文件并删除旧副本；DSH 会话切换项目地址时禁止在运行/载入中修改，先 `save_dsh_cache` 保存旧项目缓存，再清空活动会话/dsh_messages，下一发送在新项目真实路径作为 cwd 创建新 DSH 会话（旧会话保留在历史）。`set_current_project_path` 先调用 `real_project_path(raw, true)` 创建真实目录并解析路径（失败则提示且不改项目），再校验 `ensure_project`。
 - UI：`monitor_lines` 末尾新增「当前时间 MM-DD HH:MM:SS」实时行；思考窗格下方工具面板宽度沿用右栏宽度，高度按 `tool_views.len()*2+2` 自适应（空时 4 行），受右栏保留思考窗格最小高度（6 行或半高）约束，超出时内部滚动到最新。
 
 ### 5.17 窗格焦点、滚动、滚动条、内容统计与历史/命令弹层
@@ -202,6 +203,15 @@ src/
 - 执行：焦点在 Terminal 时编辑键/粘贴路由到 `terminal.editor`（不修改主输入框），Enter 调用 `execute_terminal_command`：取命令行、记录 `$ command`、自增 `seq`、`tokio::task::spawn_blocking` 用系统 shell（Unix `sh -c` / Windows `cmd /C`）在 `terminal.cwd` 执行并捕获 stdout/stderr/exit code，发送 `AppEvent::TerminalDone`；事件按 seq 匹配后追加 Output/Error/Info 行（最多 2000 行）与退出码，running=false 并跟随底部。运行时 Enter 提示等待；↑/↓ 通过 `scroll_focused_pane` 滚动终端输出（±3 行）。
 - 布局与尺寸：宽屏（主区 ≥78 列）主区重新布局为左右两列：左列（60%，与执行过程与结果同宽）为执行过程与结果 + 可选排队区 + 输入框；右列（40%，与模型调用工具同宽）为思考过程 + 模型调用工具 + 系统命令行。终端默认高度与左侧输入框高度一致（底部对齐在输入框右侧、模型调用工具下方）；当 `pane_focus == Terminal` 时，`draw_right_column` 用 `Clear` 后在整列右列矩形绘制终端（向上延伸占满右侧主面板内容高度，不超过主面板高度；宽度不变），失焦后恢复默认高度并重新显示思考/工具窗格。窄屏保持原单栏布局不显示独立终端。
 - 渲染：`draw_terminal_pane` 绘制圆角边框（聚焦 accent2/带 ▶、失焦 border）、标题「系统命令行 · cwd（运行中 spinner）」、上方可滚动输出（按 `TerminalLineKind` 着色并折行）、底部固定输入行（`$ ` + 编辑文本，聚焦时显示 ▌ 光标）；焦点在输入框时才显示主输入框光标。
+
+### 5.19 本地模型工具调用与真实项目路径
+
+- 项目路径真实化：`config::real_project_path(raw, create)` 展开 `~`/相对路径、用 `normalize_path_lexically` 折叠 `.`/`..`，按需 `create_dir_all` 并 `canonicalize` 解析软链接，返回系统真实绝对路径；`App::set_current_project_path` 以 create=true 调用并保存/显示真实路径；`restore`、`SessionStore::read_session_file`、`remember_project`、`target_dir` 与 `ensure_project` 同样规整/规范化，项目目录在设置或恢复时自动创建，项目注册表只记录真实绝对路径。
+- 协议扩展：`openai.rs` 新增 `ChatToolCall { id, name, arguments }`、`ChatOutcome.tool_calls`、`ChatCollector::merge_tool_calls` 累积 SSE `delta.tool_calls` 与非流式 `message.tool_calls`；`build_request_body_messages` 支持原始消息数组（assistant `tool_calls` / tool 角色）与 `tools`/`tool_choice=auto`；`stream_chat_messages` 在提供方以 HTTP 400/422 拒绝 tools 字段时自动去掉 tools 重试一次。
+- 工具与状态：`app/tools.rs` 定义 5 个工具 `list_dir`/`read_file`/`write_file`/`edit_file`/`run_command`；`send_openai_like` 在系统提示写入当前项目真实绝对路径与「必须调用工具真正写入磁盘」要求，并以 `LocalToolTurn { endpoint, seq, api_messages, tools, pending_calls, current_call, iterations }` 保存工具回合上下文。本地工具路径经 `resolve_tool_path` 做词法 + 软链接 containment 检查，限制在项目真实目录内。
+- 回合流转：`LocalDone` 收到 `tool_calls` 时为每个调用生成全局唯一 `local-<uuid>` ID、写入 `ToolCallInfo`（Running），把 assistant tool_call 消息写入 `api_messages`，随后 `process_next_local_tool` 逐个处理；Read 工具直接同步执行；Write/Exec 按审批策略请求审批（`ApprovalPrompt.local_call_id` 入队并弹出 Confirm，标题「本地模型工具审批」）；`run_command` 通过 `tokio::task::spawn_blocking` 执行并发送 `AppEvent::LocalToolDone`；结果写入 `ToolCallInfo` 与 tool 角色消息，全部完成后创建新的 pending assistant 并 `spawn_local_round` 继续下一轮，最多 `MAX_LOCAL_TOOL_ROUNDS=16` 轮。`cancel_local` 清理回合并把未完成工具标记 Failed。
+- 审批交互：`resolve_front_approval` / `submit_approval_supplement` 对本地调用分别执行 `resolve_local_approval`（允许则该轮次执行并继续；拒绝/补充要求则把错误与补充文本作为 tool 结果回传模型调整重试，不插入队列）；`clear_pending_approvals` 只清理 DSH 审批，保留本地审批；本地审批完成/取消后清理 `local_call_id` 项。
+- 项目存储：`SessionStore::target_dir` 对项目路径做 `canonicalize` 后写入 `<项目>/.mt/sessions`；`read_session_file` 读到旧路径时也规整为真实路径；`projects.json` 只记录真实绝对路径。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
@@ -225,6 +235,6 @@ src/
 
 ## 8. 测试策略
 
-- **90 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **94 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

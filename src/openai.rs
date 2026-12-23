@@ -4,6 +4,7 @@
 //! 请求参数（temperature / top_p / top_k / max_tokens / 思考强度与预算），以及部分提供方
 //! 不接受 `stream_options` 时的自动重试。
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -40,6 +41,13 @@ impl ChatUsage {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ChatOutcome {
     pub content: String,
@@ -47,6 +55,8 @@ pub struct ChatOutcome {
     pub usage: ChatUsage,
     pub finish_reason: Option<String>,
     pub elapsed_ms: u64,
+    /// 模型请求调用的本地工具（OpenAI tool_calls 累积结果）。
+    pub tool_calls: Vec<ChatToolCall>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,18 +96,22 @@ pub struct OpenAiModel {
     pub context_length: Option<u64>,
 }
 
-/// 构造 chat/completions 请求体。单独拆出便于单元测试参数裁剪逻辑。
-pub fn build_request_body(
+fn build_body(
     endpoint: &OpenAiEndpoint,
-    turns: &[ChatTurn],
+    messages: Value,
+    tools: Option<&[Value]>,
     include_stream_options: bool,
 ) -> Value {
     let mut obj = Map::new();
     obj.insert("model".into(), Value::String(endpoint.model.clone()));
-    obj.insert("messages".into(), json!(turns));
+    obj.insert("messages".into(), messages);
     obj.insert("stream".into(), Value::Bool(true));
     if include_stream_options {
         obj.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        obj.insert("tools".into(), Value::Array(tools.to_vec()));
+        obj.insert("tool_choice".into(), Value::String("auto".to_string()));
     }
     let p = &endpoint.params;
     // f32 直接转 JSON 会带出 0.699999988 这类二进制浮点噪声；按两位小数规整后再发送。
@@ -126,6 +140,25 @@ pub fn build_request_body(
         }
     }
     Value::Object(obj)
+}
+
+/// 构造 chat/completions 请求体。单独拆出便于单元测试参数裁剪逻辑。
+pub fn build_request_body(
+    endpoint: &OpenAiEndpoint,
+    turns: &[ChatTurn],
+    include_stream_options: bool,
+) -> Value {
+    build_body(endpoint, json!(turns), None, include_stream_options)
+}
+
+/// 构造带原始消息数组（支持 assistant tool_calls / tool 角色）与工具定义的请求体。
+pub fn build_request_body_messages(
+    endpoint: &OpenAiEndpoint,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    include_stream_options: bool,
+) -> Value {
+    build_body(endpoint, Value::Array(messages.to_vec()), tools, include_stream_options)
 }
 
 /// 增量 SSE 解析器：在字节层面按换行切分，避免 UTF-8 多字节字符被网络分片截断。
@@ -179,9 +212,46 @@ pub struct ChatCollector {
     pub usage: ChatUsage,
     pub finish_reason: Option<String>,
     pub done: bool,
+    pub tool_calls: Vec<ChatToolCall>,
+    tool_call_slots: HashMap<usize, usize>,
 }
 
 impl ChatCollector {
+    fn merge_tool_calls(&mut self, value: Option<&Value>) {
+        let Some(Value::Array(items)) = value else { return };
+        for (pos, item) in items.iter().enumerate() {
+            let idx = item.get("index").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(pos);
+            let slot = if let Some(&slot) = self.tool_call_slots.get(&idx) {
+                slot
+            } else {
+                let slot = self.tool_calls.len();
+                self.tool_calls.push(ChatToolCall::default());
+                self.tool_call_slots.insert(idx, slot);
+                slot
+            };
+            let call = &mut self.tool_calls[slot];
+            if let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                call.id = id.to_string();
+            }
+            if let Some(func) = item.get("function") {
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    if call.name.is_empty() {
+                        call.name = name.to_string();
+                    } else if !name.is_empty() && name != call.name {
+                        call.name.push_str(name);
+                    }
+                }
+                if let Some(args) = func.get("arguments") {
+                    match args {
+                        Value::String(text) => call.arguments.push_str(text),
+                        Value::Object(_) => call.arguments = args.to_string(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     pub fn apply_payload(&mut self, payload: &str) -> Result<Vec<ChatStreamItem>, String> {
         if payload.trim() == "[DONE]" {
             self.done = true;
@@ -219,6 +289,7 @@ impl ChatCollector {
                     self.content.push_str(&content);
                     items.push(ChatStreamItem::Content(content));
                 }
+                self.merge_tool_calls(delta.get("tool_calls"));
             }
         }
         Ok(items)
@@ -345,12 +416,59 @@ pub async fn stream_chat<F>(
 where
     F: FnMut(ChatStreamItem),
 {
+    let mut body = |include_stream_options: bool| build_request_body(endpoint, turns, include_stream_options);
+    stream_chat_impl(client, endpoint, &mut body, &mut on_item).await
+}
+
+/// 带工具定义的原始消息流式对话；若提供方不支持 tools 字段，HTTP 400/422 时自动去掉 tools 重试一次。
+pub async fn stream_chat_messages<F>(
+    client: &Client,
+    endpoint: &OpenAiEndpoint,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    mut on_item: F,
+) -> Result<ChatOutcome, String>
+where
+    F: FnMut(ChatStreamItem),
+{
+    let mut active_tools = tools.filter(|t| !t.is_empty());
+    loop {
+        let mut body = |include_stream_options: bool| {
+            build_request_body_messages(endpoint, messages, active_tools, include_stream_options)
+        };
+        let result = stream_chat_impl(client, endpoint, &mut body, &mut on_item).await;
+        match result {
+            Err(err) if active_tools.is_some() && tools_unsupported_error(&err) => {
+                active_tools = None;
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn tools_unsupported_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    (err.contains("HTTP 400") || err.contains("HTTP 422"))
+        && (lower.contains("tool") || lower.contains("function"))
+}
+
+async fn stream_chat_impl<F, B>(
+    client: &Client,
+    endpoint: &OpenAiEndpoint,
+    make_body: &mut B,
+    on_item: &mut F,
+) -> Result<ChatOutcome, String>
+where
+    F: FnMut(ChatStreamItem),
+    B: FnMut(bool) -> Value,
+{
     let started = Instant::now();
     let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
     let mut include_stream_options = true;
     let mut retried_without_stream_options = false;
     let resp = loop {
-        let body = build_request_body(endpoint, turns, include_stream_options);
+        let body = make_body(include_stream_options);
         let resp = build_request(client, &url, endpoint, &body)
             .send()
             .await
@@ -404,6 +522,7 @@ where
                     collector.content.push_str(&content);
                     on_item(ChatStreamItem::Content(content));
                 }
+                collector.merge_tool_calls(message.get("tool_calls"));
             }
             collector.finish_reason =
                 choice.get("finish_reason").and_then(Value::as_str).map(ToString::to_string);
@@ -422,6 +541,7 @@ where
             usage: collector.usage,
             finish_reason: collector.finish_reason,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            tool_calls: collector.tool_calls,
         });
     }
 
@@ -455,6 +575,7 @@ where
         usage: collector.usage,
         finish_reason: collector.finish_reason,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        tool_calls: collector.tool_calls,
     })
 }
 
@@ -641,5 +762,32 @@ mod tests {
         assert!(body.get("stream_options").is_none());
         assert_eq!(body["temperature"], 0.7);
         assert_eq!(body["max_tokens"], 2048);
+    }
+
+    #[test]
+    fn collector_accumulates_streamed_tool_calls_and_request_body_includes_tools() {
+        let mut c = ChatCollector::default();
+        c.apply_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":""}}]}}]}"#).unwrap();
+        c.apply_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.txt\","}}]}}]}"#).unwrap();
+        c.apply_payload(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"hi\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#).unwrap();
+        assert_eq!(c.tool_calls.len(), 1);
+        assert_eq!(c.tool_calls[0].id, "call_1");
+        assert_eq!(c.tool_calls[0].name, "write_file");
+        assert_eq!(c.tool_calls[0].arguments, r#"{"path":"a.txt","content":"hi"}"#);
+        assert_eq!(c.finish_reason.as_deref(), Some("tool_calls"));
+
+        let mut endpoint = endpoint_with(&ModelParams::default(), EndpointFlavor::OpenAiCompatible);
+        endpoint.model = "demo".into();
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
+        ];
+        let tools = vec![json!({"type": "function", "function": {"name": "write_file"}})];
+        let body = build_request_body_messages(&endpoint, &messages, Some(&tools), true);
+        assert_eq!(body["tools"][0]["function"]["name"], "write_file");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(body["messages"][2]["role"], "tool");
     }
 }

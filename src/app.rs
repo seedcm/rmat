@@ -11,6 +11,7 @@ mod restore;
 mod session_ops;
 mod terminal;
 mod thinking;
+mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
@@ -36,6 +38,8 @@ use crate::strata::*;
 use crate::sysmon::{self, SystemMetrics};
 use crate::theme::ThemeKind;
 use crate::util::{byte_index, human_tokens, plain_title, relative_time, truncate_display};
+
+use self::tools::{local_tool_schemas, local_tool_system_prompt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
@@ -129,6 +133,25 @@ pub struct TerminalPane {
     pub running: bool,
     pub cwd: PathBuf,
     pub seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalToolCallSpec {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalToolTurn {
+    pub endpoint: OpenAiEndpoint,
+    pub prompt_budget: usize,
+    pub seq: u64,
+    pub api_messages: Vec<Value>,
+    pub tools: Vec<Value>,
+    pub pending_calls: VecDeque<LocalToolCallSpec>,
+    pub current_call: Option<LocalToolCallSpec>,
+    pub iterations: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,6 +497,8 @@ pub struct ApprovalPrompt {
     pub display_reason: Option<String>,
     pub request_excerpt: String,
     pub category: ToolCategory,
+    /// 本地模型工具审批：对应本地工具调用 ID；DSH 审批为 None。
+    pub local_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,6 +550,12 @@ pub enum AppEvent {
         session_id: String,
         assistant_id: String,
         result: Result<ChatOutcome, String>,
+    },
+    LocalToolDone {
+        seq: u64,
+        call_id: String,
+        output: String,
+        is_error: bool,
     },
     DshConnected {
         seq: u64,
@@ -790,6 +821,9 @@ pub struct App {
 
     // 系统命令行窗口
     pub terminal: TerminalPane,
+
+    // 本地模型工具调用回合状态（工具审批/执行/继续对话）
+    pub local_tool_turn: Option<LocalToolTurn>,
 }
 
 impl App {
@@ -968,6 +1002,7 @@ impl App {
             commands_selected: 0,
             commands_scroll: 0,
             terminal: TerminalPane::new(&terminal_project),
+            local_tool_turn: None,
         }
     }
 
@@ -2015,35 +2050,35 @@ impl App {
         let assistant_id = assistant.id.clone();
         self.local_session.messages.push(assistant);
         self.save_local_session();
+        // 本地模型工具调用：加入系统提示（真实项目路径与工具使用要求）与工具定义；
+        // 文件/命令执行前按 F9 权限设置弹窗请求授权。
+        let root = self.local_project_root();
+        let system_prompt = local_tool_system_prompt(&root);
         let turns = history_to_turns_budget(&self.local_session.messages, prompt_budget);
+        let mut api_messages = Vec::with_capacity(turns.len() + 1);
+        api_messages.push(serde_json::json!({"role": "system", "content": system_prompt}));
+        for turn in turns {
+            api_messages.push(serde_json::json!({"role": turn.role, "content": turn.content}));
+        }
+        let tools = local_tool_schemas();
 
         self.tool_scroll = 0;
         self.local_seq += 1;
         let seq = self.local_seq;
         self.local_generating = true;
         self.local_task = None;
-
-        let tx = self.tx.clone();
-        let http = self.http.clone();
-        let sid = self.local_session.id.clone();
-        let aid = assistant_id.clone();
-        let handle = tokio::spawn(async move {
-            let stream_tx = tx.clone();
-            let s_sid = sid.clone();
-            let s_aid = aid.clone();
-            let result = stream_chat(&http, &endpoint, &turns, move |item| {
-                let _ = stream_tx.send(AppEvent::LocalStream {
-                    seq,
-                    session_id: s_sid.clone(),
-                    assistant_id: s_aid.clone(),
-                    item,
-                });
-            })
-            .await;
-            let _ = tx.send(AppEvent::LocalDone { seq, session_id: sid, assistant_id: aid, result });
+        self.local_tool_turn = Some(LocalToolTurn {
+            endpoint,
+            prompt_budget,
+            seq,
+            api_messages,
+            tools,
+            pending_calls: VecDeque::new(),
+            current_call: None,
+            iterations: 0,
         });
         self.current_request_text = Some(request_text);
-        self.local_task = Some(handle);
+        self.spawn_local_round(assistant_id);
         true
     }
 
@@ -2054,6 +2089,7 @@ impl App {
         if let Some(task) = self.local_task.take() {
             task.abort();
         }
+        self.cancel_local_tool_state();
         self.local_generating = false;
         self.local_seq += 1;
         if let Some(msg) = self.local_session.messages.iter_mut().rev().find(|m| m.pending) {
@@ -3816,6 +3852,13 @@ mod tests {
         app.local_session.messages.push(Message::assistant("项目 A 的回答"));
         app.execute_command("project", &format!("{proj_a}/"));
         assert_eq!(app.current_project_path(), proj_a);
+        // 含 ..、. 与软链接的路径会被规整为系统真实绝对路径
+        let weird = format!("{}/nested/../projA/", root.display());
+        app.execute_command("project", &weird);
+        assert_eq!(app.current_project_path(), proj_a);
+        let registry = std::fs::read_to_string(root.join("data").join("projects.json")).unwrap();
+        assert!(registry.contains(&proj_a));
+        assert!(!registry.contains(".."));
         let loaded = app.store.load(&app.local_session.id).unwrap().unwrap();
         assert_eq!(loaded.project_path, proj_a);
         let session_id = app.local_session.id.clone();

@@ -582,6 +582,50 @@ pub fn resolve_project_path(project_path: &str) -> Option<PathBuf> {
     }
 }
 
+/// 词法规整路径：去掉 .，折叠 ..（配合 resolve_project_path 的绝对路径使用）。
+pub fn normalize_path_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() { PathBuf::from("/") } else { out }
+}
+
+/// 解析项目的系统真实绝对路径：展开 ~/相对路径、词法折叠 ./..，可选创建目录并解析符号链接。
+pub fn real_project_path(raw: &str, create: bool) -> Result<String, String> {
+    let single = char::from(39);
+    let cleaned =
+        raw.replace(['\r', '\n'], " ").trim().trim_matches(|c| c == '"' || c == single).trim().to_string();
+    if cleaned.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(resolved) = resolve_project_path(&cleaned) else {
+        return Ok(String::new());
+    };
+    let path = normalize_path_lexically(&resolved);
+    if create {
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("无法创建项目目录 {}：{e}（请检查路径是否可写）", path.display()))?;
+    }
+    let real = if path.exists() {
+        std::fs::canonicalize(&path).map_err(|e| format!("无法解析项目真实路径 {}：{e}", path.display()))?
+    } else {
+        path
+    };
+    let mut out = real.to_string_lossy().to_string();
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    Ok(out)
+}
+
 /// MT 上次退出/操作时的后台、会话与项目状态（启动时自动恢复）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceState {
