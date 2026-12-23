@@ -1782,7 +1782,7 @@ fn monitor_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
         Some(pct) => format!("{:.0}% {}核", pct, m.cpu_cores.max(1)),
         None => format!("… {}核", m.cpu_cores.max(1)),
     };
-    out.push(metric_row("CPU", m.cpu_usage_pct, &cpu_val, w, p));
+    out.push(metric_row_temp("CPU", m.cpu_usage_pct, &cpu_val, m.cpu_temp_c, w, p));
 
     let gpu_val = match (m.gpu_util_pct, m.gpu_temp_c) {
         (Some(u), Some(t)) => format!("{:.0}% {:.0}°", u, t),
@@ -1816,15 +1816,15 @@ fn monitor_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
     } else {
         "…".to_string()
     };
-    out.push(metric_row("磁盘", m.disk_usage_pct, &disk_val, w, p));
+    out.push(metric_row_temp("磁盘", m.disk_usage_pct, &disk_val, m.disk_temp_c, w, p));
     out
 }
 
 fn metric_row(label: &str, pct: Option<f32>, value: &str, w: usize, p: &Palette) -> Line<'static> {
     let label_w = 4usize;
-    let value_budget = 11usize;
-    let bar_w = w.saturating_sub(label_w + 2 + value_budget).clamp(4, 8);
-    let value_w = w.saturating_sub(label_w + 2 + bar_w);
+    let value_budget = 13usize;
+    let bar_w = w.saturating_sub(label_w + 3 + value_budget).clamp(4, 8);
+    let value_w = w.saturating_sub(label_w + 3 + bar_w);
     let label_shown = truncate_display(label, label_w);
     let label_pad = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
     let ratio = pct.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
@@ -1849,6 +1849,63 @@ fn metric_row(label: &str, pct: Option<f32>, value: &str, w: usize, p: &Palette)
             truncate_display(value, value_w),
             Style::default().fg(if pct.is_some() { p.text } else { p.muted }),
         ),
+    ];
+    Line::from(spans)
+}
+
+/// 带温度读数的监控行：右侧固定对齐温度（无传感器时显示 "—"）。
+fn metric_row_temp(
+    label: &str,
+    pct: Option<f32>,
+    base: &str,
+    temp: Option<f32>,
+    w: usize,
+    p: &Palette,
+) -> Line<'static> {
+    let label_w = 4usize;
+    let value_budget = 13usize;
+    let bar_w = w.saturating_sub(label_w + 3 + value_budget).clamp(4, 8);
+    let value_w = w.saturating_sub(label_w + 3 + bar_w);
+    let label_shown = truncate_display(label, label_w);
+    let label_pad = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
+    let ratio = pct.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let filled = ((ratio * bar_w as f32).round() as usize).min(bar_w);
+    let color = match pct {
+        Some(v) if v >= 85.0 => p.red,
+        Some(v) if v >= 60.0 => p.accent2,
+        Some(_) => p.green,
+        None => p.muted,
+    };
+    let bar_color = if pct.is_some() { color } else { p.border };
+    let temp_text = match temp {
+        Some(t) => format!("{:.0}°", t),
+        None => "—".to_string(),
+    };
+    let temp_w = UnicodeWidthStr::width(temp_text.as_str());
+    let base_budget = value_w.saturating_sub(1 + temp_w);
+    let base_shown = truncate_display(base, base_budget);
+    let base_pad = base_budget.saturating_sub(UnicodeWidthStr::width(base_shown.as_str()));
+    let temp_color = match temp {
+        None => p.muted,
+        Some(t) if t >= 85.0 => p.red,
+        Some(t) if t >= 70.0 => p.accent2,
+        Some(_) => p.text,
+    };
+    let spans = vec![
+        Span::styled(
+            format!("{label_shown}{}", " ".repeat(label_pad)),
+            Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled("█".repeat(filled), Style::default().fg(bar_color)),
+        Span::styled("░".repeat(bar_w - filled), Style::default().fg(p.border)),
+        Span::raw(" "),
+        Span::styled(
+            format!("{base_shown}{}", " ".repeat(base_pad)),
+            Style::default().fg(if pct.is_some() { p.text } else { p.muted }),
+        ),
+        Span::raw(" "),
+        Span::styled(temp_text, Style::default().fg(temp_color).add_modifier(Modifier::BOLD)),
     ];
     Line::from(spans)
 }

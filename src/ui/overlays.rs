@@ -269,8 +269,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "系统监控侧栏", p);
     for text in [
-        "• 侧栏 Logo 下方实时显示 CPU（总使用率与线程数）、GPU（利用率与温度）、显存、内存与磁盘使用情况，约每秒刷新。",
-        "• GPU 数据来自 nvidia-smi；无法读取时显示「未检测」，内存/磁盘来自 /proc/meminfo 与 statvfs。",
+        "• 侧栏 Logo 下方实时显示 CPU（总使用率、线程数与温度）、GPU（利用率与温度）、显存、内存、磁盘使用量与硬盘温度，约每秒刷新。",
+        "• GPU 数据来自 nvidia-smi；CPU 温度来自 hwmon（coretemp/k10temp/cpu_thermal 等）或 thermal_zone，硬盘温度来自 NVMe/drivetemp 等 hwmon；无传感器时显示「—」。内存/磁盘来自 /proc/meminfo 与 statvfs。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));

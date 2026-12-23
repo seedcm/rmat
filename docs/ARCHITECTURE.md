@@ -24,7 +24,7 @@ src/
 │   └── session_ops.rs  重命名当前会话与导出聊天记录
 ├── permissions.rs 工具类别分类、权限预设展示与范围判断
 ├── dsh_stream.rs  $events WebSocket 客户端、mux 帧与 waterfall 解析
-├── sysmon.rs      CPU/GPU/显存/内存/磁盘实时采样
+├── sysmon.rs      CPU/GPU/显存/内存/磁盘与温度实时采样
 ├── export.rs      Markdown / JSON / TXT 导出、路径与权限处理
 ├── hardware.rs    CPU/内存/nvidia-smi 探测、参数推荐、显存回退
 ├── providers.rs   OpenAI 兼容提供方探测、自动发现、模型合并、余额查询
@@ -113,11 +113,13 @@ src/
 ### 5.7 系统监控
 
 - `sysmon::spawn_monitor` 每秒采样并发送 `SystemMetrics`：
+  - CPU 温度：`read_hwmon_sensors` 读取 `/sys/class/hwmon`（coretemp/k10temp/zenpower/cpu_thermal 等），优先 Package/Tctl/Tdie/Tccd/CPU/SoC 标签，否则取最高值；缺失时回退 `/sys/class/thermal`（x86_pkg_temp → cpu/soc/package → acpitz）；
+  - 硬盘温度：`read_hwmon_sensors` 读取 NVMe（Composite 标签）或 drivetemp（temp1）等传感器，多盘取最高值；缺失时回退 thermal_zone 中 nvme/disk/ssd 类型；无传感器为 `None`（UI 显示 `—`）。
   - CPU：读取 `/proc/stat` 首行与上次差分计算使用率；
   - 内存：`/proc/meminfo`（MemAvailable 优先）；
   - 磁盘：Unix `statvfs`（主目录所在文件系统，label 为 `~` 或 `/`）；
   - GPU：异步 `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`（1.5s 超时，解析 name/利用率/显存/温度）。
-- `ui/mod.rs` 侧栏 Logo 下方绘制监控条（标签 + 方块进度条 + 数值，阈值变色）；高度 <40 时 Logo 收缩为单行，监控区保留；窗口宽度/高度不足时侧栏隐藏（Ctrl+B 可切换）。
+- `ui/mod.rs` 侧栏 Logo 下方绘制监控条（标签 + 方块进度条 + 数值，阈值变色）；CPU 与磁盘行右侧带温度列（`metric_row_temp`，≥70°C 琥珀、≥85°C 红、无传感器 `—`）；高度 <40 时 Logo 收缩为单行，监控区保留；窗口宽度/高度不足时侧栏隐藏（Ctrl+B 可切换）。
 
 ### 5.8 重命名与聊天导出
 
@@ -168,6 +170,6 @@ src/
 
 ## 8. 测试策略
 
-- **77 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **79 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

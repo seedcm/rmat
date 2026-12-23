@@ -17,6 +17,10 @@ pub struct CpuTimes {
 pub struct SystemMetrics {
     pub cpu_usage_pct: Option<f32>,
     pub cpu_cores: usize,
+    /// CPU 温度（摄氏度，来自 hwmon/thermal_zone）。
+    pub cpu_temp_c: Option<f32>,
+    /// 硬盘温度（摄氏度，取检测到的 NVMe/drivetemp 等磁盘传感器的最高值）。
+    pub disk_temp_c: Option<f32>,
     pub ram_used_gib: f64,
     pub ram_total_gib: f64,
     pub ram_usage_pct: Option<f32>,
@@ -34,6 +38,8 @@ pub struct SystemMetrics {
 impl SystemMetrics {
     pub fn has_any(&self) -> bool {
         self.cpu_usage_pct.is_some()
+            || self.cpu_temp_c.is_some()
+            || self.disk_temp_c.is_some()
             || self.ram_total_gib > 0.0
             || self.disk_total_gib > 0.0
             || self.gpu_util_pct.is_some()
@@ -67,6 +73,20 @@ pub async fn collect(prev_cpu: &mut Option<CpuTimes>) -> SystemMetrics {
             m.cpu_usage_pct = cpu_usage_pct(prev, now);
         }
         *prev_cpu = Some(now);
+    }
+
+    // CPU 与硬盘温度：优先 hwmon（coretemp/k10temp/nvme/drivetemp），缺失时回退 thermal_zone。
+    let hwmon = read_hwmon_sensors();
+    m.cpu_temp_c = pick_cpu_temp(&hwmon);
+    m.disk_temp_c = pick_disk_temp(&hwmon);
+    if m.cpu_temp_c.is_none() || m.disk_temp_c.is_none() {
+        let zones = read_thermal_zones();
+        if m.cpu_temp_c.is_none() {
+            m.cpu_temp_c = pick_cpu_thermal_zone(&zones);
+        }
+        if m.disk_temp_c.is_none() {
+            m.disk_temp_c = pick_disk_thermal_zone(&zones);
+        }
     }
 
     if let Some((used, total)) = read_memory_gib() {
@@ -239,6 +259,169 @@ pub fn read_disk_gib() -> Option<(String, f64, f64)> {
     None
 }
 
+/// 温度传感器来源类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorKind {
+    Cpu,
+    Disk,
+    Other,
+}
+
+/// 一条 hwmon 温度读数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HwmonSensor {
+    pub name: String,
+    pub index: u32,
+    pub label: Option<String>,
+    pub temp_c: f32,
+}
+
+/// 解析 sysfs 的毫摄氏度温度文件内容（过滤明显无效值）。
+pub fn parse_temp_input(raw: &str) -> Option<f32> {
+    let millis: f64 = raw.trim().parse().ok()?;
+    let c = millis / 1000.0;
+    if c.is_finite() && c > 0.0 && c < 150.0 { Some(c as f32) } else { None }
+}
+
+/// 按 hwmon 名称归类：CPU 封装/核心传感器与磁盘传感器。
+pub fn classify_hwmon_name(name: &str) -> SensorKind {
+    let n = name.trim().to_ascii_lowercase();
+    if n.contains("nvme") || n.contains("drivetemp") || n.contains("ssd") || n.contains("disk") {
+        return SensorKind::Disk;
+    }
+    if n.contains("k10temp")
+        || n.contains("zenpower")
+        || n.contains("coretemp")
+        || n.contains("cpu_thermal")
+        || n.contains("cpu-thermal")
+        || n.contains("soc_thermal")
+        || n.contains("soc-thermal")
+        || n.contains("x86_pkg_temp")
+        || n == "cpu"
+    {
+        return SensorKind::Cpu;
+    }
+    SensorKind::Other
+}
+
+/// 从 hwmon 传感器中选出 CPU 温度：
+/// 优先 CPU 传感器里带 Package / Tctl / Tdie / Tccd / CPU / SoC 标签的读数，否则取所有 CPU 温度的最大值。
+pub fn pick_cpu_temp(sensors: &[HwmonSensor]) -> Option<f32> {
+    let cpu: Vec<&HwmonSensor> =
+        sensors.iter().filter(|s| classify_hwmon_name(&s.name) == SensorKind::Cpu).collect();
+    if cpu.is_empty() {
+        return None;
+    }
+    let preferred: Vec<f32> = cpu
+        .iter()
+        .filter(|s| {
+            let label = s.label.as_deref().unwrap_or("").to_ascii_lowercase();
+            ["package", "tctl", "tdie", "tccd", "cpu", "soc"].iter().any(|k| label.contains(k))
+        })
+        .map(|s| s.temp_c)
+        .collect();
+    let values: Vec<f32> =
+        if preferred.is_empty() { cpu.iter().map(|s| s.temp_c).collect() } else { preferred };
+    values.into_iter().reduce(f32::max)
+}
+
+/// 从 hwmon 传感器中选出硬盘温度：
+/// 优先每个磁盘的 Composite 标签（NVMe）或 temp1 无标签读数（drivetemp），多个磁盘取最高值。
+pub fn pick_disk_temp(sensors: &[HwmonSensor]) -> Option<f32> {
+    let disk: Vec<&HwmonSensor> =
+        sensors.iter().filter(|s| classify_hwmon_name(&s.name) == SensorKind::Disk).collect();
+    if disk.is_empty() {
+        return None;
+    }
+    let preferred: Vec<f32> = disk
+        .iter()
+        .filter(|s| {
+            let label = s.label.as_deref().unwrap_or("").to_ascii_lowercase();
+            label.contains("composite") || (label.is_empty() && s.index == 1)
+        })
+        .map(|s| s.temp_c)
+        .collect();
+    let values: Vec<f32> =
+        if preferred.is_empty() { disk.iter().map(|s| s.temp_c).collect() } else { preferred };
+    values.into_iter().reduce(f32::max)
+}
+
+/// 从 thermal_zone 列表（类型, 摄氏度）选出 CPU 温度回退：x86_pkg_temp 优先，其次含 cpu/soc/package/tcpu，最后 acpitz。
+pub fn pick_cpu_thermal_zone(zones: &[(String, f32)]) -> Option<f32> {
+    fn pick(zones: &[(String, f32)], predicate: impl Fn(&str) -> bool) -> Option<f32> {
+        zones
+            .iter()
+            .filter(|(kind, temp)| *temp > 0.0 && *temp < 150.0 && predicate(&kind.to_ascii_lowercase()))
+            .map(|(_, temp)| *temp)
+            .reduce(f32::max)
+    }
+    pick(zones, |k| k.contains("x86_pkg_temp"))
+        .or_else(|| pick(zones, |k| k.contains("cpu") || k.contains("soc") || k.contains("package")))
+        .or_else(|| pick(zones, |k| k == "acpitz"))
+}
+
+/// thermal_zone 中的磁盘温度回退（少数平台会暴露 nvme/disk 类型温区）。
+pub fn pick_disk_thermal_zone(zones: &[(String, f32)]) -> Option<f32> {
+    zones
+        .iter()
+        .filter(|(kind, temp)| {
+            let k = kind.to_ascii_lowercase();
+            *temp > 0.0 && *temp < 150.0 && (k.contains("nvme") || k.contains("disk") || k.contains("ssd"))
+        })
+        .map(|(_, temp)| *temp)
+        .reduce(f32::max)
+}
+
+/// 读取 /sys/class/hwmon 下所有有效温度传感器。
+pub fn read_hwmon_sensors() -> Vec<HwmonSensor> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") else { return out };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = match std::fs::read_to_string(dir.join("name")) {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => continue,
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else { continue };
+        for file in files.flatten() {
+            let file_name = file.file_name();
+            let Some(fname) = file_name.to_str() else { continue };
+            let Some(stem) = fname.strip_suffix("_input") else { continue };
+            let Some(num) = stem.strip_prefix("temp") else { continue };
+            let Ok(index) = num.parse::<u32>() else { continue };
+            let Ok(raw) = std::fs::read_to_string(file.path()) else { continue };
+            let Some(temp_c) = parse_temp_input(&raw) else { continue };
+            let label = std::fs::read_to_string(dir.join(format!("temp{index}_label")))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            out.push(HwmonSensor { name: name.clone(), index, label, temp_c });
+        }
+    }
+    out
+}
+
+/// 读取 /sys/class/thermal 下所有有效温区（类型, 摄氏度）。
+pub fn read_thermal_zones() -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/thermal") else { return out };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("thermal_zone") {
+            continue;
+        }
+        let Ok(kind) = std::fs::read_to_string(dir.join("type")) else { continue };
+        let Ok(raw) = std::fs::read_to_string(dir.join("temp")) else { continue };
+        if let Some(temp) = parse_temp_input(&raw) {
+            out.push((kind.trim().to_string(), temp));
+        }
+    }
+    out
+}
+
 pub fn format_gib(value: f64) -> String {
     if value >= 1024.0 {
         format!("{:.1}T", value / 1024.0)
@@ -292,6 +475,71 @@ mod tests {
         assert_eq!(na.name.as_deref(), Some("GPU"));
         assert!(na.util_pct.is_none());
         assert!(parse_nvidia_smi_line("bad").is_none());
+    }
+
+    #[test]
+    fn parses_and_classifies_temperature_sensors() {
+        assert_eq!(parse_temp_input("53000\n"), Some(53.0));
+        assert_eq!(parse_temp_input("27800"), Some(27.8));
+        assert_eq!(parse_temp_input("0"), None);
+        assert_eq!(parse_temp_input("-5000"), None);
+        assert_eq!(parse_temp_input("200000"), None);
+        assert_eq!(parse_temp_input("bad"), None);
+        assert_eq!(classify_hwmon_name("coretemp"), SensorKind::Cpu);
+        assert_eq!(classify_hwmon_name("k10temp"), SensorKind::Cpu);
+        assert_eq!(classify_hwmon_name("cpu_thermal"), SensorKind::Cpu);
+        assert_eq!(classify_hwmon_name("nvme"), SensorKind::Disk);
+        assert_eq!(classify_hwmon_name("drivetemp"), SensorKind::Disk);
+        assert_eq!(classify_hwmon_name("acpitz"), SensorKind::Other);
+        assert_eq!(classify_hwmon_name("iwlwifi_1"), SensorKind::Other);
+    }
+
+    #[test]
+    fn picks_cpu_and_disk_temperatures() {
+        let s = |name: &str, index: u32, label: Option<&str>, temp: f32| HwmonSensor {
+            name: name.to_string(),
+            index,
+            label: label.map(ToString::to_string),
+            temp_c: temp,
+        };
+        let cpu = vec![
+            s("coretemp", 1, Some("Package id 0"), 53.0),
+            s("coretemp", 2, Some("Core 0"), 50.0),
+            s("coretemp", 3, Some("Core 1"), 66.0),
+            s("acpitz", 1, None, 90.0),
+        ];
+        assert_eq!(pick_cpu_temp(&cpu), Some(53.0));
+        let amd = vec![s("k10temp", 1, Some("Tctl"), 64.5), s("k10temp", 3, Some("Tccd1"), 61.0)];
+        assert_eq!(pick_cpu_temp(&amd), Some(64.5));
+        let unlabeled = vec![s("cpu_thermal", 1, None, 42.0), s("cpu_thermal", 2, None, 46.0)];
+        assert_eq!(pick_cpu_temp(&unlabeled), Some(46.0));
+        assert_eq!(pick_cpu_temp(&[]), None);
+
+        let disks = vec![
+            s("nvme", 1, Some("Composite"), 38.85),
+            s("nvme", 2, Some("Sensor 1"), 38.85),
+            s("nvme", 3, Some("Sensor 2"), 36.85),
+            s("nvme", 1, Some("Composite"), 22.85),
+            s("nvme", 2, Some("Sensor 1"), 50.0),
+        ];
+        assert!((pick_disk_temp(&disks).unwrap() - 38.85).abs() < 0.01);
+        let drivetemp = vec![s("drivetemp", 1, None, 35.0), s("drivetemp", 2, None, 40.0)];
+        assert_eq!(pick_disk_temp(&drivetemp), Some(35.0));
+        assert_eq!(pick_disk_temp(&cpu), None);
+
+        let zones = vec![
+            ("acpitz".to_string(), 27.8),
+            ("iwlwifi_1".to_string(), 44.0),
+            ("TCPU".to_string(), 52.0),
+            ("x86_pkg_temp".to_string(), 53.0),
+        ];
+        assert_eq!(pick_cpu_thermal_zone(&zones), Some(53.0));
+        assert_eq!(pick_cpu_thermal_zone(&[("acpitz".to_string(), 27.8)]), Some(27.8));
+        assert_eq!(pick_cpu_thermal_zone(&[("iwlwifi_1".to_string(), 44.0)]), None);
+        assert_eq!(
+            pick_disk_thermal_zone(&[("nvme".to_string(), 41.0), ("acpitz".to_string(), 60.0)]),
+            Some(41.0)
+        );
     }
 
     #[test]
