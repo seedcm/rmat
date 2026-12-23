@@ -1,0 +1,1285 @@
+//! TUI 渲染：主布局、侧栏、头部、对话流水、输入框、状态栏与命令菜单。
+//! 弹层绘制位于 `overlays` 子模块。
+
+mod overlays;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::app::{App, DshConnStatus, OverlayKind, ToastLevel};
+use crate::config::{BackendKind, format_clock};
+use crate::model::{Message, MessageStats, Role};
+use crate::strata::StrataLifecycle;
+use crate::theme::Palette;
+use crate::util::{human_tokens, spinner_frame, truncate_display, wrap_line};
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let p = app.theme.palette();
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(p.bg).fg(p.text)), area);
+
+    if area.width < 46 || area.height < 12 {
+        draw_too_small(frame, area, &p, app);
+        return;
+    }
+
+    let show_sidebar = app.show_sidebar && area.width >= 108 && area.height >= 24;
+    let sidebar_w: u16 = if show_sidebar { 28 } else { 0 };
+    let main_x = area.x + sidebar_w;
+    let main_w = area.width.saturating_sub(sidebar_w);
+
+    let input_inner_w = main_w.saturating_sub(4).max(8) as usize;
+    let input_layout = layout_input(&app.editor.text, app.editor.cursor, input_inner_w, 6);
+    let input_h = input_layout.visible_rows as u16 + 2;
+    let header_h: u16 = 3;
+    let status_h: u16 = 1;
+
+    let main = Rect::new(main_x, area.y, main_w, area.height);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_h),
+            Constraint::Min(3),
+            Constraint::Length(input_h),
+            Constraint::Length(status_h),
+        ])
+        .split(main);
+
+    if show_sidebar {
+        let side = Rect::new(area.x, area.y, sidebar_w, area.height);
+        draw_sidebar(frame, side, app, &p);
+    }
+
+    let header_area = chunks[0];
+    let transcript_area = chunks[1];
+    let input_area = chunks[2];
+    let status_area = chunks[3];
+
+    draw_header(frame, header_area, app, &p);
+    draw_transcript(frame, transcript_area, app, &p);
+    draw_input(frame, input_area, app, &p, &input_layout);
+    draw_status_bar(frame, status_area, app, &p);
+
+    if app.overlay.is_none() {
+        draw_command_popup(frame, transcript_area, input_area, app, &p);
+    }
+
+    match app.overlay {
+        Some(OverlayKind::Help) => overlays::draw_help(frame, app, &p),
+        Some(OverlayKind::Login) => overlays::draw_login(frame, app, &p),
+        Some(OverlayKind::Strata) => overlays::draw_strata(frame, app, &p),
+        Some(OverlayKind::Sessions) => overlays::draw_sessions(frame, app, &p),
+        Some(OverlayKind::Models) => overlays::draw_models(frame, app, &p),
+        Some(OverlayKind::Dsh) => overlays::draw_dsh(frame, app, &p),
+        None => {}
+    }
+}
+
+fn draw_too_small(frame: &mut Frame, area: Rect, p: &Palette, app: &App) {
+    let lines = vec![
+        Line::from(Span::styled("◆ MT · AI-TUI", Style::default().fg(p.accent).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("终端窗口过小（当前 {}×{}）", area.width, area.height),
+            Style::default().fg(p.accent2),
+        )),
+        Line::from(Span::styled(
+            "请调整到至少 46 列 × 12 行；推荐 110×32 以上以显示侧栏。",
+            Style::default().fg(p.muted),
+        )),
+        Line::from(""),
+        Line::from(Span::styled("Ctrl+Q 退出", Style::default().fg(p.muted))),
+    ];
+    let _ = app;
+    let inner =
+        Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(2));
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+// ───────────────────────────── 侧栏 ─────────────────────────────
+
+fn dot(label: &str, color: Color) -> Span<'static> {
+    Span::styled(format!("● {label}"), Style::default().fg(color).add_modifier(Modifier::BOLD))
+}
+
+fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel).fg(p.text));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let x = area.x + 1;
+    let w = area.width.saturating_sub(2) as usize;
+    if w < 8 || inner.height < 8 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // 品牌区
+    if area.height >= 26 {
+        for raw in [
+            "███╗   ███╗ ████████╗",
+            "████╗ ████║ ╚══██╔══╝",
+            "██╔████╔██║    ██║",
+            "██║╚██╔╝██║    ██║",
+            "╚═╝ ╚═╝ ╚═╝    ╚═╝",
+        ] {
+            lines.push(Line::from(Span::styled(
+                raw,
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "  A I · T U I   v0.1.0",
+            Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("◆ MT", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" · AI-TUI", Style::default().fg(p.muted)),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    // 后端卡片
+    lines.push(Line::from(Span::styled(
+        "后端 · F2 切换",
+        Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+    )));
+    lines.extend(backend_card_lines(app, p, w));
+    lines.push(Line::from(""));
+
+    // 会话列表
+    let local_lines = sidebar_sessions(app, p, w);
+    lines.push(Line::from(Span::styled(
+        format!("会话 · F3 全部（{}）", sidebar_session_count(app)),
+        Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+    )));
+    let used = lines.len();
+    // 底部：1 行空行 + 1 行分隔线 + 3 行快捷键
+    let footer_height = 4usize;
+    let footer_top = area.y + area.height.saturating_sub(footer_height as u16);
+    let avail_sessions =
+        (inner.height as usize).saturating_sub(used).saturating_sub(footer_height + 1).max(1);
+    lines.extend(local_lines.into_iter().take(avail_sessions));
+
+    // 底部提示
+    let footer = vec![
+        Line::from(Span::styled("─".repeat(w), Style::default().fg(p.border))),
+        Line::from(vec![
+            key_span("F1", p),
+            Span::styled(" 帮助  ", Style::default().fg(p.muted)),
+            key_span("F4", p),
+            Span::styled(" Strata", Style::default().fg(p.muted)),
+        ]),
+        Line::from(vec![
+            key_span("F6", p),
+            Span::styled(" DSH  ", Style::default().fg(p.muted)),
+            key_span("F5", p),
+            Span::styled(" 模型", Style::default().fg(p.muted)),
+        ]),
+        Line::from(vec![
+            key_span("/", p),
+            Span::styled(" 命令  ", Style::default().fg(p.muted)),
+            key_span("?", p),
+            Span::styled(" 帮助", Style::default().fg(p.muted)),
+        ]),
+    ];
+    for (offset, line) in lines.into_iter().enumerate() {
+        let y = inner.y + offset as u16;
+        if y >= footer_top {
+            break;
+        }
+        frame.render_widget(Paragraph::new(line), Rect::new(x, y, w as u16, 1));
+    }
+    // 底部提示贴底
+    let bottom = area.y + area.height;
+    for (offset, line) in footer.into_iter().enumerate() {
+        let fy = footer_top + offset as u16;
+        if fy >= bottom {
+            break;
+        }
+        frame.render_widget(Paragraph::new(line), Rect::new(x, fy, w as u16, 1));
+    }
+}
+
+fn key_span(key: &'static str, p: &Palette) -> Span<'static> {
+    Span::styled(format!(" {key} "), Style::default().fg(p.bg).bg(p.border).add_modifier(Modifier::BOLD))
+}
+
+fn sidebar_session_count(app: &App) -> usize {
+    match app.backend {
+        BackendKind::Strata => app.local_sessions.len() + usize::from(!app.local_session.has_conversation()),
+        BackendKind::Dsh => app.dsh_sessions.len() + usize::from(app.dsh_active_session.is_none()),
+    }
+}
+
+fn sidebar_sessions(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    match app.backend {
+        BackendKind::Strata => {
+            if !app.local_session.has_conversation() {
+                out.push(Line::from(vec![
+                    Span::styled("▸ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled("新会话", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+                ]));
+            }
+            for meta in &app.local_sessions {
+                let active = meta.id == app.local_session.id;
+                let marker = if active { "▸ " } else { "  " };
+                let style = if active {
+                    Style::default().fg(p.text).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.text)
+                };
+                let title = truncate_display(&meta.title, w.saturating_sub(2));
+                out.push(Line::from(vec![
+                    Span::styled(marker, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(title, style),
+                ]));
+            }
+            if app.local_sessions.is_empty() && app.local_session.has_conversation() {
+                out.push(Line::from(Span::styled("  暂无已保存会话", Style::default().fg(p.muted))));
+            }
+            if app.local_sessions.is_empty() && !app.local_session.has_conversation() {
+                out.push(Line::from(Span::styled("  还没有本地会话", Style::default().fg(p.muted))));
+            }
+        }
+        BackendKind::Dsh => {
+            if !matches!(app.dsh_status, DshConnStatus::Connected) {
+                out.push(Line::from(Span::styled(
+                    format!("  {}", truncate_display(&app.dsh_status.label(), w.saturating_sub(2))),
+                    Style::default().fg(p.muted),
+                )));
+                out.push(Line::from(Span::styled("  按 F6 查看连接面板", Style::default().fg(p.muted))));
+                return out;
+            }
+            if app.dsh_active_session.is_none() {
+                out.push(Line::from(vec![
+                    Span::styled("▸ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled("新会话", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+                ]));
+            }
+            for s in &app.dsh_sessions {
+                let active = app.dsh_active_session.as_deref() == Some(s.id.as_str());
+                let marker = if active { "▸ " } else { "  " };
+                let style = if active {
+                    Style::default().fg(p.text).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.text)
+                };
+                let suffix = if s.running { " ◌" } else { "" };
+                let title = truncate_display(&format!("{}{}", s.title, suffix), w.saturating_sub(2));
+                out.push(Line::from(vec![
+                    Span::styled(marker, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(title, style),
+                ]));
+            }
+            if app.dsh_sessions.is_empty() {
+                out.push(Line::from(Span::styled("  还没有远端会话", Style::default().fg(p.muted))));
+            }
+        }
+    }
+    out
+}
+
+fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    // 本地 Strata 卡片
+    {
+        let active = app.backend == BackendKind::Strata;
+        let border = if active { p.accent } else { p.border };
+        let title_style =
+            Style::default().fg(if active { p.accent } else { p.muted }).add_modifier(Modifier::BOLD);
+        out.push(Line::from(Span::styled(
+            format!("╭─ 本地 Strata {}", "─".repeat(w.saturating_sub(16).max(1))),
+            Style::default().fg(border),
+        )));
+        let (status_span, status_color) = match app.strata_lifecycle {
+            StrataLifecycle::Running => (dot("运行中", p.green), p.green),
+            StrataLifecycle::Starting => (Span::styled("◌ 启动中…", Style::default().fg(p.accent)), p.accent),
+            StrataLifecycle::Stopping => (Span::styled("◌ 停止中…", Style::default().fg(p.accent)), p.accent),
+            StrataLifecycle::Verifying => {
+                (Span::styled("◌ 校验中…", Style::default().fg(p.accent)), p.accent)
+            }
+            StrataLifecycle::Unknown => (Span::styled("◌ 检测中…", Style::default().fg(p.muted)), p.muted),
+            StrataLifecycle::Stopped => (dot("未运行", p.accent2), p.accent2),
+        };
+        let _ = (status_color, title_style);
+        let line1 = vec![
+            Span::raw("│ "),
+            status_span,
+            Span::styled(format!("  {}", if active { "当前" } else { " " }), Style::default().fg(p.muted)),
+        ];
+        out.push(compose_inside(line1, Line::from(Span::styled("│", Style::default().fg(border))), w));
+        let model = truncate_display(&app.effective_local_model(), w.saturating_sub(5));
+        let line2 = if app.strata_status.reachable {
+            vec![
+                Span::raw("│ "),
+                Span::styled(model, Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
+            ]
+        } else if app.strata.has_profile() {
+            vec![
+                Span::raw("│ "),
+                Span::styled(
+                    truncate_display(
+                        &format!("profile: {}", app.strata.profile.clone().unwrap_or_default()),
+                        w.saturating_sub(4),
+                    ),
+                    Style::default().fg(p.muted),
+                ),
+            ]
+        } else {
+            vec![Span::raw("│ "), Span::styled("未发现 Strata profile", Style::default().fg(p.muted))]
+        };
+        out.push(compose_inside(line2, Line::from(Span::styled("│", Style::default().fg(border))), w));
+        out.push(Line::from(Span::styled(
+            format!("╰{}╯", "─".repeat(w.saturating_sub(2))),
+            Style::default().fg(border),
+        )));
+    }
+    out.push(Line::from(""));
+    // 在线 DSH 卡片
+    {
+        let active = app.backend == BackendKind::Dsh;
+        let border = if active { p.purple } else { p.border };
+        out.push(Line::from(Span::styled(
+            format!("╭─ 在线 DSH {}", "─".repeat(w.saturating_sub(14).max(1))),
+            Style::default().fg(border),
+        )));
+        let status_span = match &app.dsh_status {
+            DshConnStatus::Connected => dot("已连接", p.green),
+            DshConnStatus::Connecting => Span::styled("◌ 连接中…", Style::default().fg(p.accent)),
+            DshConnStatus::Disconnected => Span::styled("○ 未登录", Style::default().fg(p.muted)),
+            DshConnStatus::Error(_) => dot("连接失败", p.red),
+        };
+        let line1 = vec![
+            Span::raw("│ "),
+            status_span,
+            Span::styled(format!("  {}", if active { "当前" } else { " " }), Style::default().fg(p.muted)),
+        ];
+        out.push(compose_inside(line1, Line::from(Span::styled("│", Style::default().fg(border))), w));
+        let line2 = match (&app.dsh_account, &app.dsh_status) {
+            (Some(acct), DshConnStatus::Connected) => {
+                let who =
+                    if acct.username.is_empty() { String::new() } else { format!("{}@", acct.username) };
+                let text = truncate_display(
+                    &format!("{who}{}", crate::config::display_authority(&acct.url)),
+                    w.saturating_sub(4),
+                );
+                vec![Span::raw("│ "), Span::styled(text, Style::default().fg(p.text))]
+            }
+            (Some(acct), _) => {
+                let text =
+                    truncate_display(&crate::config::display_authority(&acct.url), w.saturating_sub(4));
+                vec![Span::raw("│ "), Span::styled(text, Style::default().fg(p.muted))]
+            }
+            (None, _) => {
+                vec![Span::raw("│ "), Span::styled("未登录 · F6 登录", Style::default().fg(p.muted))]
+            }
+        };
+        out.push(compose_inside(line2, Line::from(Span::styled("│", Style::default().fg(border))), w));
+        out.push(Line::from(Span::styled(
+            format!("╰{}╯", "─".repeat(w.saturating_sub(2))),
+            Style::default().fg(border),
+        )));
+    }
+    out
+}
+
+fn compose_inside(mut left: Vec<Span<'static>>, right: Line<'static>, width: usize) -> Line<'static> {
+    let lw: usize = left.iter().map(span_width).sum();
+    let rw: usize = right.spans.iter().map(span_width).sum();
+    if lw + rw < width {
+        left.push(Span::raw(" ".repeat(width - lw - rw)));
+        left.extend(right.spans);
+        Line::from(left)
+    } else {
+        Line::from(left)
+    }
+}
+
+pub(super) fn span_width(span: &Span<'_>) -> usize {
+    UnicodeWidthStr::width(span.content.as_ref())
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(span_width).sum()
+}
+
+fn fit_line(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let lw = spans_width(&left);
+    let rw = spans_width(&right);
+    let mut spans = left;
+    if lw + rw < width {
+        spans.push(Span::raw(" ".repeat(width - lw - rw)));
+        spans.extend(right);
+    } else if lw < width && rw > 0 {
+        spans.push(Span::raw(" "));
+        let budget = width.saturating_sub(lw + 1);
+        spans.extend(truncate_spans(right, budget));
+    }
+    Line::from(spans)
+}
+
+fn truncate_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for span in spans {
+        let sw = span_width(&span);
+        if used + sw <= width {
+            used += sw;
+            out.push(span);
+        } else {
+            let budget = width.saturating_sub(used);
+            if budget > 0 {
+                let text = truncate_display(span.content.as_ref(), budget);
+                let style = span.style;
+                out.push(Span::styled(text, style));
+            }
+            break;
+        }
+    }
+    out
+}
+
+// ───────────────────────────── 头部 ─────────────────────────────
+
+fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel).fg(p.text));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let inner = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
+    let width = inner.width as usize;
+
+    let badge = match app.backend {
+        BackendKind::Strata => Span::styled(
+            " ◆ 本地 Strata ",
+            Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD),
+        ),
+        BackendKind::Dsh => {
+            Span::styled(" ◆ 在线 DSH ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD))
+        }
+    };
+    let model = truncate_display(&app.active_model_label(), 34);
+    let title = truncate_display(&app.active_title(), 28);
+    let left = vec![
+        badge,
+        Span::styled(format!(" {model}"), Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  ·  {title}"), Style::default().fg(p.muted)),
+    ];
+
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if app.scroll > 0 {
+        right.push(Span::styled(format!("↥ 上滚 {} 行  ", app.scroll), Style::default().fg(p.accent2)));
+    }
+    let generating = app.active_generating();
+    if generating {
+        right.push(Span::styled(
+            format!("{} 生成中  ", spinner_frame(app.tick)),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
+    match app.backend {
+        BackendKind::Strata => {
+            let (status_span, ctx) = match app.strata_lifecycle {
+                StrataLifecycle::Running => (dot("已连接", p.green), app.strata_status.context_length),
+                StrataLifecycle::Starting => (Span::styled("◌ 启动中…", Style::default().fg(p.accent)), None),
+                StrataLifecycle::Stopping => (Span::styled("◌ 停止中…", Style::default().fg(p.accent)), None),
+                StrataLifecycle::Verifying => {
+                    (Span::styled("◌ 校验中…", Style::default().fg(p.accent)), None)
+                }
+                StrataLifecycle::Unknown => (Span::styled("◌ 检测中…", Style::default().fg(p.muted)), None),
+                StrataLifecycle::Stopped => (dot("未运行", p.accent2), None),
+            };
+            right.push(status_span);
+            if let Some(ctx) = ctx {
+                right
+                    .push(Span::styled(format!("  ctx {}", human_tokens(ctx)), Style::default().fg(p.muted)));
+            }
+            if let Some(tps) = app.last_tps {
+                right.push(Span::styled(format!("  {:.1} tok/s", tps), Style::default().fg(p.muted)));
+            }
+        }
+        BackendKind::Dsh => {
+            match &app.dsh_status {
+                DshConnStatus::Connected => right.push(dot("已连接", p.green)),
+                DshConnStatus::Connecting => {
+                    right.push(Span::styled("◌ 连接中…", Style::default().fg(p.accent)))
+                }
+                DshConnStatus::Disconnected => {
+                    right.push(Span::styled("○ 未登录", Style::default().fg(p.muted)))
+                }
+                DshConnStatus::Error(_) => right.push(dot("连接失败", p.red)),
+            }
+            if app.dsh_run_state.running {
+                right.push(Span::styled("  回合运行中", Style::default().fg(p.accent)));
+            } else if app.dsh_loading_session {
+                right.push(Span::styled("  载入中…", Style::default().fg(p.accent)));
+            }
+        }
+    }
+    let line = fit_line(left, right, width);
+    frame.render_widget(Paragraph::new(line), inner);
+}
+
+// ───────────────────────────── 对话区 ─────────────────────────────
+
+fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
+    if area.width < 6 || area.height == 0 {
+        return;
+    }
+    let inner = Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), area.height);
+    let width = inner.width as usize;
+    let messages: Vec<Message> = app.active_messages().to_vec();
+
+    if messages.is_empty() && app.backend == BackendKind::Dsh && app.dsh_loading_session {
+        let line = Line::from(Span::styled(
+            format!("{} 正在载入 DSH 会话…", spinner_frame(app.tick)),
+            Style::default().fg(p.accent),
+        ));
+        frame.render_widget(Paragraph::new(line), Rect::new(inner.x, inner.y + 1, inner.width, 1));
+        return;
+    }
+    if messages.is_empty() {
+        draw_welcome(frame, inner, app, p);
+        return;
+    }
+
+    let mut lines = build_transcript(&messages, width, app, p);
+    while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
+        lines.pop();
+    }
+    let total = lines.len();
+    let h = inner.height as usize;
+    let max_scroll = total.saturating_sub(h);
+    if app.scroll > max_scroll {
+        app.scroll = max_scroll;
+    }
+    let top = max_scroll.saturating_sub(app.scroll);
+    let window: Vec<Line<'static>> = lines.into_iter().skip(top).take(h).collect();
+    frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), inner);
+}
+
+fn build_transcript(messages: &[Message], width: usize, app: &App, p: &Palette) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if idx > 0 {
+            out.push(Line::from(""));
+        }
+        match msg.role {
+            Role::User => build_user_message(&mut out, msg, width, p),
+            Role::Assistant => build_assistant_message(&mut out, msg, width, app, p),
+            Role::System => build_system_message(&mut out, msg, width, p),
+        }
+    }
+    out
+}
+
+fn build_user_message(out: &mut Vec<Line<'static>>, msg: &Message, width: usize, p: &Palette) {
+    let badge = Span::styled(" 你 ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD));
+    let mut head = vec![
+        badge,
+        Span::styled(format!("  {}", format_clock(msg.created_at)), Style::default().fg(p.muted)),
+    ];
+    if msg.pending {
+        head.push(Span::styled("  · 发送中", Style::default().fg(p.accent)));
+    }
+    out.push(Line::from(head));
+    let base = Style::default().fg(p.text).bg(p.bg);
+    let prefix_style = Style::default().fg(p.accent).bg(p.bg).add_modifier(Modifier::BOLD);
+    let prefix = "▌ ";
+    if !msg.content.is_empty() {
+        push_markdown(out, &msg.content, width, prefix, prefix_style, base, p);
+    }
+}
+
+fn build_assistant_message(
+    out: &mut Vec<Line<'static>>,
+    msg: &Message,
+    width: usize,
+    app: &App,
+    p: &Palette,
+) {
+    let badge = Span::styled(" ✦ MT ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD));
+    let mut head: Vec<Span<'static>> = vec![badge];
+    if let Some(model) = &msg.model
+        && !model.trim().is_empty()
+    {
+        head.push(Span::styled(format!("  {}", truncate_display(model, 30)), Style::default().fg(p.muted)));
+    }
+    if msg.pending {
+        head.push(Span::styled(
+            format!("  {} 生成中…", spinner_frame(app.tick)),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(stats) = &msg.stats
+        && let Some(text) = format_stats(stats)
+    {
+        head.push(Span::styled(format!("  {text}"), Style::default().fg(p.muted)));
+    }
+    out.push(Line::from(head));
+
+    // 思考过程
+    if app.show_reasoning {
+        if let Some(reasoning) = &msg.reasoning
+            && !reasoning.trim().is_empty()
+        {
+            out.push(Line::from(Span::styled(
+                "  ⋯ 思考过程",
+                Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+            )));
+            let style = Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC);
+            let prefix_style = Style::default().fg(p.border).bg(p.bg);
+            let content_w = width.saturating_sub(2).max(8);
+            for raw in reasoning.split('\n') {
+                for part in wrap_line(raw, content_w) {
+                    out.push(Line::from(vec![Span::styled("│ ", prefix_style), Span::styled(part, style)]));
+                }
+            }
+        }
+    } else if msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+        out.push(Line::from(Span::styled("  ⋯ 思考过程已折叠（Ctrl+O 显示）", Style::default().fg(p.muted))));
+    }
+
+    // 工具调用
+    for tool in &msg.tool_calls {
+        let icon_color = if tool.is_error { p.red } else { p.accent2 };
+        let mut spans = vec![
+            Span::styled("  ⚙ ", Style::default().fg(icon_color).add_modifier(Modifier::BOLD)),
+            Span::styled(tool.name.clone(), Style::default().fg(icon_color).add_modifier(Modifier::BOLD)),
+        ];
+        if !tool.summary.is_empty() {
+            let remaining = width.saturating_sub(5 + UnicodeWidthStr::width(tool.name.as_str()));
+            spans.push(Span::styled(
+                format!("  {}", truncate_display(&tool.summary, remaining.max(8))),
+                Style::default().fg(p.muted),
+            ));
+        }
+        out.push(Line::from(spans));
+    }
+
+    // 正文
+    let base = Style::default().fg(p.text).bg(p.bg);
+    let prefix_style = Style::default().fg(p.purple).bg(p.bg).add_modifier(Modifier::BOLD);
+    if !msg.content.is_empty() {
+        push_markdown(out, &msg.content, width, "  ", prefix_style, base, p);
+    } else if msg.pending
+        && msg.reasoning.as_deref().unwrap_or("").trim().is_empty()
+        && msg.tool_calls.is_empty()
+    {
+        out.push(Line::from(Span::styled(
+            format!("  {} 正在思考…", spinner_frame(app.tick)),
+            Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+        )));
+    }
+
+    if let Some(err) = &msg.error {
+        let color = if err.contains("取消") { p.accent2 } else { p.red };
+        let text_w = width.saturating_sub(4).max(8);
+        for (i, part) in wrap_line(err, text_w).into_iter().enumerate() {
+            let prefix = if i == 0 { "  ⚠ " } else { "    " };
+            out.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled(part, Style::default().fg(color)),
+            ]));
+        }
+    }
+}
+
+fn format_stats(stats: &MessageStats) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(t) = stats.completion_tokens {
+        parts.push(format!("{t} tok"));
+    } else if let Some(t) = stats.total_tokens {
+        parts.push(format!("{t} tok"));
+    }
+    if let Some(tps) = stats.tok_per_sec {
+        parts.push(format!("{tps:.1} tok/s"));
+    }
+    if let Some(ms) = stats.elapsed_ms
+        && ms >= 100
+    {
+        parts.push(format!("{:.1}s", ms as f64 / 1000.0));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn build_system_message(out: &mut Vec<Line<'static>>, msg: &Message, width: usize, p: &Palette) {
+    let base = Style::default().fg(p.muted).bg(p.bg);
+    let prefix_style = Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD);
+    let content_w = width.saturating_sub(2).max(8);
+    let mut first = true;
+    for raw in msg.content.split('\n') {
+        if raw.trim().is_empty() {
+            out.push(Line::from(""));
+            continue;
+        }
+        for part in wrap_line(raw, content_w) {
+            let prefix = if first { "ⓘ " } else { "  " };
+            out.push(Line::from(vec![Span::styled(prefix, prefix_style), Span::styled(part, base)]));
+            first = false;
+        }
+    }
+}
+
+/// 轻量 Markdown 渲染：标题、列表、引用、代码块、行内 **粗体** 与 `代码`。
+fn push_markdown(
+    out: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    prefix: &'static str,
+    prefix_style: Style,
+    base_style: Style,
+    p: &Palette,
+) {
+    let prefix_w = UnicodeWidthStr::width(prefix);
+    let content_w = width.saturating_sub(prefix_w).max(8);
+    let mut in_code = false;
+    for raw in text.split('\n') {
+        let line_trim = raw.trim_start();
+        if line_trim.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            let code_base = Style::default().fg(p.code).bg(p.code_bg);
+            if raw.trim().is_empty() {
+                out.push(Line::from(vec![
+                    Span::styled(prefix.to_string(), Style::default().bg(p.code_bg)),
+                    Span::styled("│ ".to_string(), Style::default().fg(p.muted).bg(p.code_bg)),
+                    Span::styled(" ".to_string(), code_base),
+                ]));
+                continue;
+            }
+            let code_lines = wrap_line(raw, content_w.saturating_sub(2));
+            for cl in code_lines {
+                out.push(Line::from(vec![
+                    Span::styled(prefix.to_string(), Style::default().bg(p.code_bg)),
+                    Span::styled("│ ".to_string(), Style::default().fg(p.muted).bg(p.code_bg)),
+                    Span::styled(cl, code_base),
+                ]));
+            }
+            continue;
+        }
+        if raw.trim().is_empty() {
+            out.push(Line::from(Span::styled(prefix.to_string(), prefix_style)));
+            continue;
+        }
+        let indent = raw.len() - line_trim.len();
+        let indent_spaces = " ".repeat(indent.min(6));
+        let (line_prefix_owned, processed, line_style): (String, String, Style) = if let Some(rest) =
+            strip_heading(line_trim)
+        {
+            (prefix.to_string(), rest.to_string(), base_style.fg(p.accent2).add_modifier(Modifier::BOLD))
+        } else if let Some(rest) = line_trim.strip_prefix("> ") {
+            (format!("{prefix}┃ "), rest.to_string(), base_style.fg(p.muted).add_modifier(Modifier::ITALIC))
+        } else if line_trim == "---" || line_trim == "***" {
+            (prefix.to_string(), "─".repeat(content_w.min(24)), base_style.fg(p.border))
+        } else if let Some(rest) = line_trim
+            .strip_prefix("- ")
+            .or_else(|| line_trim.strip_prefix("* "))
+            .or_else(|| line_trim.strip_prefix("+ "))
+        {
+            (prefix.to_string(), format!("{indent_spaces}• {rest}"), base_style)
+        } else {
+            (prefix.to_string(), format!("{indent_spaces}{line_trim}"), base_style)
+        };
+        let lp_w = UnicodeWidthStr::width(line_prefix_owned.as_str());
+        let wrap_w = width.saturating_sub(lp_w).max(8);
+        let quoted = line_prefix_owned.contains('┃');
+        let lp_style = if quoted { Style::default().fg(p.border).bg(p.bg) } else { prefix_style };
+        for (i, part) in wrap_line(&processed, wrap_w).into_iter().enumerate() {
+            let lp = if quoted && i > 0 { format!("{}  ", prefix) } else { line_prefix_owned.clone() };
+            let lp_style_use = if quoted && i > 0 { prefix_style } else { lp_style };
+            let mut spans = vec![Span::styled(lp, lp_style_use)];
+            if processed.starts_with('─') && processed.chars().all(|c| c == '─') {
+                spans.push(Span::styled(part, line_style));
+            } else {
+                spans.extend(parse_inline(&part, line_style, p));
+            }
+            out.push(Line::from(spans));
+        }
+    }
+}
+
+fn strip_heading(line: &str) -> Option<&str> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &line[hashes..];
+        if let Some(stripped) = rest.strip_prefix(' ') {
+            return Some(stripped.trim());
+        }
+    }
+    None
+}
+
+pub(super) fn parse_inline(text: &str, base: Style, p: &Palette) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    let flush = |plain: &mut String, spans: &mut Vec<Span<'static>>| {
+        if !plain.is_empty() {
+            spans.push(Span::styled(std::mem::take(plain), base));
+        }
+    };
+    while !rest.is_empty() {
+        let bold_pos = rest.find("**");
+        let code_pos = rest.find('`');
+        let next = match (bold_pos, code_pos) {
+            (None, None) => None,
+            (Some(b), None) => Some((b, 0)),
+            (None, Some(c)) => Some((c, 1)),
+            (Some(b), Some(c)) => Some(if b <= c { (b, 0) } else { (c, 1) }),
+        };
+        let Some((pos, kind)) = next else {
+            plain.push_str(rest);
+            break;
+        };
+        if pos > 0 {
+            plain.push_str(&rest[..pos]);
+            rest = &rest[pos..];
+        }
+        if kind == 0 {
+            if let Some(end) = rest[2..].find("**")
+                && end > 0
+            {
+                flush(&mut plain, &mut spans);
+                let bold_text = &rest[2..2 + end];
+                spans.push(Span::styled(bold_text.to_string(), base.add_modifier(Modifier::BOLD)));
+                rest = &rest[2 + end + 2..];
+                continue;
+            }
+            plain.push_str("**");
+            rest = &rest[2..];
+        } else if let Some(end) = rest[1..].find('`') {
+            flush(&mut plain, &mut spans);
+            let code_text = &rest[1..1 + end];
+            spans.push(Span::styled(code_text.to_string(), base.fg(p.code).bg(p.code_bg)));
+            rest = &rest[1 + end + 1..];
+        } else {
+            plain.push('`');
+            rest = &rest[1..];
+        }
+    }
+    flush(&mut plain, &mut spans);
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    spans
+}
+
+// ───────────────────────────── 欢迎页 ─────────────────────────────
+
+fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel).fg(p.text));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height < 3 {
+        return;
+    }
+    let width = inner.width.saturating_sub(4) as usize;
+    let x = inner.x + 2;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let title_style = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
+    lines.push(Line::from(vec![
+        Span::styled("◆ MT", title_style),
+        Span::styled("  ·  AI-TUI", Style::default().fg(p.accent2).add_modifier(Modifier::BOLD)),
+        Span::styled("   本地优先的终端 AI 工作台", Style::default().fg(p.muted)),
+    ]));
+    lines.push(Line::from(""));
+
+    // 本地 Strata 卡片
+    let strata_dot =
+        if app.strata_status.reachable { dot("运行中", p.green) } else { dot("未运行", p.accent2) };
+    let mut l1 = vec![
+        Span::styled(" 本地 Strata ", Style::default().fg(p.panel).bg(p.accent).add_modifier(Modifier::BOLD)),
+        Span::raw(" "),
+        strata_dot,
+    ];
+    l1.push(Span::styled(format!("   {}", app.strata.effective_base_url), Style::default().fg(p.muted)));
+    lines.push(Line::from(l1));
+    let model_line = format!(
+        "   模型 {}  ·  profile {}  ·  {}",
+        app.effective_local_model(),
+        app.strata.profile.clone().unwrap_or_else(|| "未发现".to_string()),
+        if app.strata.cli_installed { "strata CLI 已就绪" } else { "strata CLI 未找到" }
+    );
+    lines.push(Line::from(Span::styled(
+        format!("   {}", truncate_display(&model_line, width.saturating_sub(4))),
+        Style::default().fg(p.text),
+    )));
+    let strata_hint = if app.strata_status.reachable {
+        "   本地模型已就绪：直接在下方输入消息即可开始完全本地的对话。".to_string()
+    } else {
+        "   按 F4 打开控制台后按 S 启动运行时；首次加载模型可能需要一两分钟。".to_string()
+    };
+    lines.push(Line::from(Span::styled(truncate_display(&strata_hint, width), Style::default().fg(p.muted))));
+    lines.push(Line::from(""));
+
+    // 在线 DSH 卡片
+    let dsh_status_span = match &app.dsh_status {
+        DshConnStatus::Connected => dot("已连接", p.green),
+        DshConnStatus::Connecting => Span::styled("◌ 连接中…", Style::default().fg(p.accent)),
+        DshConnStatus::Disconnected => Span::styled("○ 未登录", Style::default().fg(p.muted)),
+        DshConnStatus::Error(_) => dot("连接失败", p.red),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" 在线 DSH ", Style::default().fg(p.panel).bg(p.purple).add_modifier(Modifier::BOLD)),
+        Span::raw(" "),
+        dsh_status_span,
+    ]));
+    if let Some(acct) = &app.dsh_account {
+        let auth = if acct.username.is_empty() {
+            "无 Basic Auth".to_string()
+        } else {
+            format!("Basic Auth 用户 {}", acct.username)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "   {}  ·  {}  ·  {auth}",
+                acct.display_url(),
+                app.dsh_selected_model
+                    .as_ref()
+                    .map(|m| m.display())
+                    .unwrap_or_else(|| "默认模型".to_string())
+            ),
+            Style::default().fg(p.text),
+        )));
+        if let DshConnStatus::Error(e) = &app.dsh_status {
+            for part in wrap_line(&format!("   连接失败：{e}"), width) {
+                lines.push(Line::from(Span::styled(part, Style::default().fg(p.red))));
+            }
+            lines.push(Line::from(Span::styled(
+                "   按 F6 打开连接面板，再按 R 重新连接或 L 重新登录。",
+                Style::default().fg(p.muted),
+            )));
+        } else if matches!(app.dsh_status, DshConnStatus::Connected) {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "   远端会话 {} 个：按 F3 选择或恢复，输入消息将创建/续写 DSH 会话。",
+                    app.dsh_sessions.len()
+                ),
+                Style::default().fg(p.muted),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "   正在握手 /connect 并读取会话与模型目录…",
+                Style::default().fg(p.muted),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "   连接在线的 DSH Web：输入 /login 或按 F6，填写服务器地址、用户名/密码（HTTP Basic Auth）与 API 令牌。",
+            Style::default().fg(p.text),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(vec![
+        Span::styled(" 快速开始 ", Style::default().fg(p.panel).bg(p.accent2).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "  Enter 发送 · Shift+Enter / Ctrl+J 换行 · 输入 / 打开命令菜单",
+            Style::default().fg(p.text),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        "   /login 登录在线 DSH  ·  /strata 本地控制台  ·  /model 选择模型  ·  /sessions 会话列表  ·  ? 查看全部快捷键",
+        Style::default().fg(p.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        "   隐私：本地 Strata 模式下，对话与模型推理均只在本机进行；在线 DSH 仅在你主动登录并切换后端后才会连接。",
+        Style::default().fg(p.muted),
+    )));
+
+    // 按宽度重新折行（放不下的行退化为单色折行）并裁剪高度
+    let mut final_lines: Vec<Line<'static>> = Vec::new();
+    for line in lines {
+        let raw_width: usize = line.spans.iter().map(span_width).sum();
+        if raw_width <= width {
+            final_lines.push(line);
+        } else {
+            let raw: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let base_style = line.spans.first().map(|s| s.style).unwrap_or_default();
+            for part in wrap_line(&raw, width) {
+                final_lines.push(Line::from(Span::styled(part, base_style)));
+            }
+        }
+    }
+    let max_rows = inner.height as usize;
+    if final_lines.len() > max_rows {
+        final_lines.truncate(max_rows);
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(final_lines)).style(Style::default().bg(p.panel)),
+        Rect::new(x, inner.y, inner.width.saturating_sub(4), inner.height),
+    );
+}
+
+// ───────────────────────────── 输入框 ─────────────────────────────
+
+pub(super) struct InputLayout {
+    pub lines: Vec<String>,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    pub visible_rows: usize,
+}
+
+pub(super) fn layout_input(text: &str, cursor: usize, width: usize, max_rows: usize) -> InputLayout {
+    let width = width.max(1);
+    let max_rows = max_rows.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    let mut cursor_pos: Option<(usize, usize)> = None;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if idx == cursor {
+            cursor_pos = Some((lines.len(), cur_w));
+        }
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            continue;
+        }
+        let cw = ch.width().unwrap_or(0);
+        if cur_w + cw > width && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push(ch);
+        cur_w += cw;
+    }
+    if cursor_pos.is_none() {
+        cursor_pos = Some((lines.len(), cur_w));
+    }
+    lines.push(cur);
+    let total_rows = lines.len().max(1);
+    let (crow, ccol) = cursor_pos.unwrap_or((0, 0));
+    let visible_rows = total_rows.min(max_rows);
+    let window_start = (crow + 1).saturating_sub(visible_rows).min(total_rows.saturating_sub(visible_rows));
+    let window_lines: Vec<String> = lines.into_iter().skip(window_start).take(visible_rows).collect();
+    let _ = total_rows;
+    InputLayout {
+        lines: window_lines,
+        cursor_row: crow.saturating_sub(window_start),
+        cursor_col: ccol,
+        visible_rows,
+    }
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &InputLayout) {
+    let border = if app.active_generating() { p.border } else { p.accent };
+    let title = if app.editor.is_empty() {
+        " 输入 ".to_string()
+    } else {
+        format!(" 输入 · {} 字 ", app.editor.char_count())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(p.panel))
+        .title(Span::styled(title, Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let text_rect = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
+    if app.editor.is_empty() {
+        let placeholder = "给 MT 发消息…  输入 / 打开命令 · ? 查看帮助";
+        let ph = truncate_display(placeholder, text_rect.width as usize);
+        frame.render_widget(
+            Paragraph::new(Span::styled(ph, Style::default().fg(p.muted).bg(p.panel))),
+            Rect::new(text_rect.x, text_rect.y, text_rect.width, 1),
+        );
+    } else {
+        let lines: Vec<Line<'static>> = layout
+            .lines
+            .iter()
+            .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(p.text).bg(p.panel))))
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), text_rect);
+    }
+    // 只在没有弹层时显示输入光标；登录弹层会自行放置光标。
+    if app.overlay.is_none() {
+        let cx = text_rect.x + (layout.cursor_col as u16).min(text_rect.width.saturating_sub(1));
+        let cy = text_rect.y + (layout.cursor_row as u16).min(text_rect.height.saturating_sub(1));
+        frame.set_cursor_position(Position::new(cx, cy));
+    }
+}
+
+// ───────────────────────────── 状态栏与命令菜单 ─────────────────────────────
+
+fn toast_color(level: ToastLevel, p: &Palette) -> Color {
+    match level {
+        ToastLevel::Info => p.accent,
+        ToastLevel::Success => p.green,
+        ToastLevel::Warn => p.accent2,
+        ToastLevel::Error => p.red,
+    }
+}
+
+fn status_hints(app: &App, popup_open: bool) -> Vec<Span<'static>> {
+    if popup_open {
+        return vec![Span::raw(" ↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭 ")];
+    }
+    if app.active_generating() {
+        return vec![
+            Span::raw(" "),
+            Span::styled("Esc 取消生成", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" · 仍可输入，完成后发送 · /help "),
+        ];
+    }
+    vec![Span::raw(" Enter 发送 · Shift+Enter 换行 · Esc 清空/取消 · / 命令 · ? 帮助 ")]
+}
+
+fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    let bg = Style::default().bg(p.panel_alt).fg(p.text);
+    frame.render_widget(Block::default().style(bg), area);
+    if area.width < 10 || area.height == 0 {
+        return;
+    }
+    let width = area.width.saturating_sub(2) as usize;
+    let inner = Rect::new(area.x + 1, area.y, width as u16, 1);
+    let popup_open = !app.menu_matches().is_empty() && app.overlay.is_none();
+
+    let right = vec![Span::styled(
+        format!(
+            "{} {} · {} ",
+            dot_char(app),
+            app.backend.short_label(),
+            truncate_display(&app.active_model_label(), 28)
+        ),
+        Style::default().fg(p.muted).bg(p.panel_alt),
+    )];
+
+    let left = if let Some(toast) = &app.toast {
+        let color = toast_color(toast.level, p);
+        let icon = match toast.level {
+            ToastLevel::Info => "ℹ",
+            ToastLevel::Success => "✔",
+            ToastLevel::Warn => "⚠",
+            ToastLevel::Error => "✖",
+        };
+        vec![Span::styled(
+            format!(" {icon} {} ", truncate_display(&toast.text, width.saturating_sub(28))),
+            Style::default().fg(color).bg(p.panel_alt).add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        let mut spans =
+            vec![Span::styled(" MT ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD))];
+        for mut h in status_hints(app, popup_open) {
+            h.style = if h.style == Style::default() {
+                Style::default().fg(p.muted).bg(p.panel_alt)
+            } else {
+                h.style.fg(p.accent).bg(p.panel_alt)
+            };
+            spans.push(h);
+        }
+        spans
+    };
+    let line = fit_line(left, right, width);
+    frame.render_widget(Paragraph::new(line).style(bg), inner);
+}
+
+fn dot_char(app: &App) -> &'static str {
+    match app.backend {
+        BackendKind::Strata => {
+            if app.strata_status.reachable {
+                "●"
+            } else {
+                "○"
+            }
+        }
+        BackendKind::Dsh => {
+            if matches!(app.dsh_status, DshConnStatus::Connected) {
+                "●"
+            } else {
+                "○"
+            }
+        }
+    }
+}
+
+fn draw_command_popup(frame: &mut Frame, transcript: Rect, input: Rect, app: &mut App, p: &Palette) {
+    let matches = app.menu_matches();
+    if matches.is_empty() {
+        return;
+    }
+    let max_rows = 8usize;
+    let selected = app.menu_selected.min(matches.len() - 1);
+    app.menu_selected = selected;
+    let rows = matches.len().min(max_rows);
+    let height = (rows + 2) as u16;
+    let width = 58u16.min(transcript.width.saturating_sub(2)).max(28);
+    let x = input.x + 2;
+    let x = x.min(input.x + input.width.saturating_sub(width));
+    let y = input.y.saturating_sub(height).max(transcript.y);
+    let rect = Rect::new(x, y, width, height);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.accent))
+        .style(Style::default().bg(p.panel))
+        .title(Span::styled(
+            " 命令菜单 ",
+            Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height == 0 || inner.width < 10 {
+        return;
+    }
+    let start = selected.saturating_sub(rows.saturating_sub(1));
+    let visible = rows.min(matches.len().saturating_sub(start));
+    let inner_w = inner.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, cmd) in matches.iter().enumerate().skip(start).take(visible) {
+        let is_sel = i == selected;
+        let row_style = if is_sel {
+            Style::default().bg(p.accent).fg(p.bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(p.panel).fg(p.text)
+        };
+        let marker = if is_sel { "▸ " } else { "  " };
+        let name_w = 11usize;
+        let name = format!("/{:<width$}", cmd.name, width = name_w.saturating_sub(1));
+        let name = truncate_display(&name, name_w);
+        let pad_name =
+            format!("{name}{}", " ".repeat(name_w.saturating_sub(UnicodeWidthStr::width(name.as_str()))));
+        let desc_budget = inner_w.saturating_sub(2 + name_w + 2);
+        let desc = truncate_display(cmd.desc, desc_budget);
+        let mut spans =
+            vec![Span::styled(format!("{marker}{pad_name}"), row_style), Span::styled("  ", row_style)];
+        let desc_style = if is_sel { row_style } else { Style::default().bg(p.panel).fg(p.muted) };
+        spans.push(Span::styled(desc, desc_style));
+        // 填满整行背景
+        let used: usize = spans.iter().map(span_width).sum();
+        if used < inner_w {
+            spans.push(Span::styled(" ".repeat(inner_w - used), row_style));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), inner);
+}

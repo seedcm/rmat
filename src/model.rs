@@ -1,0 +1,400 @@
+//! 会话消息模型，以及 DSH Remote 事件到消息的转换。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::now_millis;
+use crate::util::{collapse_ws, take_chars, title_from_text, truncate_display};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::User => "你",
+            Role::Assistant => "MT",
+            Role::System => "提示",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ToolCallInfo {
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MessageStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tok_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub role: Role,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallInfo>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<MessageStats>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+impl Message {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::User,
+            content: content.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            pending: false,
+            error: None,
+            model: None,
+            stats: None,
+            created_at: now_millis(),
+        }
+    }
+
+    pub fn assistant_pending(model: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::Assistant,
+            content: String::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            pending: true,
+            error: None,
+            model: Some(model.into()),
+            stats: None,
+            created_at: now_millis(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        let mut m = Self::assistant_pending("");
+        m.content = content.into();
+        m.pending = false;
+        if m.model.as_deref() == Some("") {
+            m.model = None;
+        }
+        m
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: Role::System,
+            content: content.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            pending: false,
+            error: None,
+            model: None,
+            stats: None,
+            created_at: now_millis(),
+        }
+    }
+
+    pub fn has_visible_content(&self) -> bool {
+        !self.content.trim().is_empty()
+            || self.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
+            || !self.tool_calls.is_empty()
+            || self.error.is_some()
+    }
+}
+
+/// 供 OpenAI 兼容接口使用的对话轮次。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+/// 把本地会话消息转换为模型请求历史（不包含系统提示、流式占位与空消息）。
+pub fn history_to_turns(messages: &[Message]) -> Vec<ChatTurn> {
+    let mut turns = Vec::new();
+    for m in messages {
+        if m.pending {
+            continue;
+        }
+        let role = match m.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::System => continue,
+        };
+        if m.content.trim().is_empty() {
+            continue;
+        }
+        turns.push(ChatTurn { role: role.to_string(), content: m.content.clone() });
+    }
+    turns
+}
+
+/// 根据第一条用户消息生成会话标题。
+pub fn title_for_messages(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .find(|m| m.role == Role::User && !m.content.trim().is_empty())
+        .map(|m| title_from_text(&m.content, 46))
+        .unwrap_or_else(|| "新会话".to_string())
+}
+
+/// 从 DSH `session/events` 返回的 records 中还原可读消息。
+///
+/// 仅呈现用户真正输入的 `user/message`（`source.kind == "user"`）、
+/// 助手的文本/思考/工具调用，以及出错的 `turn/end`；系统提醒、工具原始输出等不进入正文。
+pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
+    let mut out = Vec::new();
+    for record in records {
+        let event = record.get("event").unwrap_or(record);
+        let Some(typ) = event.get("type").and_then(Value::as_str) else { continue };
+        let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        let time = event.get("time").and_then(Value::as_i64).unwrap_or_else(now_millis);
+        let data = event.get("data").cloned().unwrap_or(Value::Null);
+        match typ {
+            "user/message" => {
+                let source_kind = data.pointer("/source/kind").and_then(Value::as_str).unwrap_or("user");
+                if source_kind != "user" {
+                    continue;
+                }
+                let text = extract_text_parts(data.get("content"));
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let mut m = Message::user(text.trim().to_string());
+                m.id = format!("dsh-{seq}");
+                m.created_at = time;
+                out.push(m);
+            }
+            "assistant/message" => {
+                let message = data.get("message");
+                let blocks = message
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut tools = Vec::new();
+                for block in &blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                text.push_str(t);
+                            }
+                        }
+                        Some("reasoning") => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                reasoning.push_str(t);
+                            }
+                        }
+                        Some("tool-call") => {
+                            let name =
+                                block.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+                            let summary = summarize_tool_args(block.get("arguments"));
+                            tools.push(ToolCallInfo { name, summary, is_error: false });
+                        }
+                        _ => {}
+                    }
+                }
+                let reasoning = reasoning.trim().to_string();
+                let text = text.trim().to_string();
+                if text.is_empty() && reasoning.is_empty() && tools.is_empty() {
+                    continue;
+                }
+                let mut m = Message {
+                    id: format!("dsh-{seq}"),
+                    role: Role::Assistant,
+                    content: text,
+                    reasoning: (!reasoning.is_empty()).then_some(reasoning),
+                    tool_calls: tools,
+                    pending: false,
+                    error: None,
+                    model: message
+                        .and_then(|msg| msg.pointer("/source/model"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    stats: None,
+                    created_at: time,
+                };
+                m.created_at = time;
+                out.push(m);
+            }
+            "turn/end" => {
+                let kind = data.pointer("/reason/kind").and_then(Value::as_str).unwrap_or("");
+                if kind == "error" {
+                    let detail = data
+                        .pointer("/reason/message")
+                        .and_then(Value::as_str)
+                        .or_else(|| data.pointer("/reason/error").and_then(Value::as_str))
+                        .unwrap_or("未知错误");
+                    let mut m = Message::system(format!("DSH 回合出错：{detail}"));
+                    m.created_at = time;
+                    out.push(m);
+                }
+            }
+            "session/title" => {
+                // 标题由 projections / 会话列表提供，不在这里生成消息。
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn extract_text_parts(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    Value::String(s) => text.push_str(s),
+                    Value::Object(_) => {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        } else if let Some(t) = part.pointer("/source/text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            text
+        }
+        Some(Value::Object(obj)) => obj.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 从工具调用参数里提取一句可读摘要。
+pub fn summarize_tool_args(arguments: Option<&Value>) -> String {
+    let parsed: Option<Value> = match arguments {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(v) => Some(v.clone()),
+        None => None,
+    };
+    let value = parsed.unwrap_or(Value::Null);
+    if let Some(obj) = value.as_object() {
+        for key in ["description", "command", "cmd", "file_path", "path", "query", "pattern", "url", "prompt"]
+        {
+            if let Some(Value::String(s)) = obj.get(key) {
+                let line = collapse_ws(s);
+                if !line.is_empty() {
+                    return truncate_display(&line, 88);
+                }
+            }
+        }
+        for v in obj.values() {
+            if let Value::String(s) = v {
+                let line = collapse_ws(s);
+                if !line.is_empty() {
+                    return truncate_display(&line, 88);
+                }
+            }
+        }
+        return String::new();
+    }
+    if let Value::String(s) = value {
+        return truncate_display(&collapse_ws(&s), 88);
+    }
+    String::new()
+}
+
+/// 把 DSH 会话的新事件截取为较短的标签（用于状态栏/调试，不展示给用户）。
+pub fn short_id(id: &str) -> String {
+    if id.chars().count() <= 14 { id.to_string() } else { take_chars(id, 12) + "…" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn builds_history_without_system_or_pending() {
+        let msgs = vec![
+            Message::system("notice"),
+            Message::user("hi"),
+            Message::assistant("hello"),
+            Message::assistant_pending("model"),
+        ];
+        let turns = history_to_turns(&msgs);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].role, "user");
+        assert_eq!(turns[1].role, "assistant");
+    }
+
+    #[test]
+    fn converts_dsh_events_to_messages() {
+        let records = vec![
+            json!({"type":"event","event":{"type":"user/message","seq":9,"time":100,"data":{"content":[{"type":"text","text":"你好"}],"source":{"kind":"user"}}}}),
+            json!({"type":"event","event":{"type":"user/message","seq":10,"time":100,"data":{"content":[{"type":"text","text":"<system-reminder>"}],"source":{"kind":"system"}}}}),
+            json!({"type":"event","event":{"type":"assistant/message","seq":19,"time":110,"data":{"message":{"role":"assistant","content":[{"type":"reasoning","text":"想一想"},{"type":"text","text":"你好！"},{"type":"tool-call","name":"run_code","arguments":"{\"description\":\"列目录\",\"code\":\"ls\"}"}],"source":{"model":"qwen4"}}}}}),
+            json!({"type":"event","event":{"type":"turn/end","seq":21,"time":120,"data":{"turn":1,"reason":{"kind":"completed"}}}}),
+        ];
+        let msgs = messages_from_dsh_events(&records);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[0].content, "你好");
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].content, "你好！");
+        assert_eq!(msgs[1].reasoning.as_deref(), Some("想一想"));
+        assert_eq!(msgs[1].model.as_deref(), Some("qwen4"));
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[1].tool_calls[0].name, "run_code");
+        assert_eq!(msgs[1].tool_calls[0].summary, "列目录");
+    }
+
+    #[test]
+    fn error_turn_end_becomes_notice() {
+        let records = vec![
+            json!({"event":{"type":"turn/end","seq":3,"time":1,"data":{"reason":{"kind":"error","message":"boom"}}}}),
+        ];
+        let msgs = messages_from_dsh_events(&records);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, Role::System);
+        assert!(msgs[0].content.contains("boom"));
+    }
+
+    #[test]
+    fn tool_arg_summary_prefers_description() {
+        let v = json!("{\"code\":\"x\",\"description\":\"检查状态\"}");
+        assert_eq!(summarize_tool_args(Some(&v)), "检查状态");
+        let v = json!({"command": "ls -la\n pwd"});
+        assert_eq!(summarize_tool_args(Some(&v)), "ls -la pwd");
+    }
+}

@@ -1,0 +1,15 @@
+//! MT (AI-TUI)：本地 Strata + 在线 DSH 的终端 AI 工作台。
+
+pub mod app;
+pub mod cli;
+pub mod config;
+pub mod dsh;
+pub mod input;
+pub mod model;
+pub mod openai;
+pub mod session;
+pub mod strata;
+pub mod theme;
+pub mod tui;
+pub mod ui;
+pub mod util;

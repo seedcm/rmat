@@ -1,0 +1,196 @@
+//! 无依赖的小工具：按显示宽度折行、截断、相对时间与 spinner。
+
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// 把一行文本按终端显示宽度折行。优先在空格处断开；CJK 等无空格文本按字符断开。
+pub fn wrap_line(text: &str, max_width: usize) -> Vec<String> {
+    let max_width = max_width.max(1);
+    let expanded = text.replace('\t', "    ");
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    let mut last_space: Option<usize> = None;
+
+    for ch in expanded.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if cur_w + cw > max_width && !cur.is_empty() {
+            if ch == ' ' {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+                last_space = None;
+                continue;
+            }
+            if let Some(bi) = last_space {
+                let head = cur[..bi].trim_end().to_string();
+                let rest = cur[bi + 1..].to_string();
+                if !head.is_empty() {
+                    out.push(head);
+                }
+                cur = rest;
+                cur_w = UnicodeWidthStr::width(cur.as_str());
+                last_space = None;
+            } else {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            if cur_w + cw > max_width && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+        }
+        if ch == ' ' && cur.is_empty() && !out.is_empty() {
+            // 折行后的行首空格丢弃
+            continue;
+        }
+        if ch == ' ' && !cur.is_empty() {
+            last_space = Some(cur.len());
+        }
+        cur.push(ch);
+        cur_w += cw;
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur.trim_end().to_string());
+    }
+    out
+}
+
+/// 把可能含换行的文本按宽度折行。
+pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        out.extend(wrap_line(raw, max_width));
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// 按显示宽度截断并追加省略号。
+pub fn truncate_display(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let single = collapse_ws(text);
+    if UnicodeWidthStr::width(single.as_str()) <= max_width {
+        return single;
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in single.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// 把换行与连续空白折叠为单个空格。
+pub fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 截取最多 `max_chars` 个字符（按 Unicode 标量，不破坏 UTF-8）。
+pub fn take_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// 字符数（非字节数）。
+pub fn char_len(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// 将字符索引转换为字节索引；越界时返回 `text.len()`。
+pub fn byte_index(text: &str, char_idx: usize) -> usize {
+    text.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(text.len())
+}
+
+/// 生成会话标题：取第一句话并截断。
+pub fn title_from_text(text: &str, max_width: usize) -> String {
+    let single = collapse_ws(text);
+    if single.is_empty() {
+        return "新会话".to_string();
+    }
+    truncate_display(&single, max_width.max(8))
+}
+
+pub fn relative_time(ms: i64) -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let diff = now - ms;
+    if diff < 0 {
+        return "刚刚".to_string();
+    }
+    let mins = diff / 60_000;
+    if mins < 1 {
+        "刚刚".to_string()
+    } else if mins < 60 {
+        format!("{mins} 分钟前")
+    } else if mins < 60 * 24 {
+        format!("{} 小时前", mins / 60)
+    } else if mins < 60 * 24 * 7 {
+        format!("{} 天前", mins / (60 * 24))
+    } else {
+        crate::config::format_timestamp(ms)
+    }
+}
+
+pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub fn spinner_frame(tick: u64) -> &'static str {
+    SPINNER[(tick as usize) % SPINNER.len()]
+}
+
+pub fn human_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_ascii_at_word_boundaries() {
+        let lines = wrap_line("hello wonderful world", 12);
+        assert_eq!(lines, vec!["hello", "wonderful", "world"]);
+    }
+
+    #[test]
+    fn wraps_long_word_and_cjk() {
+        assert_eq!(wrap_line("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        let lines = wrap_line("你好世界你好", 4);
+        assert_eq!(lines, vec!["你好", "世界", "你好"]);
+        assert!(lines.iter().all(|l| UnicodeWidthStr::width(l.as_str()) <= 4));
+    }
+
+    #[test]
+    fn wraps_multiline_text() {
+        let lines = wrap_text("a\n\nb", 10);
+        assert_eq!(lines, vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn truncates_by_display_width() {
+        assert_eq!(truncate_display("abcdef", 4), "abc…");
+        assert_eq!(truncate_display("你好世界", 4), "你…");
+        assert_eq!(truncate_display("short", 10), "short");
+    }
+
+    #[test]
+    fn char_indices_are_utf8_safe() {
+        let s = "a你b";
+        assert_eq!(byte_index(s, 2), 4);
+        assert_eq!(char_len(s), 3);
+        assert_eq!(take_chars(s, 2), "a你");
+    }
+}
