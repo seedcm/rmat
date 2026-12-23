@@ -8,8 +8,9 @@ pub(crate) mod perm;
 mod project;
 mod queue;
 mod session_ops;
+mod thinking;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,6 +79,7 @@ pub enum OverlayKind {
     Rename,
     Save,
     Projects,
+    Rounds,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +280,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/project [项目路径]",
         desc: "设置当前会话项目地址；不带参数打开项目会话选择器（按项目查看/选择会话）",
     },
+    CommandSpec {
+        name: "rounds",
+        usage: "/rounds",
+        desc: "历史对话选择：跳到对应需求的思考过程并高亮（Alt+H）",
+    },
     CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
     CommandSpec {
@@ -343,6 +350,15 @@ pub struct HistoryEntry {
     /// 该会话所属项目地址（本地路径 / DSH 工作目录）。
     pub project_path: String,
     pub updated_at: i64,
+}
+
+/// 当前会话中的一轮历史对话（需求）及其关联的思考过程消息 ID。
+#[derive(Debug, Clone)]
+pub struct RoundEntry {
+    pub demand: String,
+    pub created_at: i64,
+    pub thinking_ids: Vec<String>,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -646,6 +662,15 @@ pub struct App {
     pub projects_selected: usize,
     pub projects_scroll: usize,
     pub projects_editor: Option<InputEditor>,
+
+    // 思考过程折叠、历史对话定位与工具调用展示
+    pub expanded_thinking: HashSet<String>,
+    pub highlight_thinking: Option<String>,
+    pub think_scroll_to_focus: bool,
+    pub pending_thinking_focus: bool,
+    pub rounds_entries: Vec<RoundEntry>,
+    pub rounds_selected: usize,
+    pub rounds_scroll: usize,
 }
 
 impl App {
@@ -817,6 +842,13 @@ impl App {
             projects_selected: 0,
             projects_scroll: 0,
             projects_editor: None,
+            expanded_thinking: HashSet::new(),
+            highlight_thinking: None,
+            think_scroll_to_focus: false,
+            pending_thinking_focus: false,
+            rounds_entries: Vec::new(),
+            rounds_selected: 0,
+            rounds_scroll: 0,
         }
     }
 
@@ -1679,6 +1711,7 @@ impl App {
                     self.backend = BackendKind::Dsh;
                     self.scroll = 0;
                     self.think_scroll = 0;
+                    self.reset_thinking_view();
                     self.spawn_refresh_dsh_sessions();
                     self.toast(ToastLevel::Info, "已切换到在线 DSH");
                     true
@@ -1686,6 +1719,7 @@ impl App {
                     self.backend = BackendKind::Dsh;
                     self.scroll = 0;
                     self.think_scroll = 0;
+                    self.reset_thinking_view();
                     self.toast(ToastLevel::Info, "正在连接在线 DSH…");
                     self.spawn_dsh_connect(account, false);
                     true
@@ -1740,6 +1774,7 @@ impl App {
                 self.backend = kind.clone();
                 self.scroll = 0;
                 self.think_scroll = 0;
+                self.reset_thinking_view();
                 self.overlay = None;
                 self.refresh_local_sessions();
                 self.toast(ToastLevel::Info, format!("已切换到{}", self.backend_display_name()));
@@ -1897,6 +1932,7 @@ impl App {
         self.local_session.project_path = project;
         self.scroll = 0;
         self.think_scroll = 0;
+        self.reset_thinking_view();
         self.refresh_local_sessions();
         true
     }
@@ -1916,6 +1952,7 @@ impl App {
         }
         self.scroll = 0;
         self.think_scroll = 0;
+        self.reset_thinking_view();
         self.refresh_local_sessions();
         self.toast(ToastLevel::Success, "已清空当前会话");
     }
@@ -1942,6 +1979,7 @@ impl App {
                 }
                 self.scroll = 0;
                 self.think_scroll = 0;
+                self.reset_thinking_view();
                 self.overlay = None;
                 self.refresh_local_sessions();
                 self.toast(
@@ -2120,6 +2158,7 @@ impl App {
         ) {
             self.overlay = None;
         }
+        self.reset_thinking_view();
         if self.backend == BackendKind::Dsh {
             let _ = self.switch_backend_internal(BackendKind::Strata);
         }
@@ -2350,6 +2389,7 @@ impl App {
         self.dsh_loading_session = false;
         self.scroll = 0;
         self.think_scroll = 0;
+        self.reset_thinking_view();
         true
     }
 
@@ -2614,6 +2654,7 @@ impl App {
                 }
                 self.overlay = None;
                 self.load_local_session(&entry.key);
+                self.focus_first_thinking_on_open();
             }
             BackendKind::Dsh => {
                 let connected =
@@ -2623,7 +2664,9 @@ impl App {
                         return;
                     }
                     self.overlay = None;
+                    self.reset_thinking_view();
                     self.spawn_load_dsh_session(entry.key);
+                    self.pending_thinking_focus = true;
                 } else {
                     if entry.remote_only || entry.messages.is_empty() {
                         self.toast(ToastLevel::Warn, "该 DSH 会话尚未缓存到本地：请先登录在线 DSH，再打开");
@@ -2650,6 +2693,8 @@ impl App {
                     self.dsh_loading_session = false;
                     self.scroll = 0;
                     self.think_scroll = 0;
+                    self.reset_thinking_view();
+                    self.focus_first_thinking_on_open();
                     self.overlay = None;
                     self.toast(ToastLevel::Info, "已打开本地缓存的 DSH 会话（离线只读；登录后可继续）");
                 }
@@ -3002,6 +3047,7 @@ impl App {
                     self.refresh_projects_view();
                 }
             }
+            "rounds" | "dialogues" => self.open_rounds_overlay(),
             "queue" => self.open_queue_overlay(),
             "rename" => {
                 let arg = args.trim();
@@ -3672,5 +3718,54 @@ mod tests {
         assert_eq!(cached.project_path, "/remote/new");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn thinking_rounds_fold_highlight_and_focus() {
+        let (mut app, root) = test_app();
+        let mut a1 = Message::assistant("回答一");
+        a1.reasoning = Some("思考一".into());
+        let mut a2 = Message::assistant("回答二");
+        a2.reasoning = Some("思考二".into());
+        app.local_session.messages = vec![Message::user("需求一"), a1, Message::user("需求二"), a2];
+        app.rebuild_rounds_entries();
+        assert_eq!(app.rounds_entries.len(), 2);
+        assert_eq!(app.rounds_entries[0].demand, "需求一");
+        assert_eq!(app.rounds_entries[1].thinking_ids.len(), 1);
+        let id1 = app.rounds_entries[0].thinking_ids[0].clone();
+        let id2 = app.rounds_entries[1].thinking_ids[0].clone();
+        assert_ne!(id1, id2);
+
+        app.open_rounds_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Rounds));
+        assert_eq!(app.rounds_selected, 1);
+        app.rounds_selected = 0;
+        app.apply_rounds_selection();
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.highlight_thinking.as_deref(), Some(id1.as_str()));
+        assert!(app.expanded_thinking.contains(&id1));
+        assert!(!app.expanded_thinking.contains(&id2));
+        assert!(app.think_scroll_to_focus);
+        assert!(app.show_reasoning);
+
+        // Alt+T 折叠/展开当前高亮项
+        app.toggle_thinking_fold();
+        assert!(!app.expanded_thinking.contains(&id1));
+        assert_eq!(app.highlight_thinking.as_deref(), Some(id1.as_str()));
+        app.toggle_thinking_fold();
+        assert!(app.expanded_thinking.contains(&id1));
+
+        // 切换/重置会话状态
+        app.reset_thinking_view();
+        assert!(app.expanded_thinking.is_empty());
+        assert!(app.highlight_thinking.is_none());
+        assert!(!app.think_scroll_to_focus);
+
+        // 打开历史会话自动定位最开始的思考项
+        app.focus_first_thinking_on_open();
+        assert_eq!(app.highlight_thinking.as_deref(), Some(id1.as_str()));
+        assert!(app.expanded_thinking.contains(&id1));
+        assert!(app.think_scroll_to_focus);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

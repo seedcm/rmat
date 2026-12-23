@@ -27,6 +27,7 @@ impl App {
                 OverlayKind::Rename => self.handle_rename_key(key),
                 OverlayKind::Save => self.handle_save_key(key),
                 OverlayKind::Projects => self.handle_projects_key(key),
+                OverlayKind::Rounds => self.handle_rounds_key(key),
             }
             return;
         }
@@ -131,6 +132,19 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if alt && !ctrl {
+            match key.code {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'h') => {
+                    self.open_rounds_overlay();
+                    return;
+                }
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t') => {
+                    self.toggle_thinking_fold();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if alt && !ctrl && !self.queue.is_empty() {
             match key.code {
                 KeyCode::Up if shift => {
@@ -617,6 +631,25 @@ impl App {
                 self.refresh_projects_view();
                 self.toast(ToastLevel::Info, "正在刷新项目会话列表…");
             }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_rounds_key(&mut self, key: KeyEvent) {
+        let len = self.rounds_entries.len().max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.rounds_selected = self.rounds_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.rounds_selected = (self.rounds_selected + 1).min(len - 1);
+            }
+            KeyCode::PageUp => self.rounds_selected = self.rounds_selected.saturating_sub(6),
+            KeyCode::PageDown => self.rounds_selected = (self.rounds_selected + 6).min(len - 1),
+            KeyCode::Home => self.rounds_selected = 0,
+            KeyCode::End => self.rounds_selected = len - 1,
+            KeyCode::Enter => self.apply_rounds_selection(),
             _ => {}
         }
     }

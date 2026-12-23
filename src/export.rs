@@ -299,6 +299,7 @@ mod tests {
             name: "bash".into(),
             summary: "echo hi".into(),
             is_error: false,
+            ..Default::default()
         }];
         a.stats = Some(MessageStats {
             prompt_tokens: Some(10),

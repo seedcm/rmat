@@ -3,6 +3,8 @@
 
 mod overlays;
 
+use std::collections::HashMap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,8 +13,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, DshConnStatus, OverlayKind, ToastLevel};
-use crate::config::{BackendKind, format_clock};
-use crate::model::{Message, MessageStats, Role};
+use crate::config::{BackendKind, format_clock, now_millis};
+use crate::model::{Message, MessageStats, Role, ToolCallStatus};
 use crate::strata::StrataLifecycle;
 use crate::sysmon;
 use crate::theme::Palette;
@@ -90,6 +92,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(OverlayKind::Rename) => overlays::draw_rename(frame, app, &p),
         Some(OverlayKind::Save) => overlays::draw_save(frame, app, &p),
         Some(OverlayKind::Projects) => overlays::draw_projects(frame, app, &p),
+        Some(OverlayKind::Rounds) => overlays::draw_rounds(frame, app, &p),
         None => {}
     }
 }
@@ -668,8 +671,6 @@ enum TranscriptMode {
     Combined,
     /// 左栏：只显示执行过程与结果。
     ProcessOnly,
-    /// 右栏：只显示思考过程。
-    ThinkingOnly,
 }
 
 fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
@@ -724,9 +725,6 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
     let right_inner_w = right_w.saturating_sub(2).max(8) as usize;
 
     let left_lines = build_transcript(messages, left_inner_w, app, p, TranscriptMode::ProcessOnly);
-    let right_lines = build_transcript(messages, right_inner_w, app, p, TranscriptMode::ThinkingOnly);
-    let show_reasoning = app.show_reasoning;
-
     let mut left_scroll = app.scroll;
     render_scroll_pane(
         frame,
@@ -740,20 +738,55 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
     );
     app.scroll = left_scroll;
 
+    // 右栏上下分栏：上方思考过程（自动折叠/历史定位），下方模型调用工具。
+    let tool_views = collect_tool_views(messages, app);
+    let desired_tools_h =
+        if tool_views.is_empty() { 4 } else { (tool_views.len() as u16 * 2 + 2).clamp(5, 12) };
+    let tools_h = desired_tools_h
+        .min(area.height.saturating_sub(6).max(3))
+        .max(2)
+        .min(area.height.saturating_sub(2).max(2));
+    let thinking_h = area.height.saturating_sub(tools_h).max(2);
+    let tools_h = area.height.saturating_sub(thinking_h);
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(thinking_h), Constraint::Length(tools_h)])
+        .split(right_rect);
+    let thinking_rect = right_chunks[0];
+    let tools_rect = right_chunks[1];
+
+    let show_reasoning = app.show_reasoning;
+    let (mut right_lines, highlight_start) = build_thinking_transcript(messages, right_inner_w, app, p);
+    if !show_reasoning {
+        right_lines.clear();
+    }
+    while right_lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
+        right_lines.pop();
+    }
+    if app.think_scroll_to_focus {
+        if show_reasoning && let Some(line_idx) = highlight_start {
+            let visible_h = thinking_rect.height.saturating_sub(2) as usize;
+            let total = right_lines.len();
+            let max_scroll = total.saturating_sub(visible_h);
+            let top = line_idx.min(max_scroll);
+            app.think_scroll = max_scroll.saturating_sub(top);
+        }
+        app.think_scroll_to_focus = false;
+    }
     let mut right_scroll = app.think_scroll;
     let placeholder = if show_reasoning {
         "暂无思考过程（模型未返回思考内容）"
     } else {
         "思考过程窗格已隐藏（Ctrl+O 显示）"
     };
-    let mut right_lines = right_lines;
-    if !show_reasoning {
-        right_lines.clear();
-    }
     render_scroll_pane(
         frame,
-        right_rect,
-        if show_reasoning { " 思考过程 " } else { " 思考过程（已隐藏） " },
+        thinking_rect,
+        if show_reasoning {
+            " 思考过程 · Alt+H 历史对话 · Alt+T 折叠 "
+        } else {
+            " 思考过程（已隐藏） "
+        },
         if show_reasoning { p.purple } else { p.border },
         right_lines,
         &mut right_scroll,
@@ -761,6 +794,8 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
         p,
     );
     app.think_scroll = right_scroll;
+
+    draw_tools_pane(frame, tools_rect, &tool_views, app, p);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -822,7 +857,6 @@ fn build_transcript(
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut first = true;
     for msg in messages {
-        let has_reasoning = msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
         let visible = match mode {
             TranscriptMode::Combined => match msg.role {
                 Role::User | Role::System => !msg.content.trim().is_empty(),
@@ -837,9 +871,6 @@ fn build_transcript(
                         || msg.pending
                 }
             },
-            TranscriptMode::ThinkingOnly => {
-                msg.role == Role::Assistant && has_reasoning && app.show_reasoning
-            }
         };
         if !visible {
             continue;
@@ -849,7 +880,6 @@ fn build_transcript(
         }
         first = false;
         match mode {
-            TranscriptMode::ThinkingOnly => build_thinking_message(&mut out, msg, width, app, p),
             TranscriptMode::ProcessOnly => match msg.role {
                 Role::User => build_user_message(&mut out, msg, width, p),
                 Role::Assistant => build_assistant_message(&mut out, msg, width, app, p, false),
@@ -865,35 +895,462 @@ fn build_transcript(
     out
 }
 
-fn build_thinking_message(out: &mut Vec<Line<'static>>, msg: &Message, width: usize, app: &App, p: &Palette) {
-    let Some(reasoning) = msg.reasoning.as_deref().filter(|r| !r.trim().is_empty()) else { return };
-    let badge = Span::styled(" ⋯ 思考 ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD));
-    let mut head: Vec<Span<'static>> = vec![badge];
-    if let Some(model) = &msg.model
-        && !model.trim().is_empty()
-    {
-        head.push(Span::styled(format!("  {}", truncate_display(model, 30)), Style::default().fg(p.muted)));
-    }
-    head.push(Span::styled(format!("  {}", format_clock(msg.created_at)), Style::default().fg(p.muted)));
-    if msg.pending {
-        head.push(Span::styled(
-            format!("  {} 思考中…", spinner_frame(app.tick)),
-            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-        ));
-    }
-    out.push(Line::from(head));
-    let style = Style::default().fg(p.text).bg(p.bg).add_modifier(Modifier::ITALIC);
-    let prefix_style = Style::default().fg(p.purple).bg(p.bg);
-    let content_w = width.saturating_sub(2).max(8);
-    for raw in reasoning.split('\n') {
-        if raw.trim().is_empty() {
-            out.push(Line::from(Span::styled("│ ", prefix_style)));
-            continue;
+#[derive(Debug, Clone)]
+struct ToolView {
+    name: String,
+    summary: String,
+    args: Option<String>,
+    output: Option<String>,
+    state: ToolUiState,
+    elapsed_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolUiState {
+    Running,
+    WaitingApproval,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+impl ToolUiState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => "执行中",
+            Self::WaitingApproval => "等待审批",
+            Self::Completed => "已完成",
+            Self::Failed => "失败",
+            Self::Interrupted => "未完成",
         }
-        for part in wrap_line(raw, content_w) {
-            out.push(Line::from(vec![Span::styled("│ ", prefix_style), Span::styled(part, style)]));
+    }
+
+    fn progress(self) -> f32 {
+        match self {
+            Self::Running => 0.65,
+            Self::WaitingApproval => 0.35,
+            Self::Completed | Self::Failed => 1.0,
+            Self::Interrupted => 0.65,
         }
     }
+}
+
+fn collect_tool_views(messages: &[Message], app: &App) -> Vec<ToolView> {
+    let now = now_millis();
+    let active = app.active_generating();
+    let mut out = Vec::new();
+    for msg in messages {
+        for tc in &msg.tool_calls {
+            let waiting = tc.status == Some(ToolCallStatus::Running)
+                && app.approval_queue.iter().any(|a| match &a.call_id {
+                    Some(cid) => tc.call_id.as_deref() == Some(cid.as_str()),
+                    None => a.tool_name == tc.name,
+                });
+            let state = match tc.status {
+                Some(ToolCallStatus::Completed) => {
+                    if tc.is_error {
+                        ToolUiState::Failed
+                    } else {
+                        ToolUiState::Completed
+                    }
+                }
+                Some(ToolCallStatus::Failed) => ToolUiState::Failed,
+                Some(ToolCallStatus::WaitingApproval) => ToolUiState::WaitingApproval,
+                Some(ToolCallStatus::Running) => {
+                    if waiting {
+                        ToolUiState::WaitingApproval
+                    } else if active {
+                        ToolUiState::Running
+                    } else {
+                        ToolUiState::Interrupted
+                    }
+                }
+                None => {
+                    if tc.is_error {
+                        ToolUiState::Failed
+                    } else {
+                        ToolUiState::Completed
+                    }
+                }
+            };
+            let started = tc.started_at;
+            let finished = match state {
+                ToolUiState::Completed | ToolUiState::Failed | ToolUiState::Interrupted => {
+                    tc.finished_at.or(started)
+                }
+                ToolUiState::Running | ToolUiState::WaitingApproval => None,
+            };
+            let end = finished.or_else(|| {
+                matches!(state, ToolUiState::Running | ToolUiState::WaitingApproval).then_some(now)
+            });
+            let elapsed_ms = match (started, end) {
+                (Some(s), Some(e)) if e >= s => Some(e - s),
+                _ => None,
+            };
+            out.push(ToolView {
+                name: tc.name.clone(),
+                summary: tc.summary.clone(),
+                args: tc.args.clone(),
+                output: tc.output.clone(),
+                state,
+                elapsed_ms,
+            });
+        }
+    }
+    out
+}
+
+fn format_elapsed_ms(ms: i64) -> String {
+    if ms < 1000 {
+        format!("{}ms", ms.max(0))
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m{}s", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
+fn tools_title(views: &[ToolView]) -> String {
+    let total = views.len();
+    if total == 0 {
+        return " 模型调用工具 ".to_string();
+    }
+    let running = views.iter().filter(|v| v.state == ToolUiState::Running).count();
+    let waiting = views.iter().filter(|v| v.state == ToolUiState::WaitingApproval).count();
+    let completed = views.iter().filter(|v| v.state == ToolUiState::Completed).count();
+    let failed = views.iter().filter(|v| v.state == ToolUiState::Failed).count();
+    let interrupted = views.iter().filter(|v| v.state == ToolUiState::Interrupted).count();
+    let active = running + waiting;
+    let mut s = format!(" 模型调用工具 · {total} 个");
+    if active > 0 {
+        if waiting > 0 {
+            s.push_str(&format!(" · {active} 进行中（{waiting} 待审批）"));
+        } else {
+            s.push_str(&format!(" · {active} 进行中"));
+        }
+    } else if failed > 0 {
+        s.push_str(&format!(" · {completed} 完成 / {failed} 失败"));
+    } else if interrupted > 0 {
+        s.push_str(&format!(" · {interrupted} 未完成"));
+    } else {
+        s.push_str(" · 全部完成");
+    }
+    s.push(' ');
+    s
+}
+
+fn build_tool_lines(views: &[ToolView], width: usize, tick: u64, p: &Palette) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let bar_w = 5usize;
+    for v in views {
+        let (icon, color) = match v.state {
+            ToolUiState::Running => (spinner_frame(tick).to_string(), p.accent),
+            ToolUiState::WaitingApproval => (spinner_frame(tick).to_string(), p.accent2),
+            ToolUiState::Completed => ("✔".to_string(), p.green),
+            ToolUiState::Failed => ("✖".to_string(), p.red),
+            ToolUiState::Interrupted => ("⚠".to_string(), p.accent2),
+        };
+        let pct_f = v.state.progress();
+        let pct = (pct_f * 100.0).round() as u32;
+        let filled = ((pct_f * bar_w as f32).round() as usize).min(bar_w);
+        let elapsed = v.elapsed_ms.filter(|ms| !(v.state == ToolUiState::Interrupted && *ms == 0));
+        let elapsed_text = elapsed.map(format_elapsed_ms).map(|s| format!(" {s}")).unwrap_or_default();
+        let state_w = UnicodeWidthStr::width(v.state.label());
+        let elapsed_w = UnicodeWidthStr::width(elapsed_text.as_str());
+        let fixed = 3 + 1 + state_w + 1 + bar_w + 1 + 4 + elapsed_w + 1;
+        let name_budget = width.saturating_sub(fixed).max(4);
+        let name_shown = truncate_display(&v.name, name_budget);
+        let mut spans = vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(icon, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(" ", Style::default()),
+            Span::styled(name_shown, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(" ", Style::default()),
+            Span::styled(v.state.label(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(" ", Style::default()),
+            Span::styled("█".repeat(filled), Style::default().fg(color)),
+            Span::styled("░".repeat(bar_w - filled), Style::default().fg(p.border)),
+            Span::styled(format!(" {pct:>3}%"), Style::default().fg(p.muted)),
+            Span::styled(elapsed_text, Style::default().fg(p.muted)),
+        ];
+        let used: usize = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+        if used < width {
+            spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(p.bg)));
+        }
+        lines.push(Line::from(spans));
+
+        let summary = v.summary.trim();
+        let output = v.output.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let args = v.args.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let primary = args.filter(|a| !a.is_empty()).or_else(|| (!summary.is_empty()).then_some(summary));
+        let detail = match v.state {
+            ToolUiState::WaitingApproval => {
+                format!("等待确认：{}", primary.or(output).unwrap_or("等待审批…"))
+            }
+            ToolUiState::Running => {
+                format!("执行：{}", primary.or(output).unwrap_or("正在执行，等待工具返回…"))
+            }
+            ToolUiState::Interrupted => format!("未完成：{}", primary.unwrap_or("回合已结束")),
+            ToolUiState::Completed => match (primary, output) {
+                (Some(base), Some(out)) => format!("{base} → {out}"),
+                (None, Some(out)) => format!("结果：{out}"),
+                (Some(base), None) => format!("参数：{base}"),
+                (None, None) => "已完成（无输出）".to_string(),
+            },
+            ToolUiState::Failed => match output {
+                Some(out) => match primary {
+                    Some(base) => format!("{base} → {out}"),
+                    None => format!("错误：{out}"),
+                },
+                None => format!("失败：{}", primary.unwrap_or("工具调用失败")),
+            },
+        };
+        let detail = truncate_display(&detail, width.saturating_sub(5).max(8));
+        let detail_color = if v.state == ToolUiState::Failed { p.red } else { p.muted };
+        lines.push(Line::from(vec![
+            Span::styled(
+                "   ↳ ",
+                Style::default().fg(if v.state == ToolUiState::Failed { p.red } else { p.border }),
+            ),
+            Span::styled(detail, Style::default().fg(detail_color)),
+        ]));
+    }
+    lines
+}
+
+fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &App, p: &Palette) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let active = views.iter().any(|v| matches!(v.state, ToolUiState::Running | ToolUiState::WaitingApproval));
+    let border = if active { p.accent2 } else { p.border };
+    let title = tools_title(views);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(p.bg).fg(p.text))
+        .title(Span::styled(title, Style::default().fg(border).bg(p.bg).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let lines = if views.is_empty() {
+        let text = if app.active_generating() {
+            "当前模型未调用工具（调用后会在此显示名称、执行过程与进度）"
+        } else {
+            "暂无工具调用"
+        };
+        vec![Line::from(Span::styled(
+            truncate_display(text, width.saturating_sub(1)),
+            Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+        ))]
+    } else {
+        build_tool_lines(views, width, app.tick, p)
+    };
+    let h = inner.height as usize;
+    let top = lines.len().saturating_sub(h);
+    let window: Vec<Line<'static>> = lines.into_iter().skip(top).take(h).collect();
+    frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), inner);
+}
+
+#[derive(Clone)]
+struct ThinkingCard<'a> {
+    msg: &'a Message,
+    demand: String,
+    demand_time: i64,
+    step: usize,
+    total: usize,
+    active: bool,
+    expanded: bool,
+    highlighted: bool,
+}
+
+fn finish_thinking_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line<'static> {
+    let used: usize = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(bg)));
+    }
+    Line::from(spans)
+}
+
+/// 构建右侧思考过程：每个思考项一张卡片；完成后折叠只显示对应需求，高亮项展开显示思考内容。
+fn build_thinking_transcript(
+    messages: &[Message],
+    width: usize,
+    app: &App,
+    p: &Palette,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let mut last_user: Option<&Message> = None;
+    let mut raw: Vec<(&Message, Option<&Message>)> = Vec::new();
+    for msg in messages {
+        match msg.role {
+            Role::User => {
+                if !msg.content.trim().is_empty() {
+                    last_user = Some(msg);
+                }
+            }
+            Role::Assistant => {
+                let has_reasoning = msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
+                if has_reasoning || msg.pending {
+                    raw.push((msg, last_user));
+                }
+            }
+            Role::System => {}
+        }
+    }
+    if raw.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (msg, user) in &raw {
+        let key = user.map(|u| u.id.clone()).unwrap_or_else(|| format!("__msg_{}", msg.id));
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut cards: Vec<ThinkingCard<'_>> = Vec::new();
+    for (msg, user) in raw {
+        let key = user.map(|u| u.id.clone()).unwrap_or_else(|| format!("__msg_{}", msg.id));
+        let total = *counts.get(&key).unwrap_or(&1);
+        let step = {
+            let e = seen.entry(key).or_insert(0);
+            *e += 1;
+            *e
+        };
+        let demand = user
+            .map(|u| u.content.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "（未关联到需求）".to_string());
+        let demand_time = user.map(|u| u.created_at).filter(|t| *t > 0).unwrap_or(msg.created_at);
+        let active = msg.pending;
+        let expanded = active || app.expanded_thinking.contains(&msg.id);
+        let highlighted = app.highlight_thinking.as_deref() == Some(msg.id.as_str());
+        cards.push(ThinkingCard { msg, demand, demand_time, step, total, active, expanded, highlighted });
+    }
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut highlight_start: Option<usize> = None;
+    for card in &cards {
+        if !out.is_empty() {
+            out.push(Line::from(""));
+        }
+        let card_start = out.len();
+        if card.highlighted && highlight_start.is_none() {
+            highlight_start = Some(card_start);
+        }
+        let card_bg = if card.highlighted { p.panel_alt } else { p.bg };
+        let head_color = if card.highlighted || card.active { p.accent } else { p.purple };
+        let head_style = Style::default().fg(head_color).bg(card_bg).add_modifier(Modifier::BOLD);
+        let (status_text, status_color) = if card.active {
+            (format!("  {} 思考中", spinner_frame(app.tick)), p.accent)
+        } else if card.expanded {
+            (
+                if card.highlighted {
+                    "  ★ 高亮·展开".to_string()
+                } else {
+                    "  ▾ 已展开".to_string()
+                },
+                p.accent2,
+            )
+        } else if card.highlighted {
+            ("  ★ 高亮·折叠".to_string(), p.accent2)
+        } else {
+            ("  ▸ 已折叠".to_string(), p.muted)
+        };
+        let mut head: Vec<Span<'static>> = vec![
+            Span::styled(if card.highlighted { "▶ " } else { "◆ " }, head_style),
+            Span::styled(
+                if card.total > 1 {
+                    format!("需求·{}/{}", card.step, card.total)
+                } else {
+                    "需求".to_string()
+                },
+                head_style,
+            ),
+            Span::styled(
+                status_text,
+                Style::default().fg(status_color).bg(card_bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}", format_clock(card.demand_time)),
+                Style::default().fg(p.muted).bg(card_bg),
+            ),
+        ];
+        if let Some(model) = &card.msg.model
+            && !model.trim().is_empty()
+        {
+            head.push(Span::styled(
+                format!("  {}", truncate_display(model, 16)),
+                Style::default().fg(p.muted).bg(card_bg),
+            ));
+        }
+        out.push(finish_thinking_line(head, width, card_bg));
+
+        let demand_w = width.saturating_sub(4).max(8);
+        for (i, part) in wrap_line(&card.demand, demand_w).into_iter().enumerate() {
+            let prefix = if i == 0 { "  ▸ " } else { "    " };
+            let mut spans = vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(if card.highlighted { p.accent } else { p.purple })
+                        .bg(card_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(part, Style::default().fg(p.text).bg(card_bg).add_modifier(Modifier::BOLD)),
+            ];
+            let used: usize = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+            if used < width {
+                spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(card_bg)));
+            }
+            out.push(Line::from(spans));
+        }
+
+        if card.expanded {
+            let reasoning = card.msg.reasoning.as_deref().unwrap_or("").trim();
+            if reasoning.is_empty() {
+                if card.active {
+                    let mut spans = vec![
+                        Span::styled("  ", Style::default().bg(card_bg)),
+                        Span::styled(
+                            format!("{} 正在思考…", spinner_frame(app.tick)),
+                            Style::default().fg(p.muted).bg(card_bg).add_modifier(Modifier::ITALIC),
+                        ),
+                    ];
+                    let used: usize = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+                    if used < width {
+                        spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(card_bg)));
+                    }
+                    out.push(Line::from(spans));
+                }
+            } else {
+                let content_w = width.saturating_sub(4).max(8);
+                for raw_line in reasoning.split('\n') {
+                    if raw_line.trim().is_empty() {
+                        continue;
+                    }
+                    for part in wrap_line(raw_line, content_w) {
+                        let mut spans = vec![
+                            Span::styled("  │ ", Style::default().fg(p.purple).bg(card_bg)),
+                            Span::styled(
+                                part,
+                                Style::default().fg(p.text).bg(card_bg).add_modifier(Modifier::ITALIC),
+                            ),
+                        ];
+                        let used: usize =
+                            spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+                        if used < width {
+                            spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(card_bg)));
+                        }
+                        out.push(Line::from(spans));
+                    }
+                }
+            }
+        }
+    }
+    (out, highlight_start)
 }
 
 fn build_user_message(out: &mut Vec<Line<'static>>, msg: &Message, width: usize, p: &Palette) {
@@ -948,19 +1405,23 @@ fn build_assistant_message(
             if let Some(reasoning) = &msg.reasoning
                 && !reasoning.trim().is_empty()
             {
-                out.push(Line::from(Span::styled(
-                    "  ⋯ 思考过程",
-                    Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
-                )));
-                let style = Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC);
-                let prefix_style = Style::default().fg(p.border).bg(p.bg);
-                let content_w = width.saturating_sub(2).max(8);
-                for raw in reasoning.split('\n') {
-                    for part in wrap_line(raw, content_w) {
-                        out.push(Line::from(vec![
-                            Span::styled("│ ", prefix_style),
-                            Span::styled(part, style),
-                        ]));
+                // 思考完成后自动折叠：仅正在生成的思考或手动/历史定位展开的思考项显示内容。
+                let expanded = msg.pending || app.expanded_thinking.contains(&msg.id);
+                if expanded {
+                    out.push(Line::from(Span::styled(
+                        "  ⋯ 思考过程",
+                        Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+                    )));
+                    let style = Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC);
+                    let prefix_style = Style::default().fg(p.border).bg(p.bg);
+                    let content_w = width.saturating_sub(2).max(8);
+                    for raw in reasoning.split('\n') {
+                        for part in wrap_line(raw, content_w) {
+                            out.push(Line::from(vec![
+                                Span::styled("│ ", prefix_style),
+                                Span::styled(part, style),
+                            ]));
+                        }
                     }
                 }
             }

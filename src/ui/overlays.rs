@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::span_width;
 use crate::app::{App, COMMANDS, ConfirmMode, DshConnStatus, LoginField, PickerEntry};
-use crate::config::{BackendKind, ProviderKind, is_loopback_url, parse_login_target};
+use crate::config::{BackendKind, ProviderKind, format_clock, is_loopback_url, parse_login_target};
 use crate::model::{Message, Role};
 use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
@@ -178,6 +178,13 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "Ctrl+← / Ctrl+→", "按词移动光标", p);
     help_pair(&mut lines, "PgUp / PgDn", "滚动左侧「执行过程与结果」窗格（±10 行）", p);
     help_pair(&mut lines, "Ctrl+PgUp / PgDn", "滚动右侧「思考过程」窗格（±10 行）", p);
+    help_pair(
+        &mut lines,
+        "Alt+H",
+        "打开「历史对话」选择器：选择需求后跳转并高亮其最开始的思考项（/rounds）",
+        p,
+    );
+    help_pair(&mut lines, "Alt+T", "折叠/展开当前高亮的思考过程（完成后默认自动折叠，只显示对应需求）", p);
     help_pair(&mut lines, "Ctrl+Home / End", "左侧回到顶部 / 底部；Alt+Home / End 操作右侧", p);
     help_pair(&mut lines, "Alt+↑ / Alt+↓", "队列非空时选择上一个 / 下一个排队需求", p);
     help_pair(&mut lines, "Alt+Shift+↑ / ↓", "上移 / 下移选中的排队需求（调整执行顺序）", p);
@@ -264,6 +271,19 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• /rename [新名称]：不带参数弹出重命名输入框，带参数直接修改当前会话名；本地/提供方会话立即保存，DSH 会话通过 session/rename 同步远端（离线时仅更新本地缓存）。",
         "• /save [路径]：不带参数弹出保存弹窗（路径可编辑，可选包含思考过程与工具调用摘要）；带路径直接保存。支持 ~、相对/绝对路径、已有目录或以 / 结尾（自动追加文件名）；无扩展名自动补 .md；.json 导出完整结构化消息，.txt 纯文本，其余为 Markdown。",
         "• 默认保存到 ~/mt-exports；文件以 0600 权限原子写入；DSH 在线时会先从远端拉取最多 200 条消息再导出。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "思考过程折叠、历史定位与工具调用", p);
+    for text in [
+        "• 思考过程窗格按思考项展示卡片：正在思考时实时展开；每一次思考完成后自动折叠，只显示对应的需求（含时间/模型与「已折叠」标记）。Alt+T 可手动折叠/展开当前高亮或最近完成的思考项。",
+        "• Alt+H（或 /rounds）打开「历史对话」选择器：列出当前会话每轮需求及其思考项数量与节选；选择后自动展开该需求的全部思考项，滚动到最开始的思考项并整行高亮显示，方便回看对应需求的思考过程。",
+        "• 从 F3 历史记录打开历史会话（本地、DSH 缓存或在线 DSH）时，也会自动定位并展开/高亮该会话最开始的思考项；窄屏合并模式同样遵循折叠规则（可用 Alt+T / Alt+H 展开）。",
+        "• 思考过程窗格下方新增「模型调用工具」区域：显示当前会话所有工具调用的名称、状态（执行中 / 等待审批 / 已完成 / 失败 / 未完成）、进度条与百分比、耗时，以及参数摘要与结果/错误摘要（过长省略）；有工具进行中时边框和状态会实时动画。",
+        "• DSH 的 tool/call 与 tool/result 事件会还原工具调用的开始/结束时间、状态与输出摘要；旧缓存或本地模型没有工具调用时显示「暂无工具调用」。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -2865,5 +2885,175 @@ pub(super) fn draw_projects(frame: &mut Frame, app: &mut App, p: &Palette) {
             p,
         )
     };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── 历史对话选择（定位思考） ─────────────────────────────
+
+pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let count = app.rounds_entries.len();
+    let title = format!("历史对话 · 共 {count} 轮 · Enter 跳转到思考并高亮");
+    let modal = draw_modal(frame, p, 118, 30, &title, p.purple);
+    let inner = modal.inner;
+    if inner.height < 5 || inner.width < 40 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let list_w = (((width as u32) * 44) / 100).clamp(36, 54) as usize;
+    let preview_w = width.saturating_sub(list_w + 2);
+    let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
+    let sep_x = inner.x + list_w as u16;
+    let preview_rect = Rect::new(sep_x + 2, inner.y, preview_w as u16, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+
+    if app.rounds_entries.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "当前会话还没有历史对话（发送消息后可在此按需求定位思考过程）。",
+                Style::default().fg(p.muted).bg(p.panel),
+            )),
+            list_rect,
+        );
+    } else {
+        let len = app.rounds_entries.len();
+        let sel = app.rounds_selected.min(len - 1);
+        let visible = (content_h / 2).max(1);
+        let mut start = app.rounds_scroll.min(len - 1);
+        if sel < start {
+            start = sel;
+        } else if sel >= start + visible {
+            start = sel + 1 - visible;
+        }
+        app.rounds_scroll = start;
+        let mut left_lines: Vec<Line<'static>> = Vec::new();
+        for (idx, round) in app.rounds_entries.iter().enumerate().skip(start).take(visible) {
+            let selected = idx == sel;
+            let base_bg = if selected { p.panel_alt } else { p.panel };
+            let marker_color = if selected { p.accent } else { p.border };
+            let marker = Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(marker_color).bg(base_bg).add_modifier(Modifier::BOLD),
+            );
+            let has_thinking = !round.thinking_ids.is_empty();
+            let mut first: Vec<Span<'static>> = vec![
+                marker,
+                Span::styled(format!("{:02} ", idx + 1), Style::default().fg(p.muted).bg(base_bg)),
+                Span::styled(
+                    truncate_display(&plain_title(&round.demand), list_w.saturating_sub(8)),
+                    Style::default()
+                        .fg(if selected { p.accent } else { p.text })
+                        .bg(base_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            fill_row_bg(&mut first, list_w, base_bg);
+            left_lines.push(Line::from(first));
+            let mut second: Vec<Span<'static>> = vec![
+                Span::styled("   ", Style::default().bg(base_bg)),
+                Span::styled(
+                    format!(
+                        "{} · {}",
+                        if round.created_at > 0 {
+                            format_clock(round.created_at)
+                        } else {
+                            "--:--".to_string()
+                        },
+                        if has_thinking {
+                            format!("{} 项思考", round.thinking_ids.len())
+                        } else {
+                            "无思考过程".to_string()
+                        }
+                    ),
+                    Style::default().fg(if has_thinking { p.accent2 } else { p.muted }).bg(base_bg),
+                ),
+            ];
+            if let Some(model) = &round.model
+                && !model.trim().is_empty()
+            {
+                second.push(Span::styled(
+                    format!(" · {}", truncate_display(model, 18)),
+                    Style::default().fg(p.muted).bg(base_bg),
+                ));
+            }
+            fill_row_bg(&mut second, list_w, base_bg);
+            left_lines.push(Line::from(second));
+        }
+        render_window(frame, list_rect, left_lines, p);
+    }
+
+    for row in 0..content_h {
+        frame.render_widget(
+            Paragraph::new(Span::styled("│", Style::default().fg(p.border).bg(p.panel))),
+            Rect::new(sep_x, inner.y + row as u16, 1, 1),
+        );
+    }
+
+    if let Some(round) = app.rounds_entries.get(app.rounds_selected).cloned() {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled(" 历史需求 ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(
+                    "  {}  ·  {} 项思考",
+                    if round.created_at > 0 { format_clock(round.created_at) } else { "--:--".to_string() },
+                    round.thinking_ids.len()
+                ),
+                Style::default().fg(p.muted).bg(p.panel),
+            ),
+        ]));
+        for part in wrap_line(&round.demand, preview_w) {
+            lines.push(Line::from(Span::styled(
+                part,
+                Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(model) = &round.model
+            && !model.trim().is_empty()
+        {
+            lines.push(Line::from(Span::styled(
+                format!("模型：{}", truncate_display(model, 40)),
+                Style::default().fg(p.muted).bg(p.panel),
+            )));
+        }
+        lines.push(Line::from(""));
+        if round.thinking_ids.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "该需求没有可定位的思考过程。",
+                Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::ITALIC),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("思考项：共 {} 项（Enter 展开并定位最开始的思考项）", round.thinking_ids.len()),
+                Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+            )));
+            let messages = app.active_messages();
+            if let Some(first_id) = round.thinking_ids.first()
+                && let Some(msg) = messages.iter().find(|m| &m.id == first_id)
+            {
+                let excerpt = msg.reasoning.as_deref().map(str::trim).unwrap_or("");
+                if excerpt.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        if msg.pending { "正在思考…" } else { "（暂无思考内容）" },
+                        Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::ITALIC),
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        "最开始思考项节选：",
+                        Style::default().fg(p.muted).bg(p.panel),
+                    )));
+                    for part in wrap_line(excerpt, preview_w).into_iter().take(8) {
+                        lines.push(Line::from(Span::styled(
+                            part,
+                            Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::ITALIC),
+                        )));
+                    }
+                }
+            }
+        }
+        render_window(frame, preview_rect, lines, p);
+    }
+
+    let footer = footer_keys(&[("↑↓", "选择"), ("Enter", "跳转并高亮思考"), ("Esc", "关闭")], p);
     frame.render_widget(Paragraph::new(footer), footer_rect);
 }

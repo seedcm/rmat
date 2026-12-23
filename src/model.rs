@@ -1,5 +1,7 @@
 //! 会话消息模型，以及 DSH Remote 事件到消息的转换。
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -25,6 +27,19 @@ impl Role {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    /// 已发起调用，尚未收到 tool/result。
+    Running,
+    /// 等待用户审批（运行期可推导；持久化语义保留）。
+    WaitingApproval,
+    /// 工具调用完成。
+    Completed,
+    /// 工具调用失败或被拒绝。
+    Failed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ToolCallInfo {
     pub name: String,
@@ -32,6 +47,22 @@ pub struct ToolCallInfo {
     pub summary: String,
     #[serde(default)]
     pub is_error: bool,
+    /// DSH 调用标识（tool-call block id / tool/call.callId / tool/result.toolCallId）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// 调用状态；旧缓存缺省由 is_error 推断完成/失败。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ToolCallStatus>,
+    /// 原始参数摘要（压缩空白后最多 200 字符），用于展示具体执行过程。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    /// 工具结果摘要（失败时为错误信息），最多保留约 500 字符。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -290,6 +321,7 @@ pub fn title_for_messages(messages: &[Message]) -> String {
 /// 助手的文本/思考/工具调用，以及出错的 `turn/end`；系统提醒、工具原始输出等不进入正文。
 pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
     let mut out = Vec::new();
+    let mut tool_events: HashMap<String, ToolCallInfo> = HashMap::new();
     for record in records {
         let event = record.get("event").unwrap_or(record);
         let Some(typ) = event.get("type").and_then(Value::as_str) else { continue };
@@ -337,7 +369,23 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                             let name =
                                 block.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
                             let summary = summarize_tool_args(block.get("arguments"));
-                            tools.push(ToolCallInfo { name, summary, is_error: false });
+                            let call_id = block
+                                .get("id")
+                                .or_else(|| block.get("callId"))
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.trim().is_empty())
+                                .map(ToString::to_string);
+                            tools.push(ToolCallInfo {
+                                name,
+                                summary,
+                                is_error: false,
+                                call_id,
+                                status: Some(ToolCallStatus::Running),
+                                args: tool_args_excerpt(block.get("arguments")),
+                                output: None,
+                                started_at: Some(time),
+                                finished_at: None,
+                            });
                         }
                         _ => {}
                     }
@@ -365,6 +413,95 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                 m.created_at = time;
                 out.push(m);
             }
+            "tool/call" => {
+                let Some(call_id) = data
+                    .get("callId")
+                    .or_else(|| data.get("call_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .map(ToString::to_string)
+                else {
+                    continue;
+                };
+                let name = data.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+                let summary = summarize_tool_args(data.get("arguments"));
+                let args = tool_args_excerpt(data.get("arguments"));
+                let entry = tool_events.entry(call_id.clone()).or_insert_with(|| ToolCallInfo {
+                    name: name.clone(),
+                    summary: String::new(),
+                    is_error: false,
+                    call_id: Some(call_id.clone()),
+                    status: Some(ToolCallStatus::Running),
+                    args: args.clone(),
+                    output: None,
+                    started_at: Some(time),
+                    finished_at: None,
+                });
+                if !name.is_empty() {
+                    entry.name = name;
+                }
+                if entry.summary.is_empty() {
+                    entry.summary = summary;
+                }
+                if entry.args.is_none() && args.is_some() {
+                    entry.args = args;
+                }
+                if entry.status.is_none() || entry.status == Some(ToolCallStatus::Running) {
+                    entry.status = Some(ToolCallStatus::Running);
+                }
+                if entry.started_at.is_none() {
+                    entry.started_at = Some(time);
+                }
+            }
+            "tool/result" => {
+                let message = data.get("message");
+                let call_id = message
+                    .and_then(|m| m.get("toolCallId"))
+                    .or_else(|| message.and_then(|m| m.get("tool_call_id")))
+                    .or_else(|| data.get("callId"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .map(ToString::to_string);
+                let Some(call_id) = call_id else { continue };
+                let is_error = message
+                    .and_then(|m| m.get("isError"))
+                    .or_else(|| message.and_then(|m| m.get("is_error")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || data.get("error").is_some_and(|v| !v.is_null());
+                let reason = data.pointer("/error/reason").and_then(Value::as_str).unwrap_or("");
+                let content = message
+                    .and_then(|m| m.get("content"))
+                    .map(|v| extract_text_parts(Some(v)))
+                    .unwrap_or_default();
+                let merged = if reason.trim().is_empty() {
+                    content.trim().to_string()
+                } else if content.trim().is_empty() {
+                    reason.trim().to_string()
+                } else {
+                    format!("{}：{}", reason.trim(), content.trim())
+                };
+                let output = (!merged.is_empty()).then(|| truncate_display(&collapse_ws(&merged), 500));
+                let entry = tool_events.entry(call_id.clone()).or_insert_with(|| ToolCallInfo {
+                    name: "工具".to_string(),
+                    summary: String::new(),
+                    is_error,
+                    call_id: Some(call_id.clone()),
+                    status: None,
+                    args: None,
+                    output: None,
+                    started_at: Some(time),
+                    finished_at: None,
+                });
+                entry.is_error = is_error;
+                entry.status =
+                    Some(if is_error { ToolCallStatus::Failed } else { ToolCallStatus::Completed });
+                entry.output = output;
+                entry.finished_at = Some(time);
+                if entry.started_at.is_none() {
+                    entry.started_at = Some(time);
+                }
+            }
             "turn/end" => {
                 let kind = data.pointer("/reason/kind").and_then(Value::as_str).unwrap_or("");
                 if kind == "error" {
@@ -383,6 +520,50 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
             }
             _ => {}
         }
+    }
+
+    // 把 tool/call 与 tool/result 事件的状态/输出合并回 assistant 消息的工具调用。
+    let mut known_ids: HashSet<String> = HashSet::new();
+    for msg in &mut out {
+        for tc in &mut msg.tool_calls {
+            let Some(cid) = tc.call_id.clone() else { continue };
+            known_ids.insert(cid.clone());
+            if let Some(ev) = tool_events.get(&cid) {
+                if !ev.name.trim().is_empty() && ev.name != "工具" {
+                    tc.name = ev.name.clone();
+                }
+                if tc.summary.is_empty() && !ev.summary.is_empty() {
+                    tc.summary = ev.summary.clone();
+                }
+                if tc.args.is_none() && ev.args.is_some() {
+                    tc.args = ev.args.clone();
+                }
+                tc.is_error |= ev.is_error;
+                if ev.status.is_some() {
+                    tc.status = ev.status;
+                }
+                if ev.output.is_some() {
+                    tc.output = ev.output.clone();
+                }
+                if ev.started_at.is_some() {
+                    tc.started_at = ev.started_at;
+                }
+                if ev.finished_at.is_some() {
+                    tc.finished_at = ev.finished_at;
+                }
+            }
+        }
+    }
+    // 某些极端事件序列可能只有 tool/call 而没有对应 assistant tool-call block：挂到最后一条助手消息上。
+    let leftovers: Vec<ToolCallInfo> = tool_events
+        .values()
+        .filter(|t| t.call_id.as_ref().is_some_and(|id| !known_ids.contains(id)))
+        .cloned()
+        .collect();
+    if !leftovers.is_empty()
+        && let Some(last_assistant) = out.iter_mut().rev().find(|m| m.role == Role::Assistant)
+    {
+        last_assistant.tool_calls.extend(leftovers);
     }
     out
 }
@@ -410,6 +591,32 @@ pub fn extract_text_parts(value: Option<&Value>) -> String {
         Some(Value::Object(obj)) => obj.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
         _ => String::new(),
     }
+}
+
+/// 工具调用原始参数文本（压缩空白并截断），用于在工具面板显示具体执行过程。
+pub fn tool_args_excerpt(arguments: Option<&Value>) -> Option<String> {
+    let parsed = match arguments {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(v) => Some(v.clone()),
+        None => None,
+    };
+    if let Some(obj) = parsed.as_ref().and_then(Value::as_object) {
+        for key in ["command", "cmd", "file_path", "path", "query", "pattern", "url"] {
+            if let Some(Value::String(v)) = obj.get(key) {
+                let line = collapse_ws(v);
+                if !line.is_empty() {
+                    return Some(truncate_display(&line, 200));
+                }
+            }
+        }
+    }
+    let text = match arguments {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => serde_json::to_string(v).unwrap_or_default(),
+        None => String::new(),
+    };
+    let line = collapse_ws(&text);
+    (!line.is_empty()).then(|| truncate_display(&line, 200))
 }
 
 /// 从工具调用参数里提取一句可读摘要。
@@ -534,6 +741,54 @@ mod tests {
         assert_eq!(totals.total_tokens, 1020);
         assert_eq!(totals.prompt_tokens, 1000);
         assert!((totals.cache_hit_rate().unwrap() - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dsh_tool_call_and_result_events_update_status_and_output() {
+        let records = vec![
+            json!({"event":{"type":"user/message","seq":1,"time":10,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"跑个命令"}]}}}),
+            json!({"event":{"type":"assistant/message","seq":2,"time":20,"data":{"message":{"role":"assistant","source":{"model":"m"},"content":[
+                {"type":"reasoning","text":"先执行命令"},
+                {"type":"tool-call","id":"c1","name":"bash","arguments":"{\"command\":\"ls -la\"}"},
+                {"type":"tool-call","id":"c2","name":"write","arguments":"{\"file_path\":\"/tmp/x\"}"}
+            ]},"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}}}),
+            json!({"event":{"type":"tool/call","seq":3,"time":30,"data":{"callId":"c1","name":"bash","arguments":"{\"command\":\"ls -la\"}"}}}),
+            json!({"event":{"type":"tool/result","seq":4,"time":1200,"data":{"message":{"role":"tool","toolCallId":"c1","content":[{"type":"text","text":"file1\nfile2"}]}}}}),
+            json!({"event":{"type":"tool/call","seq":5,"time":1300,"data":{"callId":"c2","name":"write","arguments":"{\"file_path\":\"/tmp/x\"}"}}}),
+            json!({"event":{"type":"tool/result","seq":6,"time":1400,"data":{"error":{"name":"E","code":"denied","reason":"用户拒绝"},"message":{"role":"tool","toolCallId":"c2","isError":true,"content":[{"type":"text","text":"approval rejected"}]}}}}),
+            json!({"event":{"type":"assistant/message","seq":7,"time":1500,"data":{"message":{"role":"assistant","source":{"model":"m"},"content":[{"type":"tool-call","id":"c3","name":"bash","arguments":"{\"command\":\"sleep 1\"}"}]}}}}),
+            json!({"event":{"type":"tool/call","seq":8,"time":1600,"data":{"callId":"c3","name":"bash","arguments":"{\"command\":\"sleep 1\"}"}}}),
+        ];
+        let msgs = messages_from_dsh_events(&records);
+        let tool1 = msgs
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .find(|t| t.call_id.as_deref() == Some("c1"))
+            .unwrap();
+        assert_eq!(tool1.name, "bash");
+        assert_eq!(tool1.status, Some(ToolCallStatus::Completed));
+        assert!(!tool1.is_error);
+        assert_eq!(tool1.output.as_deref(), Some("file1 file2"));
+        assert_eq!(tool1.started_at, Some(30));
+        assert_eq!(tool1.finished_at, Some(1200));
+        assert!(tool1.args.as_deref().unwrap_or("").contains("ls -la"));
+        let tool2 = msgs
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .find(|t| t.call_id.as_deref() == Some("c2"))
+            .unwrap();
+        assert_eq!(tool2.status, Some(ToolCallStatus::Failed));
+        assert!(tool2.is_error);
+        assert!(tool2.output.as_deref().unwrap_or("").contains("用户拒绝"));
+        assert!(tool2.output.as_deref().unwrap_or("").contains("approval rejected"));
+        let tool3 = msgs
+            .iter()
+            .flat_map(|m| m.tool_calls.iter())
+            .find(|t| t.call_id.as_deref() == Some("c3"))
+            .unwrap();
+        assert_eq!(tool3.status, Some(ToolCallStatus::Running));
+        assert!(tool3.output.is_none());
+        assert_eq!(tool3.started_at, Some(1600));
     }
 
     #[test]

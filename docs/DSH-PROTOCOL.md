@@ -137,14 +137,16 @@ MT 创建新 DSH 会话时，将当前会话的项目地址（`[project_path]`�
 
 ## 5. 事件解析
 
-MT 只读取以下事件类型，其余（system/message、system-reminder、tool/result、tool/ptc-dispatch 等）被忽略：
+MT 只读取以下事件类型，其余（system/message、system-reminder、tool/ptc-dispatch 等）被忽略：
 
 - `user/message`：仅当 `data.source.kind == "user"` 时进入对话；文本从 `data.content` 的 text 部分拼接。系统注入的 reminder 不会显示。
 - `assistant/message`：读取 `data.message.content[]`：
   - `reasoning` → 思考过程
   - `text` → 正文
-  - `tool-call` → 工具名称 + 参数摘要（优先 description、command、file_path、path、query 等字段）
+  - `tool-call` → 工具名称 + 参数摘要（优先 description、command、file_path、path、query 等字段）+ 调用标识 `id` + 原始参数摘要（`args`，最多 200 字符）
   - 模型名取自 `data.message.source.model`
+- `tool/call`：读取 `data.callId`、`name`、`arguments` 与事件时间，记录工具调用开始时间、名称与原始参数摘要。
+- `tool/result`：读取 `data.message.toolCallId`、`data.message.isError`、`data.error.reason` 与 `data.message.content` 文本，记录结束时间、完成/失败状态与输出摘要（最多 500 字符）；MT 用 callId/toolCallId 将 `tool/call` 与 `tool/result` 合并到对应 assistant 消息的 `tool_calls`，没有匹配消息时挂到最后一条助手消息。
 - `assistant/message` 的 `data.usage`：`inputTokens`（未缓存输入）、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`、`totalTokens`。DSH 的计数互斥；MT 将其映射为 MessageStats：`prompt_tokens = input + cacheRead + cacheWrite`、`completion_tokens = output`、`total_tokens = totalTokens`（缺省为二者之和），并保留 cache 字段用于缓存命中率。
 - `turn/end`：当 `data.reason.kind == "error"` 时生成一条系统错误消息。
 
@@ -161,6 +163,8 @@ MT 只读取以下事件类型，其余（system/message、system-reminder、too
    - 超过 `wait_timeout_secs`（默认 900s）返回超时错误；UI 中可按 Esc 取消。
 4. 取消时 MT 中止本地轮询，调用 `session/cancel`，随后拉取最新 `state` 与 `events` 更新界面。
 5. 退出应用时只能在命令行输入 `/quit`：若 DSH 回合正在运行，确认菜单的「停止模型并退出」会调用 `session/cancel` 并最多等待 2 秒，然后退出；「直接退出」不发送取消请求（远端回合可能继续运行）。
+
+工具面板的进度为阶段估算：`tool/call` 后等待审批（若命中 MT 审批队列）35%、执行中 65%、`tool/result` 后完成/失败 100%，耗时来自事件 `time` 与当前时间；回合结束仍未收到结果的调用显示「未完成」。
 
 **为什么回合更新仍用 HTTP 轮询**：DSH 的令牌级增量流（`session/follow`、`observeEvent` 等）走 `/api/remote.mux` WebSocket 多路复用协议。MT 只在审批事件（`$events`）上使用 WebSocket，回合更新仍采用纯 HTTP 轮询，实现更简单、对代理更友好，代价是步骤级更新（每个 `assistant/message` / 工具步骤提交后）而非逐 token 实时显示。回合完成后最终文本与工具调用记录是完整的。
 

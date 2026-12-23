@@ -141,6 +141,8 @@ impl App {
                 if let Some(err) = error_toast {
                     self.toast(ToastLevel::Error, format!("模型请求失败：{err}"));
                 }
+                // 思考完成后自动折叠（若生成期间被历史对话选择临时展开，也在此收回）。
+                self.expanded_thinking.remove(&assistant_id);
                 self.local_session.touch();
                 self.save_local_session();
                 self.on_request_finished();
@@ -187,6 +189,7 @@ impl App {
                 // 重新连接后恢复之前选中的会话；不在远端列表时保留本地缓存（离线查看过的会话）。
                 if let Some(active) = self.dsh_active_session.clone() {
                     if self.dsh_sessions.iter().any(|s| s.id == active) {
+                        self.reset_thinking_view();
                         self.spawn_load_dsh_session(active);
                     } else if let Ok(Some(cached)) = self.store.load(&active)
                         && cached.has_conversation()
@@ -298,9 +301,14 @@ impl App {
                 self.scroll = 0;
                 self.think_scroll = 0;
                 self.save_dsh_cache();
+                if self.pending_thinking_focus {
+                    self.pending_thinking_focus = false;
+                    self.focus_first_thinking_on_open();
+                }
             }
             AppEvent::DshLoadFailed(error) => {
                 self.dsh_loading_session = false;
+                self.pending_thinking_focus = false;
                 self.dsh_polling = false;
                 self.dsh_messages.push(Message::system(format!("载入 DSH 会话失败：{error}")));
                 self.toast(ToastLevel::Error, format!("载入 DSH 会话失败：{error}"));

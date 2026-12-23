@@ -17,7 +17,7 @@ src/
 ├── tui.rs         终端初始化、EventStream + mpsc + tick 循环、清理
 ├── app.rs         App 状态、构造、硬件/参数、提供方、Strata、DSH、历史、命令入口
 ├── app/
-│   ├── keys.rs    所有键位处理、输入编辑与 16 个弹层交互
+│   ├── keys.rs    所有键位处理、输入编辑与 17 个弹层交互
 │   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名）
 │   ├── queue.rs   排队、自动续跑、编辑/排序/删除、DSH 审批弹窗与回传
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
@@ -40,7 +40,7 @@ src/
 ├── util.rs        折行、截断、标题清理、金额与 token 格式
 └── ui/
     ├── mod.rs     主布局：侧栏（含实时监控）、头部、左右分栏对话区、排队固定区、输入区、状态栏、命令菜单
-    └── overlays.rs 帮助/登录/Strata/历史/项目会话/模型/DSH/参数/权限/队列/审批/退出确认/重命名/保存/用量余额/后端提供方
+    └── overlays.rs 帮助/登录/Strata/历史/历史对话/项目会话/模型/DSH/参数/权限/队列/审批/退出确认/重命名/保存/用量余额/后端提供方
 ```
 
 ## 3. 后端模型
@@ -158,12 +158,23 @@ src/
 - 继承：`new_local_session` 继承当前 `local_session.project_path`；`new_dsh_session` 保留 `dsh_project_path`；`clear_local` 只清对话保留项目；`Session::dsh_cache` 空项目参数时保留已有缓存项目路径。
 - UI：侧栏高度 ≥34 时显示「项目 · <当前项目或未设置>」（`truncate_path` 保留末尾）；历史预览显示 `项目：<路径>`；项目选择器列表显示会话数/最近时间/当前会话/筛选中；`/status` 输出当前项目。
 
+### 5.14 思考折叠、历史对话定位与工具调用面板
+
+- 状态：`app/thinking.rs` 维护 `expanded_thinking: HashSet<String>`（手动/历史定位展开的已完成思考消息 ID）、`highlight_thinking: Option<String>`、`think_scroll_to_focus: bool`、`pending_thinking_focus`（DSH 历史加载后待定位）、`rounds_entries/selected/scroll`。切换/新建/清空/加载会话时 `reset_thinking_view` 清空这些状态并重置滚动。
+- 自动折叠：思考卡片以助手消息为单位，关联其前一条用户消息作为需求。本地消息 `pending` 期间实时展开；本地完成后 `LocalDone` 移除该消息的 expanded 标记，消息不再 pending → 折叠，只渲染需求行与「已折叠」状态。DSH 消息到达时已提交完成，默认折叠；合并模式只在 `pending` 或 expanded 时渲染思考正文。`Alt+T`（`toggle_thinking_fold`）在最近已完成/高亮思考项上切换 expanded 并设置高亮与滚动定位。
+- 历史对话：`rebuild_rounds_entries` 将当前会话按用户需求分段，收集每段之后的思考助手消息 ID（及模型）；`open_rounds_overlay` 默认选中当前高亮所属需求或最后一轮；`apply_rounds_selection` 展开该需求全部思考项、设置 `highlight_thinking` 为第一个思考项、`think_scroll_to_focus=true`、显示思考窗格并关闭弹层。
+- 历史会话定位：`apply_history_selection` 本地分支加载后调用 `focus_first_thinking_on_open`；DSH 在线分支重置视图并在 `DshLoaded` 事件中若 `pending_thinking_focus` 则定位第一条有 reasoning 的助手消息；离线 DSH 缓存分支直接定位；F3 普通打开清除项目筛选。定位后展开并高亮该卡片。
+- 渲染：`build_thinking_transcript` 生成卡片行并返回高亮卡片起始行号；卡片头依次为标记、需求（多思考项标注 需求·i/n）、状态（思考中 / ▾已展开 / ▸已折叠 / ★高亮·展开 / ★高亮·折叠）、时间、模型；需求行按宽度折行；展开时渲染思考正文（前缀 │）或「正在思考…」；高亮卡片背景为 panel_alt 并填满整行。`draw_split_transcript` 在 `think_scroll_to_focus` 时按高亮起始行计算 `think_scroll`（top = min(highlight_start, max_scroll)），实现自动滚动到最开始思考项。
+- 右栏分栏：右栏垂直拆分为上方思考窗格（Min 2）与下方工具面板（无工具 4 行；有工具按 `2*count+2` 动态 5–12 行，保留思考窗格空间）。工具面板始终渲染，空时显示「暂无工具调用」（生成中显示提示）。
+- 工具模型：`ToolCallInfo`（`name/summary/is_error/call_id/status/args/output/started_at/finished_at`）与 `ToolCallStatus`（Running/WaitingApproval/Completed/Failed）；`messages_from_dsh_events` 解析 assistant tool-call 块（id/name/arguments）、tool/call（callId/name/arguments/time）、tool/result（toolCallId/isError/error.reason/content/time），合并到所属消息，孤立 tool/call 挂到最后助手消息。`collect_tool_views` 结合 `approval_queue` 匹配 call_id/工具名推导「等待审批」，回合已结束但状态仍为 Running 标记「未完成」；状态进度为等待审批 35%、执行中 65%、完成/失败 100%，耗时用事件时间戳与 `now_millis` 计算。`build_tool_lines` 每工具两行（名称/状态/进度条/百分比/耗时 + 参数与结果/错误摘要），`draw_tools_pane` 自动滚动到最新调用。
+- UI 弹层：`OverlayKind::Rounds`（`draw_rounds`）为左右两栏历史对话选择器（左侧需求/时间/思考数/模型，右侧需求全文与首项思考节选），Enter 调用 `apply_rounds_selection`；`Alt+H` / `/rounds` 打开。帮助弹层新增「思考过程折叠、历史定位与工具调用」章节。
+
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。主区垂直约束依次为：头部 3 行、对话区（Min 3）、排队固定区（仅队列非空：min(队列长度,4)+2 行）、输入框（1–6 行 + 边框）、状态栏 1 行。命令菜单向上覆盖于输入框上方。
-- 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 60% 执行过程与结果、右思考过程），各自独立滚动（`scroll` / `think_scroll`）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
+- 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 60% 执行过程与结果、右栏上下分为思考过程与模型调用工具面板），独立滚动（`scroll` / `think_scroll`，工具面板自动跟随最新）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
 - 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、状态和快捷键提示；行内容为选中标记 + 编号 + 摘要文本，选中行反色。
-- 弹层共 16 个：帮助、登录、Strata、历史、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
+- 弹层共 17 个：帮助、登录、Strata、历史、历史对话、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
 - 系统监控侧栏与欢迎页信息（硬件/参数/权限/队列/导出提示）均实时读取 App 状态。
 
 ## 7. 持久化
@@ -180,6 +191,6 @@ src/
 
 ## 8. 测试策略
 
-- **80 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **82 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。
