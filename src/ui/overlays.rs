@@ -181,7 +181,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Shift+← / Shift+→",
-        "切换焦点：输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 输入框（焦点窗格标题带 ▶ 标记）",
+        "切换焦点：输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框（焦点窗口标题带 ▶ 标记）",
         p,
     );
     help_pair(
@@ -297,8 +297,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
-        "• Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 输入框」之间循环切换焦点；焦点窗格的边框高亮且标题带 ▶ 标记，输入框聚焦时标题也带 ▶ 标记。窗格聚焦时按 Esc 回到输入框（不清空输入、不取消生成）；输入字符/回车/退格等编辑键也会自动回到输入框。",
-        "• 焦点在三个窗格之一时，普通 ↑/↓ 滚动当前焦点窗格（±3 行）；焦点在输入框时 ↑/↓ 保持原有输入历史/光标行为不变。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框」之间循环切换焦点；焦点窗口的边框高亮且标题带 ▶ 标记，输入框聚焦时标题也带 ▶ 标记。除系统命令行外的窗格聚焦时按 Esc 回到输入框（不清空输入、不取消生成）；输入字符/回车/退格等编辑键也会自动回到输入框。",
+        "• 焦点在窗格/系统命令行时，普通 ↑/↓ 滚动当前焦点窗口内容（±3 行）；焦点在输入框时 ↑/↓ 保持原有输入历史/光标行为不变。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Shift+↑ 打开「历史输入」内容（完整内容）列表：左侧列出历史输入条目（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -341,6 +341,17 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 总耗时按需求提交时间到最终完成（含排队等待）计算：排队期间提交的需求在真正执行时沿用原始提交时间；排队固定区显示「提交 HH:MM:SS · 等待 X」，队列管理详情显示完整提交时间与已等待时长；取消/失败也会记录截至结束的耗时。",
         "• 思考过程卡片头同样显示提交时间（HH:MM:SS）与总耗时；历史对话选择器（Alt+H / /rounds）左侧与右侧显示每轮需求的提交时间、总耗时与思考项数；F3 历史预览每条需求显示「提交 … · 总耗时 …」。",
         "• 导出 Markdown / 纯文本会在每条需求下写入提交时间与总耗时元信息；JSON 保留 created_at 与 total_elapsed_ms 字段。旧会话缺少持久化耗时时，会按助手统计或事件时间戳推导。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "系统命令行窗口", p);
+    for text in [
+        "• 位置与尺寸：系统命令行窗口位于输入框右侧、模型调用工具窗格正下方，宽度与模型调用工具窗口一致；默认高度与左侧输入框对齐（底部对齐）。当焦点移到该窗口（Shift+←/→ 或 Esc 返回前）时，窗口向上延伸至占满右侧主面板可用高度（不超过主面板高度），宽度保持不变；焦点离开后恢复默认高度。",
+        "• 交互：焦点在系统命令行时，字符/退格/Delete/←→/Home/End 编辑命令行（支持粘贴与 Ctrl+A/E/U/K/W/H 行编辑），Enter 执行命令；↑/↓ 滚动输出（或 PgUp/PgDn ±10 行）；Esc 返回输入框。运行中标题显示 spinner，完成后显示 stdout/stderr 与退出码。",
+        "• 工作目录：命令行严格使用当前会话的项目地址作为 cwd（未设置项目地址或目录不可用时回退到 MT 进程当前目录）；切换项目地址或会话时自动同步工作目录并在输出区写入提示。命令通过系统 shell（Unix 为 sh -c，Windows 为 cmd /C）一次性执行并捕获输出，不支持需要交互式 stdin/PTY 的程序。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));

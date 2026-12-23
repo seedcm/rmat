@@ -126,6 +126,10 @@ impl App {
             Some(_) => return,
             None => {}
         }
+        if self.pane_focus == PaneFocus::Terminal {
+            self.terminal.editor.insert_str(&text.replace(['\r', '\n'], " "));
+            return;
+        }
         self.pane_focus = PaneFocus::Input;
         self.editor.insert_str(text);
         self.menu_selected = 0;
@@ -197,7 +201,10 @@ impl App {
         if !ctrl
             && !alt
             && !shift
-            && matches!(self.pane_focus, PaneFocus::Results | PaneFocus::Thinking | PaneFocus::Tools)
+            && matches!(
+                self.pane_focus,
+                PaneFocus::Results | PaneFocus::Thinking | PaneFocus::Tools | PaneFocus::Terminal
+            )
         {
             match key.code {
                 KeyCode::Up => {
@@ -210,6 +217,56 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        // 焦点在系统命令行：把编辑键/回车路由到终端输入，不修改主输入框
+        if self.pane_focus == PaneFocus::Terminal {
+            match key.code {
+                KeyCode::Enter => {
+                    self.execute_terminal_command();
+                }
+                KeyCode::Backspace => {
+                    self.terminal.editor.backspace();
+                }
+                KeyCode::Delete => {
+                    self.terminal.editor.delete();
+                }
+                KeyCode::Left => {
+                    self.terminal.editor.move_left();
+                }
+                KeyCode::Right => {
+                    self.terminal.editor.move_right();
+                }
+                KeyCode::Home => {
+                    self.terminal.editor.home();
+                }
+                KeyCode::End => {
+                    self.terminal.editor.end();
+                }
+                KeyCode::PageUp => {
+                    self.terminal.scroll = self.terminal.scroll.saturating_add(10);
+                }
+                KeyCode::PageDown => {
+                    self.terminal.scroll = self.terminal.scroll.saturating_sub(10);
+                }
+                KeyCode::Tab => {}
+                KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                    'c' => self.terminal.editor.clear(),
+                    'u' => self.terminal.editor.kill_to_start(),
+                    'k' => self.terminal.editor.kill_to_end(),
+                    'w' => self.terminal.editor.delete_word_back(),
+                    'a' => self.terminal.editor.home(),
+                    'e' => self.terminal.editor.end(),
+                    'h' => {
+                        self.terminal.editor.backspace();
+                    }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !alt => {
+                    self.terminal.editor.insert_char(c);
+                }
+                _ => {}
+            }
+            return;
         }
         // 输入编辑键：焦点回到输入框
         if !ctrl
@@ -703,6 +760,13 @@ impl App {
                     self.tool_scroll = self.tool_scroll.saturating_add(step).min(self.tool_scroll_max);
                 } else {
                     self.tool_scroll = self.tool_scroll.saturating_sub(step);
+                }
+            }
+            PaneFocus::Terminal => {
+                if up {
+                    self.terminal.scroll = self.terminal.scroll.saturating_add(step).min(1_000_000);
+                } else {
+                    self.terminal.scroll = self.terminal.scroll.saturating_sub(step);
                 }
             }
             PaneFocus::Input => {}

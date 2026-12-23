@@ -111,6 +111,7 @@ impl App {
             }
         }
         self.save_workspace_state();
+        self.sync_terminal_cwd();
     }
 
     pub(crate) fn open_project_edit(&mut self) {

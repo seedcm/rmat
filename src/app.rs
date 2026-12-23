@@ -9,6 +9,7 @@ mod project;
 mod queue;
 mod restore;
 mod session_ops;
+mod terminal;
 mod thinking;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -69,6 +70,7 @@ pub enum PaneFocus {
     Results,
     Thinking,
     Tools,
+    Terminal,
 }
 
 impl PaneFocus {
@@ -77,16 +79,18 @@ impl PaneFocus {
             Self::Input => Self::Results,
             Self::Results => Self::Thinking,
             Self::Thinking => Self::Tools,
-            Self::Tools => Self::Input,
+            Self::Tools => Self::Terminal,
+            Self::Terminal => Self::Input,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Input => Self::Tools,
+            Self::Input => Self::Terminal,
             Self::Results => Self::Input,
             Self::Thinking => Self::Results,
             Self::Tools => Self::Thinking,
+            Self::Terminal => Self::Tools,
         }
     }
 
@@ -96,8 +100,35 @@ impl PaneFocus {
             Self::Results => "执行过程与结果",
             Self::Thinking => "思考过程",
             Self::Tools => "模型调用工具",
+            Self::Terminal => "系统命令行",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalLineKind {
+    Command,
+    Output,
+    Error,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalLine {
+    pub kind: TerminalLineKind,
+    pub text: String,
+}
+
+/// 右下角系统命令行窗格（默认打开；随当前项目地址设置工作目录）。
+#[derive(Debug, Clone)]
+pub struct TerminalPane {
+    pub editor: InputEditor,
+    pub lines: Vec<TerminalLine>,
+    pub scroll: usize,
+    pub scroll_max: usize,
+    pub running: bool,
+    pub cwd: PathBuf,
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +595,14 @@ pub enum AppEvent {
         previous: String,
     },
     Exported(Result<PathBuf, String>),
+    TerminalDone {
+        seq: u64,
+        command: String,
+        exit_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        success: bool,
+    },
     QuitAfterStop,
 }
 
@@ -748,6 +787,9 @@ pub struct App {
     pub input_history_preview_scroll: usize,
     pub commands_selected: usize,
     pub commands_scroll: usize,
+
+    // 系统命令行窗口
+    pub terminal: TerminalPane,
 }
 
 impl App {
@@ -796,6 +838,11 @@ impl App {
         let restored_dsh_active = restore.dsh_active_session;
         let restored_dsh_title = restore.dsh_title;
         let restored_dsh_messages = restore.dsh_messages;
+        let terminal_project = if backend == BackendKind::Dsh {
+            initial_dsh_project.clone()
+        } else {
+            local_session.project_path.clone()
+        };
 
         Self {
             http,
@@ -920,6 +967,7 @@ impl App {
             input_history_preview_scroll: 0,
             commands_selected: 0,
             commands_scroll: 0,
+            terminal: TerminalPane::new(&terminal_project),
         }
     }
 
@@ -4034,7 +4082,7 @@ mod tests {
         app.tool_scroll_max = 10;
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // Shift+→ / Shift+← 在 输入→结果→思考→工具→输入 间循环
+        // Shift+→ / Shift+← 在 输入→结果→思考→工具→终端→输入 间循环
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Results);
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
@@ -4059,10 +4107,22 @@ mod tests {
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.tool_scroll, 10);
 
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Thinking);
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Terminal);
+        app.terminal.scroll = 0;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.terminal.scroll, 3);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.terminal.scroll, 0);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Input);
+
+        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Terminal);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Tools);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Terminal);
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
@@ -4142,6 +4202,56 @@ mod tests {
         assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn terminal_routes_input_and_executes_system_commands_in_project() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let root = std::env::temp_dir().join(format!("mt-term-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        let project = root.join("proj");
+        let project_str = project.to_string_lossy().to_string();
+        app.execute_command("project", &project_str);
+        assert_eq!(app.terminal.cwd, project);
+
+        // 终端聚焦时输入路由到终端编辑器，不修改主输入框
+        app.editor.set_text("main-text");
+        app.pane_focus = PaneFocus::Terminal;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.editor.text, "main-text");
+        assert_eq!(app.terminal.editor.text, "echo ok");
+
+        app.handle_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.terminal.running);
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap().unwrap();
+        match event {
+            AppEvent::TerminalDone { seq, exit_code, success, stdout, stderr, .. } => {
+                assert!(exit_code == Some(0));
+                assert!(success);
+                assert!(stdout.contains("ok"));
+                assert!(stderr.is_empty());
+                app.handle_terminal_done(seq, exit_code, stdout, stderr, success);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(!app.terminal.running);
+        assert!(
+            app.terminal
+                .lines
+                .iter()
+                .any(|line| { matches!(line.kind, TerminalLineKind::Output) && line.text.contains("ok") })
+        );
+        assert_eq!(app.terminal.cwd, project);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

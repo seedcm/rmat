@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DshConnStatus, OverlayKind, PaneFocus, ToastLevel};
+use crate::app::{App, DshConnStatus, OverlayKind, PaneFocus, TerminalLineKind, ToastLevel};
 use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
 use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, ToolCallStatus, request_timing};
 use crate::strata::StrataLifecycle;
@@ -34,14 +34,98 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let sidebar_w: u16 = if show_sidebar { 28 } else { 0 };
     let main_x = area.x + sidebar_w;
     let main_w = area.width.saturating_sub(sidebar_w);
+    let main = Rect::new(main_x, area.y, main_w, area.height);
 
-    let input_inner_w = main_w.saturating_sub(4).max(8) as usize;
+    if show_sidebar {
+        let side = Rect::new(area.x, area.y, sidebar_w, area.height);
+        draw_sidebar(frame, side, app, &p);
+    }
+
+    if main_w >= 78 && main.height > 8 {
+        draw_wide_main(frame, main, app, &p);
+    } else {
+        draw_compact_main(frame, main, app, &p);
+    }
+    draw_active_overlay(frame, app, &p);
+}
+
+fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
+    match app.overlay {
+        Some(OverlayKind::Help) => overlays::draw_help(frame, app, p),
+        Some(OverlayKind::Login) => overlays::draw_login(frame, app, p),
+        Some(OverlayKind::Strata) => overlays::draw_strata(frame, app, p),
+        Some(OverlayKind::Sessions) => overlays::draw_sessions(frame, app, p),
+        Some(OverlayKind::Models) => overlays::draw_models(frame, app, p),
+        Some(OverlayKind::Dsh) => overlays::draw_dsh(frame, app, p),
+        Some(OverlayKind::Params) => overlays::draw_params(frame, app, p),
+        Some(OverlayKind::Usage) => overlays::draw_usage(frame, app, p),
+        Some(OverlayKind::Backends) => overlays::draw_backends(frame, app, p),
+        Some(OverlayKind::Permissions) => overlays::draw_permissions(frame, app, p),
+        Some(OverlayKind::Queue) => overlays::draw_queue(frame, app, p),
+        Some(OverlayKind::Confirm) => overlays::draw_confirm(frame, app, p),
+        Some(OverlayKind::Quit) => overlays::draw_quit(frame, app, p),
+        Some(OverlayKind::Rename) => overlays::draw_rename(frame, app, p),
+        Some(OverlayKind::Save) => overlays::draw_save(frame, app, p),
+        Some(OverlayKind::Projects) => overlays::draw_projects(frame, app, p),
+        Some(OverlayKind::Rounds) => overlays::draw_rounds(frame, app, p),
+        Some(OverlayKind::InputHistory) => overlays::draw_input_history(frame, app, p),
+        Some(OverlayKind::Commands) => overlays::draw_commands(frame, app, p),
+        None => {}
+    }
+}
+
+fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
+    let header_h = 3u16;
+    let status_h = 1u16;
+    let total_w = main.width;
+    let left_w = ((((total_w as u32) * 60) / 100).max(46).min(total_w.saturating_sub(30) as u32)) as u16;
+    let right_w = total_w.saturating_sub(left_w);
+    let input_inner_w = left_w.saturating_sub(4).max(8) as usize;
+    let input_layout = layout_input(&app.editor.text, app.editor.cursor, input_inner_w, 6);
+    let input_h = input_layout.visible_rows as u16 + 2;
+    let header_area = Rect::new(main.x, main.y, main.width, header_h);
+    let status_area = main.y.saturating_add(main.height.saturating_sub(status_h));
+    let status_rect = Rect::new(main.x, status_area, main.width, status_h);
+    let body_h = main.height.saturating_sub(header_h + status_h);
+    let body = Rect::new(main.x, main.y + header_h, main.width, body_h);
+    let left_col = Rect::new(body.x, body.y, left_w, body.height);
+    let right_col = Rect::new(body.x + left_w, body.y, right_w, body.height);
+
+    // 左列：执行过程与结果 + 排队区（可选） + 输入框
+    let raw_queue_h = queue_panel_height(app);
+    let queue_h = if raw_queue_h > 0 { raw_queue_h.min(body.height.saturating_sub(input_h + 3)) } else { 0 };
+    let mut constraints = vec![Constraint::Min(3)];
+    if queue_h > 0 {
+        constraints.push(Constraint::Length(queue_h));
+    }
+    constraints.push(Constraint::Length(input_h));
+    let left_chunks =
+        Layout::default().direction(Direction::Vertical).constraints(constraints).split(left_col);
+    let results_area = left_chunks[0];
+    let queue_area = (queue_h > 0).then(|| left_chunks[1]);
+    let input_area = left_chunks[1 + usize::from(queue_h > 0)];
+
+    draw_header(frame, header_area, app, p);
+    let messages = app.active_messages().to_vec();
+    draw_results_pane(frame, results_area, &messages, app, p);
+    if let Some(area) = queue_area {
+        draw_queue_panel(frame, area, app, p);
+    }
+    draw_input(frame, input_area, app, p, &input_layout);
+    // 右列：思考过程 + 模型调用工具 + 系统命令行（终端默认高度与左侧输入框对齐）
+    draw_right_column(frame, right_col, &messages, app, p, input_h);
+    draw_status_bar(frame, status_rect, app, p);
+    if app.overlay.is_none() && app.pane_focus == PaneFocus::Input {
+        draw_command_popup(frame, body, input_area, app, p);
+    }
+}
+
+fn draw_compact_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
+    let input_inner_w = main.width.saturating_sub(4).max(8) as usize;
     let input_layout = layout_input(&app.editor.text, app.editor.cursor, input_inner_w, 6);
     let input_h = input_layout.visible_rows as u16 + 2;
     let header_h: u16 = 3;
     let status_h: u16 = 1;
-
-    let main = Rect::new(main_x, area.y, main_w, area.height);
     let queue_h = queue_panel_height(app);
     let mut constraints = vec![Constraint::Length(header_h), Constraint::Min(3)];
     if queue_h > 0 {
@@ -50,53 +134,217 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     constraints.push(Constraint::Length(input_h));
     constraints.push(Constraint::Length(status_h));
     let chunks = Layout::default().direction(Direction::Vertical).constraints(constraints).split(main);
-
-    if show_sidebar {
-        let side = Rect::new(area.x, area.y, sidebar_w, area.height);
-        draw_sidebar(frame, side, app, &p);
-    }
-
     let header_area = chunks[0];
     let transcript_area = chunks[1];
     let queue_idx = usize::from(queue_h > 0);
     let queue_area = (queue_h > 0).then(|| chunks[2]);
     let input_area = chunks[2 + queue_idx];
     let status_area = chunks[3 + queue_idx];
-
-    draw_header(frame, header_area, app, &p);
-    draw_transcript(frame, transcript_area, app, &p);
+    draw_header(frame, header_area, app, p);
+    draw_transcript(frame, transcript_area, app, p);
     if let Some(area) = queue_area {
-        draw_queue_panel(frame, area, app, &p);
+        draw_queue_panel(frame, area, app, p);
     }
-    draw_input(frame, input_area, app, &p, &input_layout);
-    draw_status_bar(frame, status_area, app, &p);
+    draw_input(frame, input_area, app, p, &input_layout);
+    draw_status_bar(frame, status_area, app, p);
+    if app.overlay.is_none() && app.pane_focus == PaneFocus::Input {
+        draw_command_popup(frame, transcript_area, input_area, app, p);
+    }
+}
 
-    if app.overlay.is_none() {
-        draw_command_popup(frame, transcript_area, input_area, app, &p);
+fn draw_results_pane(frame: &mut Frame, rect: Rect, messages: &[Message], app: &mut App, p: &Palette) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
     }
+    let inner_w = rect.width.saturating_sub(2).max(8) as usize;
+    let lines = build_transcript(messages, inner_w, app, p, TranscriptMode::ProcessOnly);
+    let tokens = TokenTotals::from_messages(messages).total_tokens;
+    let focused = app.pane_focus == PaneFocus::Results;
+    let mut scroll = app.scroll;
+    render_scroll_pane(
+        frame,
+        rect,
+        "执行过程与结果",
+        p.accent,
+        lines,
+        &mut scroll,
+        "暂无执行过程或结果",
+        tokens,
+        focused,
+        p,
+    );
+    app.scroll = scroll;
+}
 
-    match app.overlay {
-        Some(OverlayKind::Help) => overlays::draw_help(frame, app, &p),
-        Some(OverlayKind::Login) => overlays::draw_login(frame, app, &p),
-        Some(OverlayKind::Strata) => overlays::draw_strata(frame, app, &p),
-        Some(OverlayKind::Sessions) => overlays::draw_sessions(frame, app, &p),
-        Some(OverlayKind::Models) => overlays::draw_models(frame, app, &p),
-        Some(OverlayKind::Dsh) => overlays::draw_dsh(frame, app, &p),
-        Some(OverlayKind::Params) => overlays::draw_params(frame, app, &p),
-        Some(OverlayKind::Usage) => overlays::draw_usage(frame, app, &p),
-        Some(OverlayKind::Backends) => overlays::draw_backends(frame, app, &p),
-        Some(OverlayKind::Permissions) => overlays::draw_permissions(frame, app, &p),
-        Some(OverlayKind::Queue) => overlays::draw_queue(frame, app, &p),
-        Some(OverlayKind::Confirm) => overlays::draw_confirm(frame, app, &p),
-        Some(OverlayKind::Quit) => overlays::draw_quit(frame, app, &p),
-        Some(OverlayKind::Rename) => overlays::draw_rename(frame, app, &p),
-        Some(OverlayKind::Save) => overlays::draw_save(frame, app, &p),
-        Some(OverlayKind::Projects) => overlays::draw_projects(frame, app, &p),
-        Some(OverlayKind::Rounds) => overlays::draw_rounds(frame, app, &p),
-        Some(OverlayKind::InputHistory) => overlays::draw_input_history(frame, app, &p),
-        Some(OverlayKind::Commands) => overlays::draw_commands(frame, app, &p),
-        None => {}
+fn draw_right_column(
+    frame: &mut Frame,
+    rect: Rect,
+    messages: &[Message],
+    app: &mut App,
+    p: &Palette,
+    terminal_default_h: u16,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
     }
+    // 焦点在系统命令行时，终端自我向上延伸占满右列（不超过主面板内容高度），宽度不变。
+    if app.pane_focus == PaneFocus::Terminal {
+        frame.render_widget(Clear, rect);
+        draw_terminal_pane(frame, rect, app, p, true);
+        return;
+    }
+    let tool_views = collect_tool_views(messages, app);
+    let terminal_h = terminal_default_h.max(3).min(rect.height.saturating_sub(6).max(3));
+    let remaining = rect.height.saturating_sub(terminal_h).max(4);
+    let desired_tools_h = if tool_views.is_empty() {
+        4
+    } else {
+        (tool_views.len().saturating_mul(2) + 2).min(u16::MAX as usize) as u16
+    };
+    let min_thinking_h = 4u16.min(remaining / 2);
+    let max_tools_h = remaining.saturating_sub(min_thinking_h).max(3);
+    let tools_h = desired_tools_h.min(max_tools_h).min(remaining.saturating_sub(2).max(2)).max(2);
+    let thinking_h = remaining.saturating_sub(tools_h).max(2);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(thinking_h),
+            Constraint::Length(tools_h),
+            Constraint::Length(terminal_h),
+        ])
+        .split(rect);
+    let thinking_rect = chunks[0];
+    let tools_rect = chunks[1];
+    let terminal_rect = chunks[2];
+
+    let show_reasoning = app.show_reasoning;
+    let right_inner_w = thinking_rect.width.saturating_sub(2).max(8) as usize;
+    let (mut right_lines, highlight_start) = build_thinking_transcript(messages, right_inner_w, app, p);
+    if !show_reasoning {
+        right_lines.clear();
+    }
+    while right_lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
+        right_lines.pop();
+    }
+    if app.think_scroll_to_focus {
+        if show_reasoning && let Some(line_idx) = highlight_start {
+            let visible_h = thinking_rect.height.saturating_sub(2) as usize;
+            let total = right_lines.len();
+            let max_scroll = total.saturating_sub(visible_h);
+            let top = line_idx.min(max_scroll);
+            app.think_scroll = max_scroll.saturating_sub(top);
+        }
+        app.think_scroll_to_focus = false;
+    }
+    let mut right_scroll = app.think_scroll;
+    let placeholder = if show_reasoning {
+        "暂无思考过程（模型未返回思考内容）"
+    } else {
+        "思考过程窗格已隐藏（Ctrl+O 显示）"
+    };
+    let thinking_tokens = if show_reasoning { thinking_tokens(messages) } else { 0 };
+    let thinking_focused = show_reasoning && app.pane_focus == PaneFocus::Thinking;
+    render_scroll_pane(
+        frame,
+        thinking_rect,
+        if show_reasoning { "思考过程" } else { "思考过程（已隐藏）" },
+        if show_reasoning { p.purple } else { p.border },
+        right_lines,
+        &mut right_scroll,
+        placeholder,
+        thinking_tokens,
+        thinking_focused,
+        p,
+    );
+    app.think_scroll = right_scroll;
+    draw_tools_pane(frame, tools_rect, &tool_views, app, p);
+    draw_terminal_pane(frame, terminal_rect, app, p, false);
+}
+
+fn draw_terminal_pane(frame: &mut Frame, rect: Rect, app: &mut App, p: &Palette, expanded: bool) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let focused = expanded || app.pane_focus == PaneFocus::Terminal;
+    let border = if focused { p.accent2 } else { p.border };
+    let cwd =
+        truncate_display(&app.terminal.cwd.display().to_string(), rect.width.saturating_sub(20) as usize);
+    let running = if app.terminal.running {
+        format!(" · {} 运行中…", spinner_frame(app.tick))
+    } else {
+        String::new()
+    };
+    let marker = if focused { "▶ " } else { "" };
+    let title = format!(" {marker}系统命令行 · {cwd}{running} ");
+    let title = truncate_display(&title, rect.width.saturating_sub(2) as usize);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(p.bg).fg(p.text))
+        .title(Span::styled(title, Style::default().fg(border).bg(p.bg).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let input_h = 1usize.min(inner.height as usize);
+    let output_h = (inner.height as usize).saturating_sub(input_h);
+    if output_h > 0 {
+        let mut out_lines: Vec<Line<'static>> = Vec::new();
+        for line in &app.terminal.lines {
+            let style = match line.kind {
+                TerminalLineKind::Command => {
+                    Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD)
+                }
+                TerminalLineKind::Output => Style::default().fg(p.text).bg(p.bg),
+                TerminalLineKind::Error => Style::default().fg(p.red).bg(p.bg),
+                TerminalLineKind::Info => {
+                    Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC)
+                }
+            };
+            for raw in line.text.split('\n') {
+                if raw.is_empty() {
+                    out_lines.push(Line::from(""));
+                    continue;
+                }
+                for part in wrap_line(raw, width) {
+                    out_lines.push(Line::from(Span::styled(part, style)));
+                }
+            }
+        }
+        let total = out_lines.len();
+        let max_scroll = total.saturating_sub(output_h);
+        let scroll = app.terminal.scroll.min(max_scroll);
+        app.terminal.scroll = scroll;
+        app.terminal.scroll_max = max_scroll;
+        let top = max_scroll.saturating_sub(scroll);
+        let window: Vec<Line<'static>> = out_lines.into_iter().skip(top).take(output_h).collect();
+        let out_rect = Rect::new(inner.x, inner.y, inner.width, output_h as u16);
+        frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), out_rect);
+    }
+    let input_rect = Rect::new(inner.x, inner.y + output_h as u16, inner.width, input_h as u16);
+    let mut spans =
+        vec![Span::styled("$ ", Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD))];
+    let text = app.terminal.editor.text.replace('\n', " ");
+    if focused {
+        let chars: Vec<char> = text.chars().collect();
+        let pos = app.terminal.editor.cursor.min(chars.len());
+        let before: String = chars[..pos].iter().collect();
+        let after: String = chars[pos..].iter().collect();
+        spans.push(Span::styled(before, Style::default().fg(p.text).bg(p.bg)));
+        spans.push(Span::styled("▌", Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(after, Style::default().fg(p.text).bg(p.bg)));
+    } else if text.is_empty() {
+        spans.push(Span::styled(
+            "聚焦后可输入系统命令…",
+            Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC),
+        ));
+    } else {
+        spans.push(Span::styled(text, Style::default().fg(p.text).bg(p.bg)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(p.bg)), input_rect);
 }
 
 fn draw_too_small(frame: &mut Frame, area: Rect, p: &Palette, app: &App) {
@@ -2146,8 +2394,8 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
             .collect();
         frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), text_rect);
     }
-    // 只在没有弹层时显示输入光标；登录弹层会自行放置光标。
-    if app.overlay.is_none() {
+    // 只在没有弹层且输入框聚焦时显示输入光标；登录弹层会自行放置光标。
+    if app.overlay.is_none() && app.pane_focus == PaneFocus::Input {
         let cx = text_rect.x + (layout.cursor_col as u16).min(text_rect.width.saturating_sub(1));
         let cy = text_rect.y + (layout.cursor_row as u16).min(text_rect.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(cx, cy));
