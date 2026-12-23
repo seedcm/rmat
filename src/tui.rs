@@ -6,14 +6,10 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream,
 };
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
-};
-use crossterm::{execute, queue};
+use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -34,23 +30,18 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
 
     let mut stdout = io::stdout();
     enable_raw_mode()?;
-    if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, Hide) {
+    // 注意：不启用 Kitty 键盘增强协议（CSI u）。部分终端（如 foot + 中文输入法）在键盘增强
+    // 模式下会把 IME 提交文本编码为扩展序列/仅释放事件，导致中文无法输入；保持 legacy UTF-8
+    // 输入通道可确保中文输入法提交的字符正常到达。鼠标捕获与 bracketed paste 一并开启。
+    if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture, Hide) {
         let _ = disable_raw_mode();
         return Err(e.into());
-    }
-    let mut enhanced = false;
-    if supports_keyboard_enhancement().unwrap_or(false)
-        && queue!(stdout, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))
-            .is_ok()
-    {
-        let _ = crossterm::execute!(stdout, crossterm::cursor::MoveTo(0, 0));
-        enhanced = true;
     }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = match Terminal::new(backend) {
         Ok(t) => t,
         Err(e) => {
-            cleanup_terminal_partial(enhanced);
+            cleanup_terminal_partial();
             return Err(e.into());
         }
     };
@@ -62,23 +53,23 @@ pub async fn run(paths: Paths, config: Config) -> Result<()> {
     .await;
 
     app.shutdown();
-    let _ = restore_terminal(&mut terminal, enhanced);
+    let _ = restore_terminal(&mut terminal);
     result
 }
 
-fn cleanup_terminal_partial(enhanced: bool) {
-    if enhanced {
-        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
-    }
-    let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show);
+fn cleanup_terminal_partial() {
+    let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, Show);
     let _ = disable_raw_mode();
 }
 
-fn restore_terminal(terminal: &mut TuiTerminal, enhanced: bool) -> Result<()> {
-    if enhanced {
-        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-    }
-    let _ = execute!(terminal.backend_mut(), DisableBracketedPaste, LeaveAlternateScreen, Show);
+fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    );
     disable_raw_mode()?;
     terminal.show_cursor()?;
     Ok(())
@@ -108,6 +99,7 @@ async fn event_loop(
                 match maybe_event {
                     Some(Ok(Event::Key(key))) => app.handle_key(key),
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
+                    Some(Ok(Event::Mouse(mouse))) => app.handle_mouse(mouse),
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }

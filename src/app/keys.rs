@@ -218,6 +218,20 @@ impl App {
                 _ => {}
             }
         }
+        // 中文/日文/韩文等 IME 提交的非 ASCII 字符：无论终端是否附加 Ctrl/Alt 修饰都直接作为文本插入，
+        // 避免输入法在 raw mode 下被当作组合快捷键丢弃。
+        if let KeyCode::Char(c) = key.code
+            && !c.is_ascii()
+        {
+            if self.pane_focus == PaneFocus::Terminal {
+                self.terminal.editor.insert_char(c);
+            } else {
+                self.pane_focus = PaneFocus::Input;
+                self.editor.insert_char(c);
+                self.menu_selected = 0;
+            }
+            return;
+        }
         // 焦点在系统命令行：把编辑键/回车路由到终端输入，不修改主输入框
         if self.pane_focus == PaneFocus::Terminal {
             match key.code {

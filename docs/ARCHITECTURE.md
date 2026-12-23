@@ -23,11 +23,14 @@ src/
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
 │   ├── session_ops.rs  重命名当前会话与导出聊天记录
 │   ├── project.rs      会话项目地址、项目分组与按项目筛选会话
+│   ├── mouse.rs        鼠标点击聚焦、滚轮滚动窗格与弹层
+│   ├── agent.rs        Agent 模式、编程助手命令与 MCP 状态/命令
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
 │   ├── restore.rs      启动自动恢复与退出状态持久化
 │   ├── terminal.rs     系统命令行状态与 shell 执行
 │   └── tools.rs        本地模型工具定义、执行、审批与工具回合状态
 ├── permissions.rs 工具类别分类、权限预设展示与范围判断
+├── mcp.rs         MCP 客户端（stdio/HTTP JSON-RPC、tools/list 与 tools/call）
 ├── dsh_stream.rs  $events WebSocket 客户端、mux 帧与 waterfall 解析
 ├── sysmon.rs      CPU/GPU/显存/内存/磁盘与温度实时采样
 ├── export.rs      Markdown / JSON / TXT 导出、路径与权限处理
@@ -208,10 +211,23 @@ src/
 
 - 项目路径真实化：`config::real_project_path(raw, create)` 展开 `~`/相对路径、用 `normalize_path_lexically` 折叠 `.`/`..`，按需 `create_dir_all` 并 `canonicalize` 解析软链接，返回系统真实绝对路径；`App::set_current_project_path` 以 create=true 调用并保存/显示真实路径；`restore`、`SessionStore::read_session_file`、`remember_project`、`target_dir` 与 `ensure_project` 同样规整/规范化，项目目录在设置或恢复时自动创建，项目注册表只记录真实绝对路径。
 - 协议扩展：`openai.rs` 新增 `ChatToolCall { id, name, arguments }`、`ChatOutcome.tool_calls`、`ChatCollector::merge_tool_calls` 累积 SSE `delta.tool_calls` 与非流式 `message.tool_calls`；`build_request_body_messages` 支持原始消息数组（assistant `tool_calls` / tool 角色）与 `tools`/`tool_choice=auto`；`stream_chat_messages` 在提供方以 HTTP 400/422 拒绝 tools 字段时自动去掉 tools 重试一次。
-- 工具与状态：`app/tools.rs` 定义 5 个工具 `list_dir`/`read_file`/`write_file`/`edit_file`/`run_command`；`send_openai_like` 在系统提示写入当前项目真实绝对路径与「必须调用工具真正写入磁盘」要求，并以 `LocalToolTurn { endpoint, seq, api_messages, tools, pending_calls, current_call, iterations }` 保存工具回合上下文。本地工具路径经 `resolve_tool_path` 做词法 + 软链接 containment 检查，限制在项目真实目录内。
+- 工具与状态：`app/tools.rs` 定义 6 个本地工具 `list_dir`/`read_file`/`write_file`/`edit_file`/`run_command`/`update_plan`；`send_openai_like` 在系统提示写入当前项目真实绝对路径与「必须调用工具真正写入磁盘」要求，并按 `agent_mode` 追加 Agent 自主规划/验证要求、列出已挂载 MCP 工具；以 `LocalToolTurn { endpoint, seq, api_messages, tools, pending_calls, current_call, iterations }` 保存工具回合上下文。本地工具路径经 `resolve_tool_path` 做词法 + 软链接 containment 检查，限制在项目真实目录内；普通模式最多 16 轮、Agent 模式 32 轮。
 - 回合流转：`LocalDone` 收到 `tool_calls` 时为每个调用生成全局唯一 `local-<uuid>` ID、写入 `ToolCallInfo`（Running），把 assistant tool_call 消息写入 `api_messages`，随后 `process_next_local_tool` 逐个处理；Read 工具直接同步执行；Write/Exec 按审批策略请求审批（`ApprovalPrompt.local_call_id` 入队并弹出 Confirm，标题「本地模型工具审批」）；`run_command` 通过 `tokio::task::spawn_blocking` 执行并发送 `AppEvent::LocalToolDone`；结果写入 `ToolCallInfo` 与 tool 角色消息，全部完成后创建新的 pending assistant 并 `spawn_local_round` 继续下一轮，最多 `MAX_LOCAL_TOOL_ROUNDS=16` 轮。`cancel_local` 清理回合并把未完成工具标记 Failed。
 - 审批交互：`resolve_front_approval` / `submit_approval_supplement` 对本地调用分别执行 `resolve_local_approval`（允许则该轮次执行并继续；拒绝/补充要求则把错误与补充文本作为 tool 结果回传模型调整重试，不插入队列）；`clear_pending_approvals` 只清理 DSH 审批，保留本地审批；本地审批完成/取消后清理 `local_call_id` 项。
 - 项目存储：`SessionStore::target_dir` 对项目路径做 `canonicalize` 后写入 `<项目>/.mt/sessions`；`read_session_file` 读到旧路径时也规整为真实路径；`projects.json` 只记录真实绝对路径。
+
+### 5.20 中文输入法、粘贴与鼠标
+
+- IME：`tui.rs` 不再 Push/Pop `KeyboardEnhancementFlags`（CSI u），恢复传统 UTF-8 输入通道，避免 foot 等终端在中文输入法模式下把 IME 提交编码为扩展序列/仅释放事件而丢失；`handle_editor_key` 对非 ASCII `KeyCode::Char(c)` 无论是否带 Ctrl/Alt/Shift 修饰都直接插入当前输入框或系统命令行（命令行保持焦点，主输入框自动切回 Input）。bracketed paste 仍启用；`handle_paste` 对命令行把换行转空格。
+- 鼠标捕获：`tui.rs` 启动时 `EnableBracketedPaste + EnableMouseCapture`，退出/失败清理时 `DisableMouseCapture` 后恢复；事件循环把 `Event::Mouse` 交给 `app::mouse::handle_mouse`。`UiRects`（results/thinking/tools/terminal/input/queue）在每帧 UI 绘制时登记；左键点击命中窗格/输入框切换 `PaneFocus`（终端聚焦自动展开，点击排队区打开 F10）；滚轮按指针命中的窗格滚动对应变量 ±3 行，弹层打开时按 `OverlayKind` 滚动 help/history_preview/picker/backend/projects/rounds/input_history_preview/commands 等字段。
+
+### 5.21 Agent 模式、编程助手与 MCP
+
+- Agent 模式：`app.agent_mode`（默认关闭）、`agent_plan: Vec<String>`；`/agent` 切换、`on/off/status` 控制、`/agent <任务>` 开启并提交；`max_local_tool_rounds` 返回普通 16 / Agent 32；`local_tool_system_prompt(root, agent_mode)` 在 Agent 模式追加 update_plan 规划、自主多步工具调用、构建/测试验证与报告要求；`update_plan` 工具归类为 Read（不弹窗）、解析 steps 并写入 `agent_plan`、输出计划文本；输入框标题显示 `· Agent N步`。`/code`、`/explain`、`/review`、`/fix`、`/test` 通过 `execute_coding_command` 包装提示并调用 `submit_command_prompt`（忙碌时入队）。
+- MCP 配置：`McpServerConfig { name, enabled, transport("stdio"/"http"), command, args, env, url, headers }` 位于 `Config.mcp_servers`；`app.mcp_servers: Vec<McpServerState>` 保存每个服务器的 `McpStatus`、工具列表（`McpToolInfo { name, description, parameters }`）与错误；`App::startup` 调用 `refresh_mcp_servers` 并发执行 `mcp::discover_tools`，`AppEvent::McpDiscovered` 回填状态/工具并 toast。
+- MCP 协议：`src/mcp.rs` 实现 `StdioClient`（子进程 stdin/stdout 换行 JSON-RPC，`initialize` → `notifications/initialized` → `tools/list` 分页 → `tools/call`，30 秒超时，kill_on_drop；每次发现/调用独立子进程）与 HTTP（POST JSON-RPC，JSON 或 SSE `data:` 解析，`Mcp-Session-Id` 会话头，自定义 headers，`Connection: close`）；`config::McpServerConfig` 在 `Config::load` 中 normalize 并过滤空名称。
+- 工具注入与执行：`local_tools_with_mcp` 把 Ready 服务器的工具以 `mcp__<sanitized server>__<sanitized tool>`（≤64 字符）追加到本地工具列表；系统提示列出可用 MCP 工具；`find_mcp_tool` 按全名反查配置与原工具名；`local_tool_category` 用原工具名调用 `permissions::classify_tool`；本地工具循环对 MCP 工具按类别/审批策略处理（Read 自动允许，其他按 `ask/auto_allow/auto_deny`），批准后 `spawn_local_mcp_call` 异步执行并通过 `AppEvent::LocalToolDone` 回填工具面板与下一轮模型对话。
+- MCP 管理命令：`/mcp`（状态/工具列表写入会话）、`refresh`、`call <server> <tool> [JSON]`（保留 JSON 原文，结果经 `AppEvent::McpCallDone` 写入系统消息）、`add`（解析 stdio/http 并写配置）、`remove/enable/disable`、`help`；`handle_mcp_discovered` / `handle_mcp_call_done` 在 `events.rs` 中分发；`/status` 输出 Agent 模式、计划步数与 MCP 状态。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
@@ -235,6 +251,6 @@ src/
 
 ## 8. 测试策略
 
-- **94 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **101 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

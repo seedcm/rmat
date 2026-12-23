@@ -84,14 +84,39 @@ pub(crate) fn local_tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_plan",
+                "description": "更新当前任务计划清单（Agent / 编程助手模式用于记录多步骤计划与完成进度）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "有序步骤列表，可用 [x] / [ ] 标记完成状态"
+                        }
+                    },
+                    "required": ["steps"]
+                }
+            }
+        }),
     ]
 }
 
-pub(crate) fn local_tool_system_prompt(root: &Path) -> String {
-    format!(
+pub(crate) fn local_tool_system_prompt(root: &Path, agent_mode: bool) -> String {
+    let base = format!(
         "你是 MT 的本地编程助手，可以直接调用工具在用户的真实项目目录中创建、修改文件并执行命令。\n当前项目真实绝对路径：{}\n\n必须遵守：\n1. 当用户要求创建项目、编写文件、修改代码或运行测试时，必须调用 write_file / edit_file / run_command 等工具真正写入硬盘并执行，不能只在回复里输出代码文本或声称无法访问文件系统。\n2. 工具路径使用相对项目根目录的路径（例如 mplayer/Cargo.toml）；所有文件操作都被限制在当前项目目录内。\n3. 写入/修改文件和执行命令前，MT 会按权限设置弹出确认框向用户请求授权；若用户拒绝或补充要求，请尊重并调整方案。\n4. 创建新项目时先确定目录结构，再逐个写入文件；完成后用中文简要报告实际创建/修改的绝对路径、文件列表与命令执行结果。",
         root.display()
-    )
+    );
+    if agent_mode {
+        format!(
+            "{base}\n\n【Agent 自主模式】\n- 这是一个多步骤任务：先调用 update_plan 写出步骤清单，并在推进过程中持续更新完成状态。\n- 自主连续调用只读/写入/命令工具（以及已挂载的 MCP 工具）直到真正完成并验证；不要停留在解释或反问，除非确实缺少无法推断的关键信息。\n- 修改代码后运行构建/测试或相关命令验证；失败时先自行定位并修复，再重新验证。\n- 全部完成后用中文总结实际修改的文件绝对路径、关键改动、验证命令与结果、遗留风险。"
+        )
+    } else {
+        base
+    }
 }
 
 fn parse_tool_args(raw: &str) -> Result<Value, String> {
@@ -155,6 +180,16 @@ fn cap_text(text: &str, max_chars: usize) -> String {
 
 pub(crate) fn describe_local_tool_call(name: &str, raw_args: &str) -> String {
     let args = parse_tool_args(raw_args).unwrap_or_else(|_| json!({}));
+    if name == "update_plan" {
+        let steps = args.get("steps").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+        return format!("更新任务计划（{steps} 步）");
+    }
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        let mut parts = rest.splitn(2, "__");
+        let server = parts.next().unwrap_or("?");
+        let tool = parts.next().unwrap_or(rest);
+        return format!("调用 MCP 外部工具 {server}/{tool}");
+    }
     match name {
         "write_file" => {
             let path = arg_str(&args, "path").unwrap_or("(未指定)");
@@ -514,13 +549,14 @@ impl App {
             if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
                 msg.tool_calls.extend(infos);
             }
-            let limit_reached =
-                self.local_tool_turn.as_ref().is_some_and(|turn| turn.iterations >= MAX_LOCAL_TOOL_ROUNDS);
+            let limit_reached = self
+                .local_tool_turn
+                .as_ref()
+                .is_some_and(|turn| turn.iterations >= self.max_local_tool_rounds());
             if limit_reached {
+                let limit = self.max_local_tool_rounds();
                 if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
-                    msg.error = Some(format!(
-                        "工具调用轮次已达到上限（{MAX_LOCAL_TOOL_ROUNDS} 轮），已停止继续调用。"
-                    ));
+                    msg.error = Some(format!("工具调用轮次已达到上限（{limit} 轮），已停止继续调用。"));
                 }
                 self.finish_local_request();
                 return;
@@ -633,7 +669,7 @@ impl App {
     }
 
     fn request_local_tool_approval(&mut self, call: &LocalToolCallSpec) {
-        let category = permissions::classify_tool(&call.name);
+        let category = self.local_tool_category(&call.name);
         let event_id = format!("local-{}", call.id);
         if self.approval_queue.iter().any(|a| a.event_id == event_id) {
             self.show_next_approval();
@@ -680,6 +716,20 @@ impl App {
         }
         let root = self.local_project_root();
         let args = parse_tool_args(&current.arguments);
+        if current.name == "update_plan" {
+            let (output, is_error) = self.execute_update_plan(&current);
+            turn.current_call = None;
+            self.record_local_tool_result(&mut turn, &current, output, is_error);
+            self.local_tool_turn = Some(turn);
+            self.process_next_local_tool();
+            return;
+        }
+        if self.find_mcp_tool(&current.name).is_some() {
+            self.update_local_tool_status(&current.id, ToolCallStatus::Running, None, false, false);
+            self.local_tool_turn = Some(turn);
+            self.spawn_local_mcp_call(current);
+            return;
+        }
         if current.name == "run_command" {
             let command =
                 args.as_ref().ok().and_then(|a| arg_str(a, "command")).unwrap_or("").trim().to_string();
@@ -718,7 +768,7 @@ impl App {
                 self.continue_local_after_tools();
                 return;
             };
-            let category = permissions::classify_tool(&call.name);
+            let category = self.local_tool_category(&call.name);
             let root = self.local_project_root();
             if !permissions::category_allowed(&self.config.permissions, category) {
                 let msg = format!("权限不足：当前权限设置不允许工具 {}（{}）。", call.name, category.label());
@@ -746,6 +796,18 @@ impl App {
                     return;
                 }
             }
+            if call.name == "update_plan" {
+                let (output, is_error) = self.execute_update_plan(&call);
+                self.record_local_tool_result(&mut turn, &call, output, is_error);
+                continue;
+            }
+            if self.find_mcp_tool(&call.name).is_some() {
+                self.update_local_tool_status(&call.id, ToolCallStatus::Running, None, false, false);
+                turn.current_call = Some(call.clone());
+                self.local_tool_turn = Some(turn);
+                self.spawn_local_mcp_call(call);
+                return;
+            }
             if call.name == "run_command" {
                 let args = parse_tool_args(&call.arguments);
                 let command =
@@ -767,6 +829,51 @@ impl App {
             let (output, is_error) = execute_sync_tool(&root, &call);
             self.record_local_tool_result(&mut turn, &call, output, is_error);
         }
+    }
+
+    fn execute_update_plan(&mut self, call: &LocalToolCallSpec) -> (String, bool) {
+        let args = match parse_tool_args(&call.arguments) {
+            Ok(args) => args,
+            Err(err) => return (err, true),
+        };
+        let Some(items) = args.get("steps").and_then(Value::as_array) else {
+            return ("update_plan 缺少 steps 数组".to_string(), true);
+        };
+        let mut steps = Vec::new();
+        for item in items {
+            match item {
+                Value::String(s) if !s.trim().is_empty() => steps.push(s.trim().to_string()),
+                Value::Object(obj) => {
+                    let title = obj
+                        .get("title")
+                        .or_else(|| obj.get("step"))
+                        .or_else(|| obj.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if title.is_empty() {
+                        continue;
+                    }
+                    let status = obj.get("status").and_then(Value::as_str).unwrap_or("pending");
+                    let mark = match status {
+                        "completed" | "done" => "x",
+                        "in_progress" | "running" => "~",
+                        _ => " ",
+                    };
+                    steps.push(format!("[{mark}] {title}"));
+                }
+                _ => {}
+            }
+        }
+        if steps.is_empty() {
+            return ("update_plan 的 steps 不能为空".to_string(), true);
+        }
+        self.agent_plan = steps.clone();
+        let mut out = format!("任务计划已更新（{} 步）：\n", steps.len());
+        for (idx, step) in steps.iter().enumerate() {
+            out.push_str(&format!("{}. {}\n", idx + 1, step));
+        }
+        (out.trim_end().to_string(), false)
     }
 
     fn spawn_local_command(&mut self, call: LocalToolCallSpec, root: PathBuf) {

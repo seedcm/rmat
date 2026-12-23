@@ -220,7 +220,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "F9 或 /permissions",
-        "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围（同时约束本地模型写入/命令工具）",
+        "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围（同时约束本地模型与 MCP 写入/命令工具）",
         p,
     );
     help_pair(&mut lines, "F10 或 /queue", "排队请求管理：查看全文、编辑、排序、删除、暂停/恢复", p);
@@ -352,11 +352,33 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
+    help_section(&mut lines, "中文输入法、粘贴与鼠标支持", p);
+    for text in [
+        "• 中文输入：已禁用 Kitty 键盘增强协议，保留传统 UTF-8 输入通道，避免 foot 等终端在输入法模式下把中文提交编码成扩展键序列而丢失；中文/日文/韩文等非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也会作为普通文本插入当前输入框或系统命令行。终端粘贴使用 bracketed paste，多行粘贴到命令行会转为空格。",
+        "• 鼠标：已开启鼠标捕获。左键点击「执行过程与结果」「思考过程」「模型调用工具」「系统命令行」或「输入框」可切换焦点（系统命令行聚焦时自动展开）；点击排队请求区域打开 F10 队列管理。滚轮在目标窗格上滚动该窗格（结果/思考/工具/命令行，±3 行）；弹层打开时滚轮滚动帮助/历史预览/项目/历史对话/输入历史/全部命令等列表。终端原生文本选择请按住 Shift 拖拽（或使用键盘复制粘贴）。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
     help_section(&mut lines, "本地模型工具调用与权限", p);
     for text in [
-        "• 本地 Strata 与自定义 OpenAI 兼容模型（交互式 TUI 对话）会收到 5 个工具：list_dir、read_file、write_file、edit_file、run_command，以及当前项目真实绝对路径的系统提示；模型创建项目/文件时必须调用工具真正写入磁盘，不能只在回复里输出代码。",
+        "• 本地 Strata 与自定义 OpenAI 兼容模型（交互式 TUI 对话）会收到 6 个工具：list_dir、read_file、write_file、edit_file、run_command、update_plan，以及当前项目真实绝对路径的系统提示；模型创建项目/文件时必须调用工具真正写入磁盘，不能只在回复里输出代码。已连接的 MCP 外部工具还会以 mcp__<服务器>__<工具> 名称追加到工具列表。",
         "• 权限：读取/列目录自动允许；写入/修改文件（Write）与执行命令（Exec）按 F9 的审批策略与工具类别开关执行——ask 弹窗「本地模型工具审批」，auto_allow 自动批准，auto_deny 自动拒绝，类别关闭则自动拒绝并作为错误结果回传模型。确认框支持 确认 / 拒绝 / 补充要求后重试（补充要求作为工具错误结果直接回传模型调整重试，无需重新排队）。",
-        "• 安全范围：本地文件工具严格限制在当前项目真实目录内（词法 .. 与软链接逃逸均会被拒绝）；run_command 在当前项目真实目录以系统 shell 一次性执行，确认后命令拥有当前用户的系统权限。所有工具调用、参数、耗时与结果显示在「模型调用工具」面板并随会话保存；最多 16 轮工具调用，单次命令输出截断到 20000 字符；不支持 tools 字段的提供方会自动回退为纯对话。",
+        "• 安全范围：本地文件工具严格限制在当前项目真实目录内（词法 .. 与软链接逃逸均会被拒绝）；run_command 在当前项目真实目录以系统 shell 一次性执行，确认后命令拥有当前用户的系统权限。所有工具调用、参数、耗时与结果显示在「模型调用工具」面板并随会话保存；普通模式最多 16 轮、Agent 模式最多 32 轮工具调用，单次命令输出截断到 20000 字符；不支持 tools 字段的提供方会自动回退为纯对话。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "Agent、编程助手与 MCP 外部工具", p);
+    for text in [
+        "• /agent：不带参数切换 Agent 模式（输入框标题显示 Agent 与计划步数）；/agent on|off 显式开关；/agent status 查看状态；/agent <任务> 开启 Agent 模式并提交任务。Agent 模式下系统提示要求先用 update_plan 记录步骤、自主连续调用文件/命令/MCP 工具、运行构建或测试验证并修复失败，完成后报告修改文件与验证结果。",
+        "• 编程助手命令：/code <需求>、/explain <目标>（只读讲解）、/review <目标>（审查）、/fix <问题>（定位并修复）、/test <目标>（运行测试并分析）；提交后使用当前后端，本地模型可自动调用文件/命令/MCP 工具并按权限请求授权。",
+        "• MCP 外部工具：通过 config.toml 的 [[mcp_servers]] 或 /mcp add 挂载（transport=stdio 子进程换行 JSON-RPC，或 transport=http Streamable HTTP/SSE）。/mcp 列出服务器状态与工具；/mcp refresh 重新连接发现 tools/list；/mcp call <服务器> <工具> [JSON] 主动执行 tools/call；/mcp enable|disable <名称>、/mcp remove <名称>。",
+        "• MCP 工具以 mcp__<服务器>__<工具> 暴露给本地模型；工具类别按原始工具名归类，写入/命令/其他类工具同样遵循 F9 审批策略与类别开关（读取类自动允许）。MCP 调用结果会写入当前会话的系统消息与工具调用面板。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));

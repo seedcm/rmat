@@ -94,6 +94,12 @@ impl App {
             AppEvent::LocalToolDone { seq, call_id, output, is_error } => {
                 self.finish_local_tool_command(seq, call_id, output, is_error);
             }
+            AppEvent::McpDiscovered { seq, name, result } => {
+                self.handle_mcp_discovered(seq, name, result);
+            }
+            AppEvent::McpCallDone { seq, server, tool, result } => {
+                self.handle_mcp_call_done(seq, server, tool, result);
+            }
             AppEvent::DshConnected {
                 seq,
                 client,

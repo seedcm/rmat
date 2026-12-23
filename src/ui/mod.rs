@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DshConnStatus, OverlayKind, PaneFocus, TerminalLineKind, ToastLevel};
+use crate::app::{App, DshConnStatus, OverlayKind, PaneFocus, TerminalLineKind, ToastLevel, UiRects};
 use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
 use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, ToolCallStatus, request_timing};
 use crate::strata::StrataLifecycle;
@@ -104,6 +104,8 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let results_area = left_chunks[0];
     let queue_area = (queue_h > 0).then(|| left_chunks[1]);
     let input_area = left_chunks[1 + usize::from(queue_h > 0)];
+    app.ui_rects =
+        UiRects { results: results_area, input: input_area, queue: queue_area, ..UiRects::default() };
 
     draw_header(frame, header_area, app, p);
     let messages = app.active_messages().to_vec();
@@ -140,6 +142,8 @@ fn draw_compact_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) 
     let queue_area = (queue_h > 0).then(|| chunks[2]);
     let input_area = chunks[2 + queue_idx];
     let status_area = chunks[3 + queue_idx];
+    app.ui_rects =
+        UiRects { results: transcript_area, input: input_area, queue: queue_area, ..UiRects::default() };
     draw_header(frame, header_area, app, p);
     draw_transcript(frame, transcript_area, app, p);
     if let Some(area) = queue_area {
@@ -189,6 +193,9 @@ fn draw_right_column(
     }
     // 焦点在系统命令行时，终端自我向上延伸占满右列（不超过主面板内容高度），宽度不变。
     if app.pane_focus == PaneFocus::Terminal {
+        app.ui_rects.thinking = Rect::default();
+        app.ui_rects.tools = Rect::default();
+        app.ui_rects.terminal = rect;
         frame.render_widget(Clear, rect);
         draw_terminal_pane(frame, rect, app, p, true);
         return;
@@ -216,6 +223,9 @@ fn draw_right_column(
     let thinking_rect = chunks[0];
     let tools_rect = chunks[1];
     let terminal_rect = chunks[2];
+    app.ui_rects.thinking = thinking_rect;
+    app.ui_rects.tools = tools_rect;
+    app.ui_rects.terminal = terminal_rect;
 
     let show_reasoning = app.show_reasoning;
     let right_inner_w = thinking_rect.width.saturating_sub(2).max(8) as usize;
@@ -2361,6 +2371,16 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
         format!(" 输入 · {} 字 · Enter 加入排队 ", app.editor.char_count())
     } else {
         format!(" 输入 · {} 字 ", app.editor.char_count())
+    };
+    let title = if app.agent_mode {
+        let suffix = if app.agent_plan.is_empty() {
+            " · Agent ".to_string()
+        } else {
+            format!(" · Agent {}步 ", app.agent_plan.len())
+        };
+        format!("{}{}", title.trim_end(), suffix)
+    } else {
+        title
     };
     let title = if focused { format!("▶{title}") } else { title };
     let block = Block::default()

@@ -378,6 +378,63 @@ pub struct Config {
     /// 模型工具执行权限（DSH 权限预设、工作区范围、审批策略与工具类别开关）。
     #[serde(default)]
     pub permissions: PermissionsConfig,
+    /// MCP（Model Context Protocol）外部工具服务器：通过 stdio 或 HTTP/SSE API 挂载。
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct McpServerConfig {
+    /// 服务器唯一名称（MCP 工具名以 mcp__<name>__<tool> 暴露给模型）。
+    pub name: String,
+    /// 是否启用并在启动/刷新时连接。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 传输方式：stdio（默认，子进程 JSON-RPC）或 http（Streamable HTTP / SSE）。
+    pub transport: String,
+    /// stdio 模式：可执行命令。
+    pub command: String,
+    /// stdio 模式：命令参数。
+    pub args: Vec<String>,
+    /// stdio 模式：附加环境变量。
+    pub env: std::collections::BTreeMap<String, String>,
+    /// http 模式：MCP 端点 URL。
+    pub url: String,
+    /// http 模式：附加请求头（如 Authorization）。
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            transport: "stdio".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: String::new(),
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl McpServerConfig {
+    pub fn normalize(&mut self) {
+        self.name = self.name.trim().to_string();
+        self.transport = self.transport.trim().to_ascii_lowercase();
+        if self.transport.is_empty() {
+            self.transport = "stdio".to_string();
+        }
+        self.command = self.command.trim().to_string();
+        self.url = self.url.trim().to_string();
+        self.args = self.args.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -483,6 +540,10 @@ impl Config {
                 let mut config: Config =
                     toml::from_str(&text).with_context(|| format!("解析配置文件失败：{}", path.display()))?;
                 config.permissions.normalize();
+                for server in &mut config.mcp_servers {
+                    server.normalize();
+                }
+                config.mcp_servers.retain(|s| !s.name.is_empty());
                 Ok(config)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),

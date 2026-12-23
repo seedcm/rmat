@@ -98,7 +98,10 @@
 - **窗格焦点、滚动与内容统计**：`Shift+←/→` 在 输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框 之间循环切换焦点（`Esc` 或任意编辑键回到输入框）；焦点在窗格时普通 `↑/↓` 滚动焦点窗格（±3 行），焦点在输入框时 `↑/↓` 保持原有输入历史/光标行为不变。`Shift+↑` 弹出历史输入内容（完整内容）列表，供选择后 Enter 复制到输入框；`Shift+↓` 弹出所有命令列表，Enter 执行选中命令。执行过程与结果、思考过程窗格右侧边框带滚动条，标题实时显示 `行 N · 字 M · X tok`（左侧为会话累计 token，右侧为带思考助手消息的 completion token 之和；字数为渲染内容非空白字符数）；工具窗格溢出时同样显示滚动条。
 - **模型参数与硬件自适应**：启动时探测 CPU 线程、内存与 NVIDIA GPU 显存，按硬件档位自动设置上下文预算、最大输出、温度、top_p、top_k，并写入配置；`F7` 参数面板可逐项手动调整（修改任意项即转为手动模式，`A` 可重新自动检测）。参数实际发送给本地 Strata 与自定义 OpenAI 兼容提供方，历史消息按上下文预算自动裁剪。
 - **权限控制（`F9`）**：为模型执行操作设定范围——DSH 权限预设（只读 / 工作区可写 / 完全访问，来自主机 `permissionPresets/catalog`）、审批策略（每次弹窗询问 / 自动批准 / 自动拒绝）、工具类别开关（写入、命令、网络、其他；读取始终允许）与工作区范围（新 DSH 会话 cwd）。权限预设立即应用到当前 DSH 会话，并在每次 DSH 发送/新会话时强制生效；越权工具在审批阶段自动拒绝。本地 Strata 与自定义提供方也可调用本地工具：读取/列目录按读取处理，写入/修改文件与执行命令在执行前按本面板的审批策略与工具类别弹窗请求授权、自动批准或自动拒绝；本地文件操作严格限制在当前项目真实目录内。
-- **本地模型真实落盘工具**：交互式本地 Strata / 自定义 OpenAI 兼容模型会收到工具定义与当前项目真实绝对路径系统提示；创建项目/文件时模型调用 `write_file` / `edit_file` / `run_command` 真正写入硬盘并执行（工具还包括 `list_dir` / `read_file`），不再只是输出代码文本。写入/修改与命令执行前弹出「本地模型工具审批」确认框（确认 / 拒绝 / 补充要求后重试）；补充要求直接作为工具结果回传给模型调整重试，无需重新排队。工具调用、参数、耗时与结果同步显示在「模型调用工具」面板并随会话保存；最多 16 轮工具调用，单次命令输出最多 20000 字符。若提供方不支持 OpenAI `tools` 字段会自动回退为纯对话（无法落盘）。
+- **本地模型真实落盘工具**：交互式本地 Strata / 自定义 OpenAI 兼容模型会收到工具定义与当前项目真实绝对路径系统提示；工具包括 `list_dir` / `read_file` / `write_file` / `edit_file` / `run_command` / `update_plan`，创建项目/文件时模型调用写入/命令工具真正写入硬盘并执行，不再只是输出代码文本。写入/修改与命令执行前弹出「本地模型工具审批」确认框（确认 / 拒绝 / 补充要求后重试）；补充要求直接作为工具结果回传给模型调整重试，无需重新排队。工具调用、参数、耗时与结果同步显示在「模型调用工具」面板并随会话保存；普通模式最多 16 轮、Agent 模式最多 32 轮工具调用，单次命令输出最多 20000 字符。若提供方不支持 OpenAI `tools` 字段会自动回退为纯对话（无法落盘）。
+- **中文输入法与鼠标支持**：禁用 Kitty 键盘增强协议，保留传统 UTF-8 输入通道，foot 等终端切换中文/日文/韩文输入法后可正常提交（非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也按文本插入当前输入框/系统命令行）；bracketed paste 粘贴保留 Unicode。开启鼠标捕获：左键点击执行过程与结果/思考过程/模型调用工具/系统命令行/输入框切换焦点（点击排队区打开 F10）；滚轮在目标窗格上 ±3 行滚动，弹层内滚轮滚动帮助/历史预览/项目/历史对话/输入历史/全部命令列表；终端原生拖选需按住 Shift。
+- **Agent 模式与编程助手**：`/agent [任务|on|off|status]` 切换/提交自主多步任务（输入框标题显示 Agent 与计划步数）；系统提示要求先用 `update_plan` 记录步骤，自主连续调用文件/命令/MCP 工具、执行构建/测试并修复失败，最多 32 轮工具调用并报告实际修改文件与验证结果。编程助手命令 `/code`、`/explain`、`/review`、`/fix`、`/test` 提供创建/讲解/审查/修复/测试工作流。
+- **MCP 外部工具**：支持通过 `config.toml` 的 `[[mcp_servers]]` 或 `/mcp add` 挂载 MCP 服务器（`stdio` 子进程换行 JSON-RPC，或 `http` Streamable HTTP/SSE），启动/刷新时调用 `initialize` + `tools/list` 发现工具，并以 `mcp__<服务器>__<工具>` 注入本地模型工具列表；`/mcp` 查看状态与工具，`/mcp refresh` 刷新，`/mcp call <服务器> <工具> [JSON]` 主动执行，`/mcp add/remove/enable/disable` 管理；外部工具按原始工具名沿用 F9 审批策略与类别开关。
 - **系统命令行窗口**：位于输入框右侧、模型调用工具正下方，宽度与模型调用工具窗口一致；默认高度与输入框对齐（底部停靠）。焦点移到该窗口时向上展开至右侧主面板可用高度（不超过主面板高度），失去焦点恢复默认高度。命令行输入在系统 shell 中执行（Unix `sh -c` / Windows `cmd /C`），工作目录严格跟随当前会话项目地址（未设置时回退进程当前目录），显示 stdout/stderr、退出码与运行中动画；支持粘贴与常用行编辑键。
 - **需求队列与审批确认（`F10`）**：模型思考或执行操作时仍可继续输入并回车提交，所有需求进入队列，**当前需求完成后自动执行下一条**；输入框上方固定显示带编号的排队区，在 `F10` 管理弹层中可查看全文、编辑、上移/下移调整顺序、删除、暂停/恢复或立即执行（主界面仍可用 `Alt+E` / `Alt+D` 编辑/删除当前选中的排队项）。在线 DSH 需要工具审批时自动弹出确认菜单；本地模型写入/修改文件或执行命令时按 F9 权限策略弹出「本地模型工具审批」确认菜单：**确认**（允许本次）、**拒绝**，或 **补充要求后重试**（拒绝当前工具并把补充要求回传给模型调整）；权限不允许或策略为自动拒绝/批准时自动回传决定并提示。
 - **侧栏实时系统监控**：Logo 下方常驻显示 CPU 使用率/线程数/温度、GPU 利用率/温度、显存、内存、磁盘占用与硬盘温度，约每秒刷新；GPU 数据来自 `nvidia-smi`，CPU 温度来自 hwmon/thermal_zone，硬盘温度来自 NVMe/drivetemp hwmon，无传感器时显示「—」。
@@ -134,7 +137,7 @@ cd mt-ai-tui
 cargo test
 cargo build --release
 make install            # install -Dm755 target/release/mt ~/.local/bin/mt
-mt --version            # mt 0.4.0
+mt --version            # mt 0.5.0
 ```
 
 ## 快速开始
@@ -200,6 +203,9 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 - `/project [项目路径]` 设置当前会话项目地址；不带参数打开项目选择器，按项目查看/选择会话。
 
 ## 界面与交互
+
+- **中文输入法**：已禁用 Kitty 键盘增强协议，传统 UTF-8 输入通道确保 foot 等终端的中文/日文/韩文输入法提交正常；非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也会插入当前输入框/系统命令行；支持 bracketed paste。
+- **鼠标**：左键点击窗格/输入框切换焦点（点击排队区打开 F10），滚轮在目标窗格滚动 ±3 行或滚动打开的弹层列表；终端原生文本选择需按住 Shift 拖拽。
 
 - **侧栏**（宽度 ≥112 且高度 ≥24，`Ctrl+B` / `/sidebar` 开关）：MT Logo、**系统监控**（CPU / GPU / 显存 / 内存 / 磁盘实时读数与 CPU/硬盘温度、当前系统时间）、当前会话项目地址（高度 ≥34 行时显示）、本地 Strata / 在线 DSH 状态卡片、当前自定义提供方卡片、当前后端的历史会话列表、快捷键提示（F1–F10）。高度不足 40 行时 Logo 自动收缩为单行，监控区始终保留。
 - **头部**：后端徽标（本地 Strata / 在线 DSH / 提供方名称）、模型、会话标题；右侧显示滚动指示、生成动画、连接/提供方状态、上下文与速度（Strata）、排队数量、本会话 `Σ … tok` 与 DSH 缓存命中率。
@@ -306,6 +312,10 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 | `/reasoning` | 显示/隐藏思考过程窗格（写入配置） |
 | `/usage` | 用量与余额（同 `F8`） |
 | `/sidebar` / `/theme` | 侧栏 / 主题（极光→余烬→单色） |
+| `/agent [任务|on|off|status]` | Agent 模式：切换自主模式；带任务则开启并提交自主多步任务 |
+| `/code <需求>` | 编程助手：查看项目、使用工具创建/修改文件并验证 |
+| `/explain` / `/review` / `/fix` / `/test` | 编程助手快捷提示：讲解 / 审查 / 修复 / 测试 |
+| `/mcp [list|refresh|call|add|remove|enable|disable]` | MCP 外部工具管理：挂载 stdio/HTTP 服务器、刷新、主动调用工具 |
 | `/quit` | **唯一退出方式**：空闲直接退出；模型运行/队列非空/待审批时弹出确认菜单（停止模型并退出 / 直接退出 / 取消） |
 
 ## 模型参数与硬件自适应
@@ -417,7 +427,7 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 
 ## 权限控制与审批确认
 
-按 `F9`（或 `/permissions`）打开权限面板。权限配置保存在 `config.toml[permissions]`，对所有 DSH 会话生效，并对每次发送强制校验：
+按 `F9`（或 `/permissions`）打开权限面板。权限配置保存在 `config.toml[permissions]`，对所有 DSH 会话生效，并对每次 DSH 发送强制校验；本地 Strata / 自定义模型的本地工具与已挂载 MCP 工具同样按本配置的审批策略与类别开关执行：
 
 | 项目 | 说明 |
 | --- | --- |
@@ -434,8 +444,63 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 
 - 审批结果通过 `$events/result` 回传，必须使用事件流同一 Peer（同一 Cookie）——MT 事件流采用独立 `/connect` 握手并把该 Cookie 安全保存在内存中供回传使用；流断开时待确认项会被取消并在 3 秒后重连。
 - 自动批准/自动拒绝/权限范围拒绝都会在状态栏提示，并继续当前回合；如果配置的权限预设无法应用，本次 DSH 回合会失败并暂停队列，避免在错误权限下执行。
-- **适用说明**：在线 DSH 的文件/命令/网络工具由 DSH 主机及其沙箱执行；本地 Strata 与自定义模型提供方的本地工具（`list_dir` / `read_file` / `write_file` / `edit_file` / `run_command`）由 MT 执行并同样遵守审批策略与工具类别开关。本地读/列目录自动允许；写入/修改与命令默认每次询问，拒绝或补充要求会作为工具结果回传给模型继续调整；所有本地文件操作被限制在当前项目真实目录内，`run_command` 在项目真实目录中以系统 shell 执行。`ask_user_question` 等非审批类交互卡片仍需要到 DSH Web 中回答。
+- **适用说明**：在线 DSH 的文件/命令/网络工具由 DSH 主机及其沙箱执行；本地 Strata 与自定义模型提供方的本地工具（`list_dir` / `read_file` / `write_file` / `edit_file` / `run_command` / `update_plan`）由 MT 执行并同样遵守审批策略与工具类别开关；`update_plan` 与读取/列目录自动允许，写入/修改与命令默认每次询问或按策略自动批准/拒绝。MCP 工具按原始工具名归类（读取类自动允许，其他类按策略审批），由外部 MCP 服务器执行；所有本地文件操作被限制在当前项目真实目录内，`run_command` 在项目真实目录中以系统 shell 执行。`ask_user_question` 等非审批类交互卡片仍需要到 DSH Web 中回答。
 - `mt ask --backend dsh` 与会话创建同样使用 `[permissions].workspace` 与 `dsh_preset`；`mt doctor` 会打印当前权限范围与开关。
+
+## Agent、编程助手与 MCP 外部工具
+
+### Agent 模式
+
+- `/agent`：不带参数切换 Agent 模式；`/agent on` / `/agent off` 显式开关；`/agent status` 查看状态；`/agent <任务>` 开启 Agent 模式并提交任务（请求运行中会进入队列并在派发时保持当前模式）。
+- Agent 模式下输入框标题显示 `· Agent N步`（N 为 update_plan 记录的计划步骤数）；系统提示要求：
+  1. 先调用 `update_plan` 写出步骤清单，并随进度更新；
+  2. 自主连续调用文件读写/编辑、系统命令与已挂载 MCP 工具，直到真正完成并验证；
+  3. 运行构建/测试命令，失败时自行定位修复并重新验证（最多 32 轮工具调用，普通模式 16 轮）；
+  4. 完成后报告实际修改文件的绝对路径、关键改动、验证命令与结果、遗留风险。
+- Agent 模式适用于本地 Strata / 自定义模型；DSH 后端仍由 DSH 自身 Agent 循环执行，命令会把任务作为普通消息发送。写入/修改文件与执行命令仍严格按 F9 权限策略弹窗或自动批准/拒绝。
+
+### 编程助手命令
+
+| 命令 | 用途 |
+| --- | --- |
+| `/code <需求>` | 查看项目现状，使用工具实际创建/修改文件并运行构建或测试验证 |
+| `/explain <文件/代码/主题>` | 使用只读工具阅读相关代码并用中文讲解结构、流程与注意事项 |
+| `/review <文件/目录/改动>` | 代码审查：正确性、边界条件、安全、性能与可维护性；可直接修复并说明 |
+| `/fix <问题描述>` | 复现并定位根因、修改代码、运行测试验证并报告 |
+| `/test <测试目标>` | 运行相关测试、分析失败原因，必要时修复并重新验证 |
+
+这些命令把任务包装为明确的编程助手提示后提交到当前后端（忙碌时自动排队）；本地模型会自动获得文件/命令/MCP 工具，读取/列目录自动允许，写入与命令按 F9 审批策略弹窗请求授权。
+
+### MCP 外部工具（stdio / HTTP）
+
+在 `config.toml` 中添加 `[[mcp_servers]]`（可重复多段），或在运行时使用 `/mcp add` 挂载：
+
+```toml
+[[mcp_servers]]
+name = "filesystem"
+enabled = true
+transport = "stdio"          # stdio（默认）或 http
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/user/project"]
+# env = { KEY = "VALUE" }
+
+[[mcp_servers]]
+name = "remote-tools"
+enabled = true
+transport = "http"
+url = "https://example.com/mcp"
+# headers = { Authorization = "Bearer ..." }
+```
+
+- **协议**：启动/启动刷新时对每个启用的服务器执行 `initialize` → `notifications/initialized` → `tools/list`，并解析 `tools/call` 结果（text/resource 等 content；isError 视为失败）。stdio 使用子进程标准输入输出换行分隔 JSON-RPC；HTTP 使用 Streamable HTTP/SSE（POST JSON-RPC，接受 JSON 或 `data:` SSE 响应，支持 `Mcp-Session-Id` 会话头与自定义 headers，每个请求使用独立连接）。
+- **工具注入**：发现到的工具以 `mcp__<服务器名称>__<工具名称>`（仅保留字母/数字/`_`/`-`，最长 64 字符）追加到本地模型的工具列表；系统提示会列出可用 MCP 工具。工具分类按原始工具名归类：读取/列目录类自动允许，写入/修改/命令/其他类按 F9 审批策略与类别开关请求授权或自动批准/拒绝；审批弹窗显示「调用 MCP 外部工具 服务器/工具」。
+- **命令**：
+  - `/mcp` 或 `/mcp list`：把服务器连接状态、错误、工具列表写入当前会话系统消息；
+  - `/mcp refresh`：重新连接所有启用的服务器并刷新 `tools/list`；
+  - `/mcp call <服务器> <工具> [JSON 参数]`：主动调用 `tools/call`，结果追加到当前会话系统消息（JSON 参数保留引号原文）；
+  - `/mcp add <名称> stdio <命令> [参数...]`、`/mcp add <名称> http <URL>`、`/mcp enable|disable <名称>`、`/mcp remove <名称>`：运行时修改配置并立即持久化/刷新；
+  - `/mcp help`：在会话中输出用法。
+- **执行环境**：stdio 子进程与 MCP 工具调用以当前项目真实绝对路径作为 cwd（并继承配置的环境变量）；MCP 服务器本身的文件系统/shell 能力由服务器实现与启动参数决定（例如 filesystem server 只能访问传给它的目录），MT 在调用非读取类工具前仍会按权限策略弹出审批。
 
 ## 需求队列（排队执行）
 
@@ -491,7 +556,7 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 | 探测 | `GET {base}/models` + `GET {root}/v1/status`，每 4 秒刷新 |
 | 启动 / 停止 / 重启 / 校验 | `strata runtime start --profile <p> --wait <start_timeout_secs> --json` / `stop --wait 30` / `restart --wait 30 --startup-wait …` / `verify --wait 30 --load` |
 | 对话 | `POST {base}/chat/completions`，`stream=true` + `stream_options.include_usage`，解析 `content` / `reasoning_content` / `usage` |
-| 本地工具 | 发送 OpenAI `tools`（5 个本地工具）并解析流式 `tool_calls`；需要写入/执行时经 F9 权限审批后由 MT 在真实项目目录执行；不支持 tools 的服务会自动去掉 tools 重试一次 |
+| 本地工具 | 发送 OpenAI `tools`（list_dir/read_file/write_file/edit_file/run_command/update_plan 6 个本地工具 + 已连接的 MCP 工具）并解析流式 `tool_calls`；需要写入/执行时经 F9 权限审批后由 MT 在真实项目目录执行；普通模式 16 轮 / Agent 模式 32 轮；不支持 tools 的服务会自动去掉 tools 重试一次 |
 | 模型 | `F5` 选择；优先级：本次选择 / `[strata].model` / 服务端当前模型 / profile 模型 |
 
 - 有效服务地址：`[strata].base_url` > profile 规划地址 > `http://127.0.0.1:8080/v1`。
@@ -606,6 +671,22 @@ models = ["deepseek-chat", "deepseek-reasoner"]
 default_model = "deepseek-chat"
 balance_url = ""
 enabled = true
+
+[[mcp_servers]]                   # 可重复多段；MCP 外部工具服务器
+name = "filesystem"
+enabled = true
+transport = "stdio"               # stdio | http
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/user/project"]
+# env = { KEY = "VALUE" }
+
+[[mcp_servers]]
+name = "remote-tools"
+enabled = true
+transport = "http"
+url = "https://example.com/mcp"
+# headers = { Authorization = "Bearer ..." }
+enabled = true
 ```
 
 环境变量：
@@ -660,7 +741,10 @@ mt ask [--backend strata|dsh|provider:<id>] [--model M] [--session SID] "问题.
 │   ├── app/restore.rs         启动自动恢复与退出状态持久化
 │   ├── app/terminal.rs        右下角系统命令行窗口与命令执行
 │   ├── app/tools.rs           本地模型工具定义/执行与审批状态机
+│   ├── app/agent.rs           Agent 模式、编程助手命令与 MCP 管理
+│   ├── app/mouse.rs           鼠标点击聚焦与滚轮滚动
 │   ├── permissions.rs         工具类别分类、权限预设展示与范围判断
+│   ├── mcp.rs                 MCP stdio/HTTP 客户端与工具发现/调用
 │   ├── dsh_stream.rs          $events WebSocket 客户端、转发事件与审批请求解析
 │   ├── sysmon.rs              CPU/GPU/显存/内存/磁盘与温度实时采样
 │   ├── export.rs              Markdown / JSON / TXT 导出与路径解析
@@ -683,7 +767,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **94 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器与历史、配置/凭据权限与脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析、提供方探测与余额解析、工具分类与权限判断、系统监控解析（CPU 差分、meminfo、nvidia-smi CSV、磁盘格式化、CPU/硬盘温度解析与选择）、聊天导出（Markdown/JSON/纯文本、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑、审批弹窗/补充要求/自动策略、权限弹层持久化、会话重命名、退出确认（快捷键禁用/空闲 /quit/运行中确认/停止模型/直接退出/取消）、项目地址设置/会话继承/项目分组与筛选、DSH 工具调用事件（状态/参数/输出/耗时）解析、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/持久化/旧会话推导/耗时格式化、启动状态恢复（本地/DSH/项目/思考/工具）、项目会话目录存储与迁移、项目导出路径限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行焦点/输入路由/shell 执行与项目目录 cwd、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、App 调参/多提供方会话隔离/历史条目/命令菜单等。
+- **101 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器与历史、配置/凭据权限与脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析、提供方探测与余额解析、工具分类与权限判断、系统监控解析（CPU 差分、meminfo、nvidia-smi CSV、磁盘格式化、CPU/硬盘温度解析与选择）、聊天导出（Markdown/JSON/纯文本、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑、审批弹窗/补充要求/自动策略、权限弹层持久化、会话重命名、退出确认（快捷键禁用/空闲 /quit/运行中确认/停止模型/直接退出/取消）、项目地址设置/会话继承/项目分组与筛选、DSH 工具调用事件（状态/参数/输出/耗时）解析、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/持久化/旧会话推导/耗时格式化、启动状态恢复（本地/DSH/项目/思考/工具）、项目会话目录存储与迁移、项目导出路径限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行焦点/输入路由/shell 执行与项目目录 cwd、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、App 调参/多提供方会话隔离/历史条目/命令菜单等。
 - **8 个集成测试**（`tests/integration.rs`，进程内 HTTP Mock）：
   - 本地 SSE 流式对话（含参数透传）+ `/v1/models`/`/v1/status` 探测 + API key 错误提示；
   - DSH Basic Auth 握手 + 模型目录/会话列表 + 错误令牌/密码；
@@ -712,6 +796,9 @@ cargo clippy --all-targets -- -D warnings
 - DSH 回合使用 HTTP 轮询（步骤级更新，非逐 token），事件拉取最多最近 32 条（载入会话 40 条，导出最多 200 条）；超长历史预览/显示会被截断。
 - 审批弹窗依赖 `/api/remote.mux` 的 WebSocket 升级：若反向代理禁用了 WebSocket/`Upgrade`，审批请求无法到达 MT，需要在 DSH Web 中处理；`ask_user_question` 等问卷卡片仍由 DSH Web 处理；不支持图片/文件附件上传，DSH 原生账号 OAuth 登录仍走 DSH Web。
 - 本地模型工具依赖模型/服务对 OpenAI `tools` 的支持：不支持时自动回退为纯对话，只能输出文本而无法写入硬盘；本地工具最多连续 16 轮，命令为一次性非交互执行（无 stdin/PTY、单次输出截断 20000 字符），交互式命令或无限输出请使用系统命令行窗口。
+- MCP 仅实现 tools（`tools/list` / `tools/call`），不支持 resources/prompts/sampling/roots 通知；stdio 采用换行分隔 JSON-RPC（不支持 LSP Content-Length 帧），每次发现或调用会单独启动并在结束后终止子进程（依赖服务器自身持久化）；HTTP 支持 JSON 或 SSE data 响应与 `Mcp-Session-Id`，每个请求强制 `Connection: close`；单次 RPC 超时 30 秒；未实现交互式 OAuth 登录，需要令牌时写入 `headers`。
+- 鼠标捕获开启后终端原生文本选择通常需按住 Shift 拖拽；点击输入框仅切换焦点不定位光标；弹层内支持滚轮滚动，点击列表项仍使用键盘（↑↓ + Enter）。
+- 中文输入依赖终端/输入法提交 UTF-8 文本；已禁用键盘增强协议以保证 IME 兼容，部分终端上的 Shift+Enter 可能退化为 Enter（可用 Ctrl+J 或 Alt+Enter 换行）；终端自身不支持输入法时请使用粘贴。
 - 需求队列仅存在于当前 TUI 进程内，不跨重启持久化；队列未清空或请求运行中会阻止切换后端/新建/打开历史会话/退出登录；手动取消当前请求会暂停队列，需要 `F10` 恢复。审批弹窗打开期间焦点在菜单上，不能同时输入排队需求。
 - 审批的“补充要求后重试”策略会先拒绝当前工具操作并等待当前回合自然结束，再自动执行包含补充要求的合并请求；若模型拒绝后仍持续请求审批或长时间不结束，可按 Esc 取消当前回合（队列会暂停）后再恢复。
 - 审批回传结果失败（例如事件流刚好断开）时当前弹窗已关闭，需要重新发送需求或等待 DSH 取消；MT 会在状态栏提示错误。

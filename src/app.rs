@@ -2,8 +2,10 @@
 //!
 //! 本文件定义状态与核心任务派发；键盘处理位于 `app/keys.rs`，事件处理位于 `app/events.rs`。
 
+mod agent;
 mod events;
 mod keys;
+mod mouse;
 pub(crate) mod perm;
 mod project;
 mod queue;
@@ -18,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ratatui::layout::Rect;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -29,6 +32,7 @@ use crate::dsh_stream::DshForwardFrame;
 use crate::export::{self, ExportOptions};
 use crate::hardware::{self, HardwareInfo};
 use crate::input::InputEditor;
+use crate::mcp::{McpServerState, McpStatus, McpToolInfo};
 use crate::model::*;
 use crate::openai::*;
 use crate::permissions::{self, ToolCategory};
@@ -39,7 +43,7 @@ use crate::sysmon::{self, SystemMetrics};
 use crate::theme::ThemeKind;
 use crate::util::{byte_index, human_tokens, plain_title, relative_time, truncate_display};
 
-use self::tools::{local_tool_schemas, local_tool_system_prompt};
+use self::tools::local_tool_system_prompt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
@@ -65,6 +69,17 @@ impl Toast {
         };
         Self { level, text: text.into(), expires_at: Instant::now() + Duration::from_secs(secs) }
     }
+}
+
+/// UI 绘制时记录的鼠标命中区域（屏幕坐标，随每帧布局更新）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UiRects {
+    pub results: Rect,
+    pub thinking: Rect,
+    pub tools: Rect,
+    pub terminal: Rect,
+    pub input: Rect,
+    pub queue: Option<Rect>,
 }
 
 /// 主界面焦点：输入框或三个可滚动窗格（Shift+←/→ 循环切换）。
@@ -380,6 +395,37 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/rounds",
         desc: "历史对话选择：跳到对应需求的思考过程并高亮（Alt+H）",
     },
+    CommandSpec {
+        name: "agent",
+        usage: "/agent [任务|on|off|status]",
+        desc: "Agent 模式：自主规划并多步调用工具完成任务（不带参数切换模式）",
+    },
+    CommandSpec {
+        name: "code",
+        usage: "/code <需求>",
+        desc: "编程助手：创建/修改代码并运行测试（自动使用本地工具与 MCP）",
+    },
+    CommandSpec {
+        name: "explain",
+        usage: "/explain <文件/主题>",
+        desc: "编程助手：讲解代码结构、流程与注意事项",
+    },
+    CommandSpec {
+        name: "review",
+        usage: "/review <文件/目录>",
+        desc: "编程助手：审查代码正确性、安全与性能问题",
+    },
+    CommandSpec {
+        name: "fix", usage: "/fix <问题>", desc: "编程助手：定位根因、修复代码并运行测试"
+    },
+    CommandSpec {
+        name: "test", usage: "/test <目标>", desc: "编程助手：运行测试、分析失败并修复"
+    },
+    CommandSpec {
+        name: "mcp",
+        usage: "/mcp [list|refresh|call|add|remove|enable|disable]",
+        desc: "MCP 外部工具：挂载 stdio/HTTP 服务器、列出并执行外部工具",
+    },
     CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
     CommandSpec {
@@ -556,6 +602,17 @@ pub enum AppEvent {
         call_id: String,
         output: String,
         is_error: bool,
+    },
+    McpDiscovered {
+        seq: u64,
+        name: String,
+        result: Result<Vec<McpToolInfo>, String>,
+    },
+    McpCallDone {
+        seq: u64,
+        server: String,
+        tool: String,
+        result: Result<String, String>,
     },
     DshConnected {
         seq: u64,
@@ -824,6 +881,16 @@ pub struct App {
 
     // 本地模型工具调用回合状态（工具审批/执行/继续对话）
     pub local_tool_turn: Option<LocalToolTurn>,
+
+    // 鼠标命中区域（每帧由 UI 更新）
+    pub ui_rects: UiRects,
+
+    // MCP 外部工具服务器状态与 Agent 模式
+    pub mcp_servers: Vec<McpServerState>,
+    pub mcp_seq: u64,
+    pub mcp_call_seq: u64,
+    pub agent_mode: bool,
+    pub agent_plan: Vec<String>,
 }
 
 impl App {
@@ -1003,6 +1070,12 @@ impl App {
             commands_scroll: 0,
             terminal: TerminalPane::new(&terminal_project),
             local_tool_turn: None,
+            ui_rects: UiRects::default(),
+            mcp_servers: Vec::new(),
+            mcp_seq: 0,
+            mcp_call_seq: 0,
+            agent_mode: false,
+            agent_plan: Vec::new(),
         }
     }
 
@@ -1011,6 +1084,7 @@ impl App {
     pub fn startup(&mut self) {
         self.spawn_strata_init();
         self.spawn_hardware_detect();
+        self.refresh_mcp_servers();
         if let Some(task) = self.monitor_task.take() {
             task.abort();
         }
@@ -2053,14 +2127,21 @@ impl App {
         // 本地模型工具调用：加入系统提示（真实项目路径与工具使用要求）与工具定义；
         // 文件/命令执行前按 F9 权限设置弹窗请求授权。
         let root = self.local_project_root();
-        let system_prompt = local_tool_system_prompt(&root);
+        let mut system_prompt = local_tool_system_prompt(&root, self.agent_mode);
+        let mcp_names = self.mcp_ready_tool_names();
+        if !mcp_names.is_empty() {
+            system_prompt.push_str(&format!(
+                "\n\n已挂载的外部 MCP 工具（名称以 mcp__服务器__工具 开头）：{}。需要外部文件系统/shell/API 能力时可直接调用这些工具。",
+                mcp_names.join("、")
+            ));
+        }
         let turns = history_to_turns_budget(&self.local_session.messages, prompt_budget);
         let mut api_messages = Vec::with_capacity(turns.len() + 1);
         api_messages.push(serde_json::json!({"role": "system", "content": system_prompt}));
         for turn in turns {
             api_messages.push(serde_json::json!({"role": turn.role, "content": turn.content}));
         }
-        let tools = local_tool_schemas();
+        let tools = self.local_tools_with_mcp();
 
         self.tool_scroll = 0;
         self.local_seq += 1;
@@ -3254,6 +3335,9 @@ impl App {
                 }
             }
             "rounds" | "dialogues" => self.open_rounds_overlay(),
+            "agent" => self.execute_agent_command(args),
+            "code" | "explain" | "review" | "fix" | "test" => self.execute_coding_command(name, args),
+            "mcp" => self.execute_mcp_command(args),
             "queue" => self.open_queue_overlay(),
             "rename" => {
                 let arg = args.trim();
@@ -3318,6 +3402,12 @@ impl App {
                 .map(|p| permissions::preset_label(&p))
                 .unwrap_or_else(|| "—".to_string())
         ));
+        lines.push(format!(
+            "• Agent 模式：{}；任务计划步骤：{} 项",
+            if self.agent_mode { "开启" } else { "关闭" },
+            self.agent_plan.len()
+        ));
+        lines.push(self.mcp_status_report());
         lines.push(format!(
             "• 排队请求：{} 项（{}）；待确认审批：{} 项",
             self.queue.len(),
@@ -4295,6 +4385,25 @@ mod tests {
                 .any(|line| { matches!(line.kind, TerminalLineKind::Output) && line.text.contains("ok") })
         );
         assert_eq!(app.terminal.cwd, project);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_ascii_ime_input_works_with_modifiers_in_input_and_terminal() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        // IME 提交的非 ASCII 字符即使带 Ctrl/Alt/Shift 修饰也不能被当作快捷键丢弃
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('中'), KeyModifiers::ALT));
+        assert_eq!(app.editor.text, "中");
+        app.pane_focus = PaneFocus::Terminal;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('文'), KeyModifiers::CONTROL));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('测'), KeyModifiers::SHIFT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('试'), KeyModifiers::NONE));
+        assert_eq!(app.terminal.editor.text, "文测试");
+        assert_eq!(app.editor.text, "中");
+        app.pane_focus = PaneFocus::Input;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('好'), KeyModifiers::SHIFT));
+        assert_eq!(app.editor.text, "中好");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

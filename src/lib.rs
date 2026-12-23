@@ -8,6 +8,7 @@ pub mod dsh_stream;
 pub mod export;
 pub mod hardware;
 pub mod input;
+pub mod mcp;
 pub mod model;
 pub mod openai;
 pub mod permissions;
