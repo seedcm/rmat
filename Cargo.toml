@@ -1,6 +1,6 @@
 [package]
 name = "mt-ai-tui"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 rust-version = "1.88"
 description = "MT (AI-TUI) — 本地 Strata + 在线 DSH 的终端 AI 工作台"

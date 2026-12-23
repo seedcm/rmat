@@ -28,6 +28,8 @@ impl App {
                 OverlayKind::Save => self.handle_save_key(key),
                 OverlayKind::Projects => self.handle_projects_key(key),
                 OverlayKind::Rounds => self.handle_rounds_key(key),
+                OverlayKind::InputHistory => self.handle_input_history_key(key),
+                OverlayKind::Commands => self.handle_commands_key(key),
             }
             return;
         }
@@ -124,6 +126,7 @@ impl App {
             Some(_) => return,
             None => {}
         }
+        self.pane_focus = PaneFocus::Input;
         self.editor.insert_str(text);
         self.menu_selected = 0;
     }
@@ -133,53 +136,36 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         const PANE_SCROLL_STEP: usize = 3;
-        // Shift+↑↓：滚动左侧「执行过程与结果」窗格
+        // Shift+←/→：切换焦点；Shift+↑：历史输入内容列表；Shift+↓：所有命令列表
         if shift && !ctrl && !alt {
             match key.code {
+                KeyCode::Left => {
+                    self.cycle_pane_focus(false);
+                    return;
+                }
+                KeyCode::Right => {
+                    self.cycle_pane_focus(true);
+                    return;
+                }
                 KeyCode::Up => {
-                    self.scroll_up(PANE_SCROLL_STEP);
+                    self.open_input_history_overlay();
                     return;
                 }
                 KeyCode::Down => {
-                    self.scroll_down(PANE_SCROLL_STEP);
+                    self.open_commands_overlay();
                     return;
                 }
                 _ => {}
             }
         }
-        // Ctrl+↑↓：滚动右侧「思考过程」窗格
-        if ctrl && !shift && !alt {
-            match key.code {
-                KeyCode::Up => {
-                    self.think_scroll = self.think_scroll.saturating_add(PANE_SCROLL_STEP).min(1_000_000);
-                    return;
-                }
-                KeyCode::Down => {
-                    self.think_scroll = self.think_scroll.saturating_sub(PANE_SCROLL_STEP);
-                    return;
-                }
-                _ => {}
-            }
+        // 已取消 Ctrl/Alt + 方向键快捷键
+        if (ctrl || alt) && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) {
+            return;
         }
-        // Alt+↑↓：滚动下方「模型调用工具」窗格（工具窗格可滚动时优先；否则保留队列选择）
-        if alt && !ctrl && !shift {
-            match key.code {
-                KeyCode::Up | KeyCode::Down => {
-                    if self.tool_scroll_max > 0 {
-                        if key.code == KeyCode::Up {
-                            self.tool_scroll =
-                                self.tool_scroll.saturating_add(PANE_SCROLL_STEP).min(self.tool_scroll_max);
-                        } else {
-                            self.tool_scroll = self.tool_scroll.saturating_sub(PANE_SCROLL_STEP);
-                        }
-                        return;
-                    }
-                    if self.queue.is_empty() {
-                        return;
-                    }
-                }
-                _ => {}
-            }
+        // 焦点在窗格时按 Esc 回到输入框（不取消生成/不清空输入）
+        if key.code == KeyCode::Esc && self.pane_focus != PaneFocus::Input {
+            self.pane_focus = PaneFocus::Input;
+            return;
         }
         if alt && !ctrl {
             match key.code {
@@ -196,22 +182,6 @@ impl App {
         }
         if alt && !ctrl && !self.queue.is_empty() {
             match key.code {
-                KeyCode::Up if shift => {
-                    self.queue_move_selected(-1);
-                    return;
-                }
-                KeyCode::Down if shift => {
-                    self.queue_move_selected(1);
-                    return;
-                }
-                KeyCode::Up => {
-                    self.queue_select_delta(-1);
-                    return;
-                }
-                KeyCode::Down => {
-                    self.queue_select_delta(1);
-                    return;
-                }
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'e') => {
                     self.queue_open_edit_selected();
                     return;
@@ -222,6 +192,41 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        // ↑/↓：焦点在三个窗格时滚动对应窗格；焦点在输入框时保持原有输入历史/光标功能不变
+        if !ctrl
+            && !alt
+            && !shift
+            && matches!(self.pane_focus, PaneFocus::Results | PaneFocus::Thinking | PaneFocus::Tools)
+        {
+            match key.code {
+                KeyCode::Up => {
+                    self.scroll_focused_pane(true, PANE_SCROLL_STEP);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.scroll_focused_pane(false, PANE_SCROLL_STEP);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // 输入编辑键：焦点回到输入框
+        if !ctrl
+            && !alt
+            && !shift
+            && matches!(
+                key.code,
+                KeyCode::Char(_)
+                    | KeyCode::Enter
+                    | KeyCode::Tab
+                    | KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Left
+                    | KeyCode::Right
+            )
+        {
+            self.pane_focus = PaneFocus::Input;
         }
         match key.code {
             KeyCode::Enter => {
@@ -291,20 +296,8 @@ impl App {
                 self.editor.delete();
                 self.menu_selected = 0;
             }
-            KeyCode::Left => {
-                if ctrl {
-                    self.editor.move_word_left();
-                } else {
-                    self.editor.move_left();
-                }
-            }
-            KeyCode::Right => {
-                if ctrl {
-                    self.editor.move_word_right();
-                } else {
-                    self.editor.move_right();
-                }
-            }
+            KeyCode::Left => self.editor.move_left(),
+            KeyCode::Right => self.editor.move_right(),
             KeyCode::Home => {
                 if ctrl {
                     self.scroll = 1_000_000;
@@ -680,6 +673,137 @@ impl App {
                 }
                 self.refresh_projects_view();
                 self.toast(ToastLevel::Info, "正在刷新项目会话列表…");
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn cycle_pane_focus(&mut self, forward: bool) {
+        self.pane_focus = if forward { self.pane_focus.next() } else { self.pane_focus.prev() };
+    }
+
+    pub(crate) fn scroll_focused_pane(&mut self, up: bool, step: usize) {
+        match self.pane_focus {
+            PaneFocus::Results => {
+                if up {
+                    self.scroll_up(step);
+                } else {
+                    self.scroll_down(step);
+                }
+            }
+            PaneFocus::Thinking => {
+                if up {
+                    self.think_scroll = self.think_scroll.saturating_add(step).min(1_000_000);
+                } else {
+                    self.think_scroll = self.think_scroll.saturating_sub(step);
+                }
+            }
+            PaneFocus::Tools => {
+                if up {
+                    self.tool_scroll = self.tool_scroll.saturating_add(step).min(self.tool_scroll_max);
+                } else {
+                    self.tool_scroll = self.tool_scroll.saturating_sub(step);
+                }
+            }
+            PaneFocus::Input => {}
+        }
+    }
+
+    pub(crate) fn open_input_history_overlay(&mut self) {
+        if self.editor.history.is_empty() {
+            self.toast(ToastLevel::Info, "暂无历史输入内容");
+            return;
+        }
+        self.input_history_selected = 0;
+        self.input_history_scroll = 0;
+        self.input_history_preview_scroll = 0;
+        self.overlay = Some(OverlayKind::InputHistory);
+    }
+
+    fn history_entry_at(&self, display_index: usize) -> Option<&str> {
+        let len = self.editor.history.len();
+        if display_index >= len {
+            return None;
+        }
+        self.editor.history.get(len - 1 - display_index).map(String::as_str)
+    }
+
+    pub(crate) fn handle_input_history_key(&mut self, key: KeyEvent) {
+        let len = self.editor.history.len().max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.overlay = None;
+                self.pane_focus = PaneFocus::Input;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.input_history_selected = self.input_history_selected.saturating_sub(1);
+                self.input_history_preview_scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.input_history_selected = (self.input_history_selected + 1).min(len - 1);
+                self.input_history_preview_scroll = 0;
+            }
+            KeyCode::PageUp => {
+                self.input_history_preview_scroll = self.input_history_preview_scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                self.input_history_preview_scroll = self.input_history_preview_scroll.saturating_add(8);
+            }
+            KeyCode::Home => {
+                self.input_history_selected = 0;
+                self.input_history_preview_scroll = 0;
+            }
+            KeyCode::End => {
+                self.input_history_selected = len - 1;
+                self.input_history_preview_scroll = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(text) =
+                    self.history_entry_at(self.input_history_selected).map(ToString::to_string)
+                {
+                    self.editor.set_text(text);
+                    self.menu_selected = 0;
+                    self.overlay = None;
+                    self.pane_focus = PaneFocus::Input;
+                    self.toast(ToastLevel::Info, "已复制选中的历史输入到输入框");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn open_commands_overlay(&mut self) {
+        self.commands_selected = 0;
+        self.commands_scroll = 0;
+        self.overlay = Some(OverlayKind::Commands);
+    }
+
+    pub(crate) fn handle_commands_key(&mut self, key: KeyEvent) {
+        let len = COMMANDS.len().max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.overlay = None;
+                self.pane_focus = PaneFocus::Input;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.commands_selected = self.commands_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.commands_selected = (self.commands_selected + 1).min(len - 1);
+            }
+            KeyCode::PageUp => self.commands_selected = self.commands_selected.saturating_sub(8),
+            KeyCode::PageDown => self.commands_selected = (self.commands_selected + 8).min(len - 1),
+            KeyCode::Home => self.commands_selected = 0,
+            KeyCode::End => self.commands_selected = len - 1,
+            KeyCode::Enter => {
+                if let Some(cmd) = COMMANDS.get(self.commands_selected) {
+                    let name = cmd.name;
+                    self.overlay = None;
+                    self.editor.clear();
+                    self.menu_selected = 0;
+                    self.pane_focus = PaneFocus::Input;
+                    self.execute_command(name, "");
+                }
             }
             _ => {}
         }

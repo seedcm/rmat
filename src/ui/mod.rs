@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DshConnStatus, OverlayKind, ToastLevel};
+use crate::app::{App, DshConnStatus, OverlayKind, PaneFocus, ToastLevel};
 use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
 use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, ToolCallStatus, request_timing};
 use crate::strata::StrataLifecycle;
@@ -93,6 +93,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(OverlayKind::Save) => overlays::draw_save(frame, app, &p),
         Some(OverlayKind::Projects) => overlays::draw_projects(frame, app, &p),
         Some(OverlayKind::Rounds) => overlays::draw_rounds(frame, app, &p),
+        Some(OverlayKind::InputHistory) => overlays::draw_input_history(frame, app, &p),
+        Some(OverlayKind::Commands) => overlays::draw_commands(frame, app, &p),
         None => {}
     }
 }
@@ -726,6 +728,7 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
 
     let left_lines = build_transcript(messages, left_inner_w, app, p, TranscriptMode::ProcessOnly);
     let left_tokens = TokenTotals::from_messages(messages).total_tokens;
+    let left_focused = app.pane_focus == PaneFocus::Results;
     let mut left_scroll = app.scroll;
     render_scroll_pane(
         frame,
@@ -736,6 +739,7 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
         &mut left_scroll,
         "暂无执行过程或结果",
         left_tokens,
+        left_focused,
         p,
     );
     app.scroll = left_scroll;
@@ -786,6 +790,7 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
         "思考过程窗格已隐藏（Ctrl+O 显示）"
     };
     let thinking_tokens = if show_reasoning { thinking_tokens(messages) } else { 0 };
+    let thinking_focused = show_reasoning && app.pane_focus == PaneFocus::Thinking;
     render_scroll_pane(
         frame,
         thinking_rect,
@@ -795,6 +800,7 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
         &mut right_scroll,
         placeholder,
         thinking_tokens,
+        thinking_focused,
         p,
     );
     app.think_scroll = right_scroll;
@@ -807,18 +813,21 @@ fn render_scroll_pane(
     frame: &mut Frame,
     rect: Rect,
     base_title: &str,
-    border: Color,
+    base_border: Color,
     mut lines: Vec<Line<'static>>,
     scroll: &mut usize,
     placeholder: &str,
     tokens: u64,
+    focused: bool,
     p: &Palette,
 ) {
     while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
         lines.pop();
     }
     let (total, chars) = content_line_stats(&lines);
-    let title = format!(" {base_title} · 行 {total} · 字 {chars} · {tokens} tok ");
+    let border = if focused { base_border } else { p.border };
+    let marker = if focused { "▶ " } else { "" };
+    let title = format!(" {marker}{base_title} · 行 {total} · 字 {chars} · {tokens} tok ");
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1187,8 +1196,10 @@ fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &mut 
         return;
     }
     let active = views.iter().any(|v| matches!(v.state, ToolUiState::Running | ToolUiState::WaitingApproval));
-    let border = if active { p.accent2 } else { p.border };
-    let title = tools_title(views);
+    let focused = app.pane_focus == PaneFocus::Tools;
+    let border = if active || focused { p.accent2 } else { p.border };
+    let base_title = tools_title(views);
+    let title = if focused { format!("▶{base_title}") } else { base_title };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1998,7 +2009,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
-        "   排队：输入框上方固定显示带编号的排队需求；Alt+↑↓ 选择，Alt+Shift+↑↓ 排序，Alt+E 编辑，Alt+D 删除，F10 管理。",
+        "   排队：输入框上方固定显示带编号的排队需求；F10 打开队列管理（↑↓ 选择、K/J 排序），Alt+E 编辑，Alt+D 删除。",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
@@ -2087,7 +2098,9 @@ pub(super) fn layout_input(text: &str, cursor: usize, width: usize, max_rows: us
 }
 
 fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &InputLayout) {
-    let border = if app.active_generating() { p.border } else { p.accent };
+    let focused = app.pane_focus == PaneFocus::Input;
+    let base_border = if app.active_generating() { p.border } else { p.accent };
+    let border = if focused { base_border } else { p.border };
     let title = if app.editor.is_empty() {
         if app.active_generating() {
             " 输入 · 生成中提交将自动排队 ".to_string()
@@ -2101,6 +2114,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
     } else {
         format!(" 输入 · {} 字 ", app.editor.char_count())
     };
+    let title = if focused { format!("▶{title}") } else { title };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -2166,7 +2180,7 @@ fn status_hints(app: &App, popup_open: bool) -> Vec<Span<'static>> {
         return vec![
             Span::raw(" "),
             Span::styled("Enter 追加排队", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" · Alt+↑↓ 工具/队列 · F10 管理队列 · F9 权限 · ? 帮助 "),
+            Span::raw(" · F10 管理队列 · F9 权限 · ? 帮助 "),
         ];
     }
     vec![Span::raw(" Enter 发送 · Shift+Enter 换行 · Esc 清空/取消 · / 命令 · ? 帮助 ")]
@@ -2335,8 +2349,7 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     } else {
         "即将执行"
     };
-    let title =
-        format!(" 排队请求 · {} 项 · {} · Alt+↑↓ 选择 · Alt+E 编辑 · F10 管理 ", app.queue.len(), state);
+    let title = format!(" 排队请求 · {} 项 · {} · F10 管理 · Alt+E 编辑 ", app.queue.len(), state);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

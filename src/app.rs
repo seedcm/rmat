@@ -62,6 +62,44 @@ impl Toast {
     }
 }
 
+/// 主界面焦点：输入框或三个可滚动窗格（Shift+←/→ 循环切换）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneFocus {
+    Input,
+    Results,
+    Thinking,
+    Tools,
+}
+
+impl PaneFocus {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Input => Self::Results,
+            Self::Results => Self::Thinking,
+            Self::Thinking => Self::Tools,
+            Self::Tools => Self::Input,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Input => Self::Tools,
+            Self::Results => Self::Input,
+            Self::Thinking => Self::Results,
+            Self::Tools => Self::Thinking,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Input => "输入框",
+            Self::Results => "执行过程与结果",
+            Self::Thinking => "思考过程",
+            Self::Tools => "模型调用工具",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     Help,
@@ -81,6 +119,8 @@ pub enum OverlayKind {
     Save,
     Projects,
     Rounds,
+    InputHistory,
+    Commands,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -565,7 +605,7 @@ pub struct App {
     pub think_scroll: usize,
     /// 右侧下方“模型调用工具”窗格距底部行数（0 表示跟随底部最新调用）。
     pub tool_scroll: usize,
-    /// 工具窗格当前最大可滚动行数（由 UI 渲染时更新，供 Alt+↑↓ 判断是否需要滚动）。
+    /// 工具窗格当前最大可滚动行数（由 UI 渲染时更新；焦点在工具窗格时用于 ↑↓ 滚动限制）。
     pub tool_scroll_max: usize,
     pub toast: Option<Toast>,
     pub show_sidebar: bool,
@@ -700,6 +740,14 @@ pub struct App {
     pub rounds_entries: Vec<RoundEntry>,
     pub rounds_selected: usize,
     pub rounds_scroll: usize,
+
+    // 窗格焦点与历史输入/命令选择弹层
+    pub pane_focus: PaneFocus,
+    pub input_history_selected: usize,
+    pub input_history_scroll: usize,
+    pub input_history_preview_scroll: usize,
+    pub commands_selected: usize,
+    pub commands_scroll: usize,
 }
 
 impl App {
@@ -866,6 +914,12 @@ impl App {
             rounds_entries: Vec::new(),
             rounds_selected: 0,
             rounds_scroll: 0,
+            pane_focus: PaneFocus::Input,
+            input_history_selected: 0,
+            input_history_scroll: 0,
+            input_history_preview_scroll: 0,
+            commands_selected: 0,
+            commands_scroll: 0,
         }
     }
 
@@ -3971,50 +4025,123 @@ mod tests {
     }
 
     #[test]
-    fn modifier_arrow_keys_scroll_panes_and_tool_window() {
+    fn focus_cycle_and_focused_pane_scrolling() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, root) = test_app();
         app.scroll = 0;
         app.think_scroll = 0;
-        app.tool_scroll = 2;
+        app.tool_scroll = 0;
         app.tool_scroll_max = 10;
+        assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // Shift+↑↓：左侧执行过程与结果（±3 行）
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        // Shift+→ / Shift+← 在 输入→结果→思考→工具→输入 间循环
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Results);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.scroll, 3);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.scroll, 0);
 
-        // Ctrl+↑↓：右侧思考过程（±3 行）
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Thinking);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.think_scroll, 3);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.think_scroll, 0);
 
-        // Alt+↑↓：工具窗格（±3 行，受 max 限制）
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-        assert_eq!(app.tool_scroll, 5);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-        assert_eq!(app.tool_scroll, 2);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Tools);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.tool_scroll, 3);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.tool_scroll, 0);
         app.tool_scroll = 9;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.tool_scroll, 10);
 
-        // 快捷键互不干扰
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
-        assert_eq!(app.scroll, 3);
-        assert_eq!(app.think_scroll, 0);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Thinking);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Tools);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // 工具窗格无需滚动且队列非空时，Alt+↑↓ 保留队列选择行为
-        app.tool_scroll_max = 0;
-        app.tool_scroll = 0;
-        app.queue.push(QueueItem { id: 1, text: "q1".into(), backend: BackendKind::Strata, created_at: 0 });
-        app.queue.push(QueueItem { id: 2, text: "q2".into(), backend: BackendKind::Strata, created_at: 0 });
-        app.queue_selected = 1;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-        assert_eq!(app.queue_selected, 0);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-        assert_eq!(app.queue_selected, 1);
+        // 焦点在窗格时 Esc 回到输入框（不清空输入）
+        app.editor.set_text("保留文本");
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Results);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.pane_focus, PaneFocus::Input);
+        assert_eq!(app.editor.text, "保留文本");
+
+        // 输入框焦点下普通 ↑↓ 保持原有历史功能（不滚动窗格）
+        app.scroll = 0;
+        app.editor.history = vec!["old".into()];
+        app.editor.clear();
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 0);
+
+        // Ctrl/Alt + 方向键快捷键已取消：不再移动光标/滚动/弹层
+        app.editor.set_text("abc def");
+        app.editor.cursor = 7;
+        app.pane_focus = PaneFocus::Results;
+        app.scroll = 0;
+        app.think_scroll = 0;
+        app.think_scroll = 0;
+        app.tool_scroll = 2;
+        app.tool_scroll_max = 10;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(app.editor.cursor, 7);
+        for (code, mods) in [
+            (KeyCode::Up, KeyModifiers::CONTROL),
+            (KeyCode::Down, KeyModifiers::CONTROL),
+            (KeyCode::Up, KeyModifiers::ALT),
+            (KeyCode::Down, KeyModifiers::ALT),
+            (KeyCode::Right, KeyModifiers::ALT),
+        ] {
+            app.handle_editor_key(KeyEvent::new(code, mods));
+        }
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.think_scroll, 0);
+        assert_eq!(app.tool_scroll, 2);
+        assert_eq!(app.overlay, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shift_up_opens_history_copy_and_shift_down_runs_commands() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        app.editor.history = vec!["first prompt".into(), "second\\nmulti line prompt".into()];
+
+        // Shift+↑：历史输入完整内容列表；最新条目在最前，Enter 复制到输入框
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.editor.text, "second\\nmulti line prompt");
+
+        // 选择较早条目
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.editor.text, "first prompt");
+
+        // Shift+↓：弹出所有命令列表，Enter 执行选中命令（/sidebar 切换侧栏）
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.overlay, Some(OverlayKind::Commands));
+        let before = app.show_sidebar;
+        app.commands_selected = COMMANDS.iter().position(|c| c.name == "sidebar").unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.editor.text, "");
+        assert_ne!(app.show_sidebar, before);
+
+        // Esc 关闭历史/命令弹层
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

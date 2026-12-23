@@ -178,13 +178,22 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "Ctrl+N", "新建当前后端的会话", p);
     help_pair(&mut lines, "Ctrl+U / K / W", "删除到行首 / 行尾 / 前一个词", p);
     help_pair(&mut lines, "Ctrl+A / E · Home / End", "行首 / 行尾（逻辑行）", p);
-    help_pair(&mut lines, "Ctrl+← / Ctrl+→", "按词移动光标", p);
-    help_pair(&mut lines, "Shift+↑ / Shift+↓", "滚动左侧「执行过程与结果」窗格（±3 行）", p);
-    help_pair(&mut lines, "Ctrl+↑ / Ctrl+↓", "滚动右侧「思考过程」窗格（±3 行）", p);
     help_pair(
         &mut lines,
-        "Alt+↑ / Alt+↓",
-        "滚动下方「模型调用工具」窗格（±3 行）；工具窗格无需滚动且队列非空时改为选择排队项",
+        "Shift+← / Shift+→",
+        "切换焦点：输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 输入框（焦点窗格标题带 ▶ 标记）",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "↑ / ↓（焦点在窗格时）",
+        "滚动当前焦点窗格（±3 行）；焦点在输入框时保持原有输入历史/光标功能不变",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "Shift+↑ / Shift+↓",
+        "弹出历史输入内容（完整内容）列表 / 弹出所有命令列表（Enter 复制到输入框 / 执行命令）",
         p,
     );
     help_pair(&mut lines, "PgUp / PgDn", "滚动左侧「执行过程与结果」窗格（±10 行）", p);
@@ -197,8 +206,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     );
     help_pair(&mut lines, "Alt+T", "折叠/展开当前高亮的思考过程（完成后默认自动折叠，只显示对应需求）", p);
     help_pair(&mut lines, "Ctrl+Home / End", "左侧回到顶部 / 底部；Alt+Home / End 操作右侧", p);
-    help_pair(&mut lines, "Alt+Shift+↑ / ↓", "上移 / 下移选中的排队需求（调整执行顺序）", p);
-    help_pair(&mut lines, "Alt+E / Alt+D", "编辑 / 删除选中的排队需求", p);
+    help_pair(&mut lines, "Alt+E / Alt+D", "编辑 / 删除当前选中的排队需求（选择在 F10 弹层中调整）", p);
 
     help_section(&mut lines, "功能键", p);
     help_pair(&mut lines, "F1 或 ?", "打开本帮助", p);
@@ -254,7 +262,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "排队需求与审批确认", p);
     for text in [
         "• 模型思考/执行期间（或队列非空时）在输入框回车提交的需求会进入队列，当前需求完成（含失败/拒绝）后自动执行下一条；排队区固定在输入框上方，每条带编号。",
-        "• F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+↑↓ 选择、Alt+Shift+↑↓ 排序、Alt+E 编辑、Alt+D 删除。",
+        "• F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+E/D 编辑/删除当前选中的排队需求（选择在 F10 弹层中调整）。",
         "• 手动取消当前生成（Esc/Ctrl+C）会暂停队列，避免误跑后续请求；在 F10 中按 P 或 R 恢复。切换后端、新建/打开历史会话在队列未清空时会被阻止，防止串后端。",
         "• 在线 DSH 需要工具审批时自动弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；补充要求会拒绝当前操作并把「原请求 + 补充要求」放到队列最前，当前回合结束后优先执行。",
         "• 权限不足或审批策略为自动拒绝/自动批准时，MT 会直接向 DSH 回传决定并提示；工具类别不允许时自动拒绝。",
@@ -287,11 +295,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    help_section(&mut lines, "窗格滚动、滚动条与内容统计", p);
+    help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
-        "• Shift+↑ / Shift+↓ 滚动左侧「执行过程与结果」窗格（±3 行）；Ctrl+↑ / Ctrl+↓ 滚动右侧「思考过程」窗格（±3 行）；Alt+↑ / Alt+↓ 滚动下方「模型调用工具」窗格（±3 行）。PgUp/PgDn 与 Ctrl+PgUp/PgDn 的 ±10 行和 Ctrl/Alt+Home/End 顶/底快捷键仍可使用。",
-        "• 工具窗格内容不需要滚动（已全部可见）且队列非空时，Alt+↑↓ 保留原有排队项选择行为；Alt+Shift+↑↓ 仍用于排队项排序。",
-        "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条并自动滚动到最新（滚动后保持查看位置，新请求发送/切换会话时回到跟随底部）。",
+        "• Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 输入框」之间循环切换焦点；焦点窗格的边框高亮且标题带 ▶ 标记，输入框聚焦时标题也带 ▶ 标记。窗格聚焦时按 Esc 回到输入框（不清空输入、不取消生成）；输入字符/回车/退格等编辑键也会自动回到输入框。",
+        "• 焦点在三个窗格之一时，普通 ↑/↓ 滚动当前焦点窗格（±3 行）；焦点在输入框时 ↑/↓ 保持原有输入历史/光标行为不变。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• Shift+↑ 打开「历史输入」内容（完整内容）列表：左侧列出历史输入条目（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
+        "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
     ] {
         for line in wrap_line(text, width) {
@@ -3150,4 +3159,192 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     let footer = footer_keys(&[("↑↓", "选择"), ("Enter", "跳转并高亮思考"), ("Esc", "关闭")], p);
     frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── 历史输入内容列表 ─────────────────────────────
+
+pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let len = app.editor.history.len();
+    let title = format!("历史输入 · 共 {len} 条 · Enter 复制到输入框");
+    let modal = draw_modal(frame, p, 116, 30, &title, p.accent);
+    let inner = modal.inner;
+    if inner.height < 5 || inner.width < 40 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let list_w = (((width as u32) * 42) / 100).clamp(34, 52) as usize;
+    let preview_w = width.saturating_sub(list_w + 2);
+    let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
+    let sep_x = inner.x + list_w as u16;
+    let preview_rect = Rect::new(sep_x + 2, inner.y, preview_w as u16, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+
+    if len == 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("暂无历史输入内容。", Style::default().fg(p.muted).bg(p.panel))),
+            list_rect,
+        );
+        frame.render_widget(Paragraph::new(footer_keys(&[("Esc", "关闭")], p)), footer_rect);
+        return;
+    }
+
+    let sel = app.input_history_selected.min(len - 1);
+    let visible = (content_h / 2).max(1);
+    let mut start = app.input_history_scroll.min(len - 1);
+    if sel < start {
+        start = sel;
+    } else if sel >= start + visible {
+        start = sel + 1 - visible;
+    }
+    app.input_history_scroll = start;
+
+    let mut left_lines: Vec<Line<'static>> = Vec::new();
+    for idx in start..(start + visible).min(len) {
+        let selected = idx == sel;
+        let base_bg = if selected { p.panel_alt } else { p.panel };
+        let marker_color = if selected { p.accent } else { p.border };
+        let text = app.editor.history.get(len - 1 - idx).map(String::as_str).unwrap_or("");
+        let first_line = text.lines().next().unwrap_or("").trim();
+        let line_count = text.lines().count().max(1);
+        let char_count = text.chars().count();
+        let marker = Span::styled(
+            if selected { "▸ " } else { "  " },
+            Style::default().fg(marker_color).bg(base_bg).add_modifier(Modifier::BOLD),
+        );
+        let mut first: Vec<Span<'static>> = vec![
+            marker,
+            Span::styled(
+                format!("#{:02} ", idx + 1),
+                Style::default()
+                    .fg(if selected { p.accent2 } else { p.muted })
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_display(&plain_title(first_line), list_w.saturating_sub(8)),
+                Style::default()
+                    .fg(if selected { p.accent } else { p.text })
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        fill_row_bg(&mut first, list_w, base_bg);
+        left_lines.push(Line::from(first));
+        let mut second: Vec<Span<'static>> = vec![Span::styled(
+            format!("   {line_count} 行 · {char_count} 字"),
+            Style::default().fg(p.muted).bg(base_bg),
+        )];
+        fill_row_bg(&mut second, list_w, base_bg);
+        left_lines.push(Line::from(second));
+    }
+    render_window(frame, list_rect, left_lines, p);
+
+    for row in 0..content_h {
+        frame.render_widget(
+            Paragraph::new(Span::styled("│", Style::default().fg(p.border).bg(p.panel))),
+            Rect::new(sep_x, inner.y + row as u16, 1, 1),
+        );
+    }
+
+    let selected_text = app.editor.history.get(len - 1 - sel).map(String::as_str).unwrap_or("");
+    let line_count = selected_text.lines().count().max(1);
+    let char_count = selected_text.chars().count();
+    let mut preview_lines: Vec<Line<'static>> = Vec::new();
+    preview_lines.push(Line::from(vec![
+        Span::styled(" 完整内容 ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  #{:02} · {} 行 · {} 字", sel + 1, line_count, char_count),
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
+    ]));
+    preview_lines.push(Line::from(""));
+    for raw in selected_text.split('\n') {
+        if raw.trim().is_empty() {
+            preview_lines.push(Line::from(""));
+            continue;
+        }
+        for part in wrap_line(raw, preview_w) {
+            preview_lines.push(Line::from(Span::styled(part, Style::default().fg(p.text).bg(p.panel))));
+        }
+    }
+    let preview_max = preview_lines.len().saturating_sub(content_h);
+    if app.input_history_preview_scroll > preview_max {
+        app.input_history_preview_scroll = preview_max;
+    }
+    let top = app.input_history_preview_scroll;
+    let window: Vec<Line<'static>> = preview_lines.into_iter().skip(top).take(content_h.max(1)).collect();
+    frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.panel)), preview_rect);
+
+    let footer = footer_keys(
+        &[("↑↓", "选择"), ("PgUp/PgDn", "预览滚动"), ("Enter", "复制到输入框"), ("Esc", "关闭")],
+        p,
+    );
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── 所有命令列表 ─────────────────────────────
+
+pub(super) fn draw_commands(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let count = COMMANDS.len();
+    let title = format!("所有命令 · 共 {count} 个 · Enter 执行");
+    let wanted_h = (count as u16 + 4).clamp(12, 30);
+    let modal = draw_modal(frame, p, 112, wanted_h, &title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 4 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+
+    if count == 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("暂无可用命令。", Style::default().fg(p.muted).bg(p.panel))),
+            content_rect,
+        );
+        frame.render_widget(Paragraph::new(footer_keys(&[("Esc", "关闭")], p)), footer_rect);
+        return;
+    }
+
+    let sel = app.commands_selected.min(count - 1);
+    let visible = content_h.max(1);
+    let start = if sel >= visible { sel + 1 - visible } else { 0 };
+    app.commands_scroll = start;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (idx, cmd) in COMMANDS.iter().enumerate().skip(start).take(visible) {
+        let selected = idx == sel;
+        let bg = if selected { p.panel_alt } else { p.panel };
+        let marker_color = if selected { p.accent } else { p.border };
+        let usage_w = 28usize;
+        let usage = truncate_display(cmd.usage, usage_w.saturating_sub(1));
+        let usage_pad = " ".repeat(usage_w.saturating_sub(UnicodeWidthStr::width(usage.as_str())));
+        let desc = truncate_display(cmd.desc, width.saturating_sub(3 + usage_w + 2));
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(marker_color).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{usage}{usage_pad}"),
+                Style::default()
+                    .fg(if selected { p.accent } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(bg)),
+            Span::styled(desc, Style::default().fg(if selected { p.text } else { p.muted }).bg(bg)),
+        ];
+        fill_row_bg(&mut spans, width, bg);
+        lines.push(Line::from(spans));
+    }
+    render_window(frame, content_rect, lines, p);
+    frame.render_widget(
+        Paragraph::new(footer_keys(
+            &[("↑↓", "选择"), ("PgUp/PgDn", "翻页"), ("Enter", "执行"), ("Esc", "关闭")],
+            p,
+        )),
+        footer_rect,
+    );
 }
