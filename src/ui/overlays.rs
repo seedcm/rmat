@@ -179,6 +179,14 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "Ctrl+U / K / W", "删除到行首 / 行尾 / 前一个词", p);
     help_pair(&mut lines, "Ctrl+A / E · Home / End", "行首 / 行尾（逻辑行）", p);
     help_pair(&mut lines, "Ctrl+← / Ctrl+→", "按词移动光标", p);
+    help_pair(&mut lines, "Shift+↑ / Shift+↓", "滚动左侧「执行过程与结果」窗格（±3 行）", p);
+    help_pair(&mut lines, "Ctrl+↑ / Ctrl+↓", "滚动右侧「思考过程」窗格（±3 行）", p);
+    help_pair(
+        &mut lines,
+        "Alt+↑ / Alt+↓",
+        "滚动下方「模型调用工具」窗格（±3 行）；工具窗格无需滚动且队列非空时改为选择排队项",
+        p,
+    );
     help_pair(&mut lines, "PgUp / PgDn", "滚动左侧「执行过程与结果」窗格（±10 行）", p);
     help_pair(&mut lines, "Ctrl+PgUp / PgDn", "滚动右侧「思考过程」窗格（±10 行）", p);
     help_pair(
@@ -189,7 +197,6 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     );
     help_pair(&mut lines, "Alt+T", "折叠/展开当前高亮的思考过程（完成后默认自动折叠，只显示对应需求）", p);
     help_pair(&mut lines, "Ctrl+Home / End", "左侧回到顶部 / 底部；Alt+Home / End 操作右侧", p);
-    help_pair(&mut lines, "Alt+↑ / Alt+↓", "队列非空时选择上一个 / 下一个排队需求", p);
     help_pair(&mut lines, "Alt+Shift+↑ / ↓", "上移 / 下移选中的排队需求（调整执行顺序）", p);
     help_pair(&mut lines, "Alt+E / Alt+D", "编辑 / 删除选中的排队需求", p);
 
@@ -274,6 +281,18 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• /rename [新名称]：不带参数弹出重命名输入框，带参数直接修改当前会话名；本地/提供方会话立即保存，DSH 会话通过 session/rename 同步远端（离线时仅更新本地缓存）。",
         "• /save [路径]：不带参数弹出保存弹窗（路径可编辑，可选包含思考过程与工具调用摘要）；带路径直接保存。支持 ~、相对/绝对路径、已有目录或以 / 结尾（自动追加文件名）；无扩展名自动补 .md；.json 导出完整结构化消息，.txt 纯文本，其余为 Markdown。",
         "• 默认保存到 ~/mt-exports；文件以 0600 权限原子写入；DSH 在线时会先从远端拉取最多 200 条消息再导出。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "窗格滚动、滚动条与内容统计", p);
+    for text in [
+        "• Shift+↑ / Shift+↓ 滚动左侧「执行过程与结果」窗格（±3 行）；Ctrl+↑ / Ctrl+↓ 滚动右侧「思考过程」窗格（±3 行）；Alt+↑ / Alt+↓ 滚动下方「模型调用工具」窗格（±3 行）。PgUp/PgDn 与 Ctrl+PgUp/PgDn 的 ±10 行和 Ctrl/Alt+Home/End 顶/底快捷键仍可使用。",
+        "• 工具窗格内容不需要滚动（已全部可见）且队列非空时，Alt+↑↓ 保留原有排队项选择行为；Alt+Shift+↑↓ 仍用于排队项排序。",
+        "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条并自动滚动到最新（滚动后保持查看位置，新请求发送/切换会话时回到跟随底部）。",
+        "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));

@@ -187,6 +187,14 @@ src/
 - 项目变更：本地会话切换项目时 `save_local_session` 触发 `SessionStore::save` 迁移文件并删除旧副本；DSH 会话切换项目地址时禁止在运行/载入中修改，先 `save_dsh_cache` 保存旧项目缓存，再清空活动会话/dsh_messages，下一发送在新项目路径作为 cwd 创建新 DSH 会话（旧会话保留在历史）。`set_current_project_path` 对非空路径先 `ensure_project`，失败则提示且不改项目。
 - UI：`monitor_lines` 末尾新增「当前时间 MM-DD HH:MM:SS」实时行；思考窗格下方工具面板宽度沿用右栏宽度，高度按 `tool_views.len()*2+2` 自适应（空时 4 行），受右栏保留思考窗格最小高度（6 行或半高）约束，超出时内部滚动到最新。
 
+### 5.17 窗格滚动、滚动条与内容统计
+
+- 状态：`App.scroll`（左侧执行过程与结果，距底部行数）、`App.think_scroll`（右侧思考过程，距底部行数）、`App.tool_scroll / tool_scroll_max`（模型调用工具窗格距底部行数与当前最大可滚动行数，由 UI 绘制时更新，供 Alt+↑↓ 判断是否可滚动）。
+- 键位：`handle_editor_key` 先处理修饰键方向键：Shift+↑↓ → `scroll_up/scroll_down(3)`；Ctrl+↑↓ → `think_scroll ±3`；Alt+↑↓ → 当 `tool_scroll_max > 0` 时 `tool_scroll ±3`（钳制到 max），否则若队列为空则消费为空操作、队列非空时保留旧队列选择行为（`queue_select_delta`）；Alt+Shift+↑↓ 仍为队列排序。PgUp/PgDn / Ctrl+PgUp/PgDn（±10）、Ctrl+Home/End、Alt+Home/End 保持不变。
+- 统计与标题：`render_scroll_pane` 接收基础标题与 token 数，裁剪尾部空行后调用 `content_line_stats` 计算总行数与非空白字符数（字数），标题格式为「基础标题 · 行 N · 字 M · X tok」。左窗格 token 为 `TokenTotals::from_messages(messages).total_tokens`（会话累计）；右窗格 token 为 `thinking_tokens`：带非空 reasoning 的助手消息 `stats.completion_tokens.or(total_tokens)` 之和；思考窗格隐藏时显示隐藏标题与 0 行/0 字/0 tok。
+- 滚动条：`draw_scrollbar` 在窗格右边框列（不占用内容宽度）绘制竖向轨道与滑块：有溢出时按 top/total/visible 计算滑块长度与位置（颜色使用窗格强调色）；内容不足一屏时绘制完整滑块（边框色）。左右窗格始终在有内容时绘制；工具窗格在非空且可滚动时绘制。
+- 工具滚动：`draw_tools_pane` 使用 `app.tool_scroll` 计算 top（max_scroll - tool_scroll），更新 `app.tool_scroll_max`，并在 new session/切换/发送新请求时归零以跟随底部最新调用；思考与左侧滚动在会话切换/发送时同样归零。
+
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。主区垂直约束依次为：头部 3 行、对话区（Min 3）、排队固定区（仅队列非空：min(队列长度,4)+2 行）、输入框（1–6 行 + 边框）、状态栏 1 行。命令菜单向上覆盖于输入框上方。
@@ -209,6 +217,6 @@ src/
 
 ## 8. 测试策略
 
-- **87 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **88 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、修饰键方向键滚动/工具滚动优先级、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

@@ -132,6 +132,55 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        const PANE_SCROLL_STEP: usize = 3;
+        // Shift+↑↓：滚动左侧「执行过程与结果」窗格
+        if shift && !ctrl && !alt {
+            match key.code {
+                KeyCode::Up => {
+                    self.scroll_up(PANE_SCROLL_STEP);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.scroll_down(PANE_SCROLL_STEP);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Ctrl+↑↓：滚动右侧「思考过程」窗格
+        if ctrl && !shift && !alt {
+            match key.code {
+                KeyCode::Up => {
+                    self.think_scroll = self.think_scroll.saturating_add(PANE_SCROLL_STEP).min(1_000_000);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.think_scroll = self.think_scroll.saturating_sub(PANE_SCROLL_STEP);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Alt+↑↓：滚动下方「模型调用工具」窗格（工具窗格可滚动时优先；否则保留队列选择）
+        if alt && !ctrl && !shift {
+            match key.code {
+                KeyCode::Up | KeyCode::Down => {
+                    if self.tool_scroll_max > 0 {
+                        if key.code == KeyCode::Up {
+                            self.tool_scroll =
+                                self.tool_scroll.saturating_add(PANE_SCROLL_STEP).min(self.tool_scroll_max);
+                        } else {
+                            self.tool_scroll = self.tool_scroll.saturating_sub(PANE_SCROLL_STEP);
+                        }
+                        return;
+                    }
+                    if self.queue.is_empty() {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if alt && !ctrl {
             match key.code {
                 KeyCode::Char(c) if c.eq_ignore_ascii_case(&'h') => {
@@ -339,6 +388,7 @@ impl App {
         self.menu_selected = 0;
         self.scroll = 0;
         self.think_scroll = 0;
+        self.tool_scroll = 0;
         let text = raw.trim().to_string();
         let sent = match &self.backend {
             BackendKind::Dsh => self.send_dsh(text),

@@ -14,7 +14,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, DshConnStatus, OverlayKind, ToastLevel};
 use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
-use crate::model::{Message, MessageStats, RequestTiming, Role, ToolCallStatus, request_timing};
+use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, ToolCallStatus, request_timing};
 use crate::strata::StrataLifecycle;
 use crate::sysmon;
 use crate::theme::Palette;
@@ -725,15 +725,17 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
     let right_inner_w = right_w.saturating_sub(2).max(8) as usize;
 
     let left_lines = build_transcript(messages, left_inner_w, app, p, TranscriptMode::ProcessOnly);
+    let left_tokens = TokenTotals::from_messages(messages).total_tokens;
     let mut left_scroll = app.scroll;
     render_scroll_pane(
         frame,
         left_rect,
-        " 执行过程与结果 ",
+        "执行过程与结果",
         p.accent,
         left_lines,
         &mut left_scroll,
         "暂无执行过程或结果",
+        left_tokens,
         p,
     );
     app.scroll = left_scroll;
@@ -783,18 +785,16 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
     } else {
         "思考过程窗格已隐藏（Ctrl+O 显示）"
     };
+    let thinking_tokens = if show_reasoning { thinking_tokens(messages) } else { 0 };
     render_scroll_pane(
         frame,
         thinking_rect,
-        if show_reasoning {
-            " 思考过程 · Alt+H 历史对话 · Alt+T 折叠 "
-        } else {
-            " 思考过程（已隐藏） "
-        },
+        if show_reasoning { "思考过程" } else { "思考过程（已隐藏）" },
         if show_reasoning { p.purple } else { p.border },
         right_lines,
         &mut right_scroll,
         placeholder,
+        thinking_tokens,
         p,
     );
     app.think_scroll = right_scroll;
@@ -806,29 +806,29 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
 fn render_scroll_pane(
     frame: &mut Frame,
     rect: Rect,
-    title: &str,
+    base_title: &str,
     border: Color,
     mut lines: Vec<Line<'static>>,
     scroll: &mut usize,
     placeholder: &str,
+    tokens: u64,
     p: &Palette,
 ) {
+    while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
+        lines.pop();
+    }
+    let (total, chars) = content_line_stats(&lines);
+    let title = format!(" {base_title} · 行 {total} · 字 {chars} · {tokens} tok ");
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border))
         .style(Style::default().bg(p.bg).fg(p.text))
-        .title(Span::styled(
-            title.to_string(),
-            Style::default().fg(border).bg(p.bg).add_modifier(Modifier::BOLD),
-        ));
+        .title(Span::styled(title, Style::default().fg(border).bg(p.bg).add_modifier(Modifier::BOLD)));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
         return;
-    }
-    while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
-        lines.pop();
     }
     if lines.is_empty() {
         let line = Line::from(Span::styled(
@@ -841,14 +841,70 @@ fn render_scroll_pane(
         return;
     }
     let h = inner.height as usize;
-    let total = lines.len();
     let max_scroll = total.saturating_sub(h);
     if *scroll > max_scroll {
         *scroll = max_scroll;
     }
     let top = max_scroll.saturating_sub(*scroll);
-    let window: Vec<Line<'static>> = lines.into_iter().skip(top).take(h).collect();
+    let window: Vec<Line<'static>> = lines.iter().skip(top).take(h).cloned().collect();
     frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), inner);
+    draw_scrollbar(frame, rect, top, total, h, border, p);
+}
+
+fn content_line_stats(lines: &[Line<'_>]) -> (usize, usize) {
+    let chars = lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.chars().filter(|c| !c.is_whitespace()).count())
+                .sum::<usize>()
+        })
+        .sum();
+    (lines.len(), chars)
+}
+
+fn thinking_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant && m.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty()))
+        .filter_map(|m| m.stats.as_ref())
+        .map(|stats| stats.completion_tokens.or(stats.total_tokens).unwrap_or(0))
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scrollbar(
+    frame: &mut Frame,
+    rect: Rect,
+    top: usize,
+    total: usize,
+    visible: usize,
+    color: Color,
+    p: &Palette,
+) {
+    if rect.width < 2 || rect.height < 3 || total == 0 || visible == 0 {
+        return;
+    }
+    let inner_h = rect.height.saturating_sub(2) as usize;
+    if inner_h == 0 {
+        return;
+    }
+    let track_x = rect.x + rect.width - 1;
+    let max_scroll = total.saturating_sub(visible);
+    let thumb_len = if max_scroll == 0 { inner_h } else { ((inner_h * visible) / total).clamp(1, inner_h) };
+    let thumb_top =
+        top.saturating_mul(inner_h.saturating_sub(thumb_len)).checked_div(max_scroll).unwrap_or(0);
+    let thumb_color = if max_scroll == 0 { p.border } else { color };
+    for i in 0..inner_h {
+        let y = rect.y + 1 + i as u16;
+        let (ch, style) = if i >= thumb_top && i < thumb_top + thumb_len {
+            ("█", Style::default().fg(thumb_color).bg(p.bg))
+        } else {
+            ("│", Style::default().fg(p.border).bg(p.bg))
+        };
+        frame.render_widget(Paragraph::new(Span::styled(ch, style)), Rect::new(track_x, y, 1, 1));
+    }
 }
 
 fn build_transcript(
@@ -1126,7 +1182,7 @@ fn build_tool_lines(views: &[ToolView], width: usize, tick: u64, p: &Palette) ->
     lines
 }
 
-fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &App, p: &Palette) {
+fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &mut App, p: &Palette) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
@@ -1159,9 +1215,18 @@ fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &App,
         build_tool_lines(views, width, app.tick, p)
     };
     let h = inner.height as usize;
-    let top = lines.len().saturating_sub(h);
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(h);
+    if app.tool_scroll > max_scroll {
+        app.tool_scroll = max_scroll;
+    }
+    app.tool_scroll_max = max_scroll;
+    let top = max_scroll.saturating_sub(app.tool_scroll);
     let window: Vec<Line<'static>> = lines.into_iter().skip(top).take(h).collect();
     frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), inner);
+    if !views.is_empty() {
+        draw_scrollbar(frame, rect, top, total, h, border, p);
+    }
 }
 
 #[derive(Clone)]
@@ -2101,7 +2166,7 @@ fn status_hints(app: &App, popup_open: bool) -> Vec<Span<'static>> {
         return vec![
             Span::raw(" "),
             Span::styled("Enter 追加排队", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" · Alt+↑↓ 选择 · F10 管理队列 · F9 权限 · ? 帮助 "),
+            Span::raw(" · Alt+↑↓ 工具/队列 · F10 管理队列 · F9 权限 · ? 帮助 "),
         ];
     }
     vec![Span::raw(" Enter 发送 · Shift+Enter 换行 · Esc 清空/取消 · / 命令 · ? 帮助 ")]

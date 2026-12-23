@@ -563,6 +563,10 @@ pub struct App {
     pub scroll: usize,
     /// 右侧“思考过程”窗格距底部行数。
     pub think_scroll: usize,
+    /// 右侧下方“模型调用工具”窗格距底部行数（0 表示跟随底部最新调用）。
+    pub tool_scroll: usize,
+    /// 工具窗格当前最大可滚动行数（由 UI 渲染时更新，供 Alt+↑↓ 判断是否需要滚动）。
+    pub tool_scroll_max: usize,
     pub toast: Option<Toast>,
     pub show_sidebar: bool,
     pub show_reasoning: bool,
@@ -760,6 +764,8 @@ impl App {
             menu_selected: 0,
             scroll: 0,
             think_scroll: 0,
+            tool_scroll: 0,
+            tool_scroll_max: 0,
             toast,
             show_sidebar,
             show_reasoning,
@@ -1909,6 +1915,7 @@ impl App {
         self.save_local_session();
         let turns = history_to_turns_budget(&self.local_session.messages, prompt_budget);
 
+        self.tool_scroll = 0;
         self.local_seq += 1;
         let seq = self.local_seq;
         self.local_generating = true;
@@ -2345,6 +2352,7 @@ impl App {
         let poll_interval = Duration::from_millis(self.config.dsh.poll_interval_ms.clamp(100, 5000));
         let wait_timeout = Duration::from_secs(self.config.dsh.wait_timeout_secs.clamp(30, 7200));
 
+        self.tool_scroll = 0;
         self.dsh_turn_seq += 1;
         let turn_seq = self.dsh_turn_seq;
         self.dsh_polling = true;
@@ -3959,6 +3967,54 @@ mod tests {
         assert_eq!(restored_dsh.dsh_messages.len(), 2);
         assert_eq!(restored_dsh.dsh_messages[1].reasoning.as_deref(), Some("DSH 思考"));
         assert_eq!(restored_dsh.dsh_messages[0].total_elapsed_ms, Some(4321));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn modifier_arrow_keys_scroll_panes_and_tool_window() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        app.scroll = 0;
+        app.think_scroll = 0;
+        app.tool_scroll = 2;
+        app.tool_scroll_max = 10;
+
+        // Shift+↑↓：左侧执行过程与结果（±3 行）
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(app.scroll, 3);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.scroll, 0);
+
+        // Ctrl+↑↓：右侧思考过程（±3 行）
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(app.think_scroll, 3);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(app.think_scroll, 0);
+
+        // Alt+↑↓：工具窗格（±3 行，受 max 限制）
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.tool_scroll, 5);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.tool_scroll, 2);
+        app.tool_scroll = 9;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.tool_scroll, 10);
+
+        // 快捷键互不干扰
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(app.scroll, 3);
+        assert_eq!(app.think_scroll, 0);
+
+        // 工具窗格无需滚动且队列非空时，Alt+↑↓ 保留队列选择行为
+        app.tool_scroll_max = 0;
+        app.tool_scroll = 0;
+        app.queue.push(QueueItem { id: 1, text: "q1".into(), backend: BackendKind::Strata, created_at: 0 });
+        app.queue.push(QueueItem { id: 2, text: "q2".into(), backend: BackendKind::Strata, created_at: 0 });
+        app.queue_selected = 1;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.queue_selected, 0);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.queue_selected, 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

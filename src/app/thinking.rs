@@ -9,6 +9,8 @@ impl App {
         self.highlight_thinking = None;
         self.think_scroll_to_focus = false;
         self.pending_thinking_focus = false;
+        self.tool_scroll = 0;
+        self.tool_scroll_max = 0;
         self.rounds_entries.clear();
         self.rounds_selected = 0;
         self.rounds_scroll = 0;
