@@ -1,0 +1,523 @@
+//! 请求队列与 DSH 审批确认：排队、自动续跑、排序/编辑/删除与审批弹窗逻辑。
+
+use serde_json::{Value, json};
+
+use super::*;
+
+impl App {
+    pub fn any_generating(&self) -> bool {
+        self.local_generating || self.dsh_polling
+    }
+
+    pub fn pipeline_busy(&self) -> bool {
+        self.any_generating() || !self.queue.is_empty()
+    }
+
+    fn queue_busy_toast(&mut self, action: &str) {
+        self.toast(
+            ToastLevel::Warn,
+            format!("当前请求或排队请求尚未完成，无法{action}：请等待完成，或按 F10 清空队列"),
+        );
+    }
+
+    /// 当前请求或排队请求占用中时，阻止切换后端/会话等破坏队列上下文的操作。
+    pub(crate) fn block_if_pipeline_busy(&mut self, action: &str) -> bool {
+        if self.pipeline_busy() {
+            self.queue_busy_toast(action);
+            true
+        } else {
+            false
+        }
+    }
+
+    // ───────────────────────────── 排队 ─────────────────────────────
+
+    pub(crate) fn enqueue_request(&mut self, text: String) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.queue_next_id = self.queue_next_id.saturating_add(1);
+        let id = self.queue_next_id;
+        self.queue.push(QueueItem {
+            id,
+            text: trimmed,
+            backend: self.backend.clone(),
+            created_at: now_millis(),
+        });
+        if self.queue.len() == 1 {
+            self.queue_selected = 0;
+        }
+        let n = self.queue.len();
+        self.toast(ToastLevel::Info, format!("已加入排队：第 {n} 项（共 {n} 项）"));
+        if !self.any_generating() && !self.queue_paused {
+            self.dispatch_next_queued();
+        }
+    }
+
+    /// 取出队首请求并开始执行。返回是否成功启动。
+    pub(crate) fn dispatch_next_queued(&mut self) -> bool {
+        if self.queue_paused || self.any_generating() || self.queue.is_empty() {
+            return false;
+        }
+        let front = self.queue[0].clone();
+        if front.backend != self.backend {
+            self.queue_paused = true;
+            self.toast(ToastLevel::Warn, "排队请求所属后端已变化，队列已暂停（F10 管理）");
+            return false;
+        }
+        match &self.backend {
+            BackendKind::Dsh => {
+                if self.dsh_client.is_none() || !matches!(self.dsh_status, DshConnStatus::Connected) {
+                    self.queue_paused = true;
+                    self.toast(ToastLevel::Warn, "在线 DSH 未连接：队列已暂停，登录后按 F10 恢复");
+                    return false;
+                }
+                if self.dsh_loading_session {
+                    self.queue_paused = true;
+                    self.toast(ToastLevel::Warn, "DSH 会话仍在载入：队列已暂停（稍后按 F10 恢复）");
+                    return false;
+                }
+            }
+            BackendKind::Provider(id) => {
+                if self.find_provider(id).is_none() {
+                    self.queue_paused = true;
+                    self.toast(ToastLevel::Warn, format!("模型提供方 {id} 不可用：队列已暂停"));
+                    return false;
+                }
+            }
+            BackendKind::Strata => {}
+        }
+        let item = self.queue.remove(0);
+        self.adjust_queue_selection_after_remove(0);
+        self.current_request_text = Some(item.text.clone());
+        self.scroll = 0;
+        self.think_scroll = 0;
+        let sent = match &self.backend {
+            BackendKind::Dsh => self.send_dsh(item.text.clone()),
+            BackendKind::Strata | BackendKind::Provider(_) => self.send_openai_like(item.text.clone()),
+        };
+        if !sent {
+            self.current_request_text = None;
+            self.queue.insert(0, item);
+            self.queue_selected = 0;
+            self.queue_paused = true;
+            self.toast(ToastLevel::Warn, "排队请求暂时无法执行，队列已暂停（F10 管理）");
+            return false;
+        }
+        // 队列变化后同步刷新队列弹层/固定区选择
+        if self.queue_selected >= self.queue.len() {
+            self.queue_selected = self.queue.len().saturating_sub(1);
+        }
+        true
+    }
+
+    /// 当前请求完成（成功/失败/拒绝）后调用：清理标记并自动执行下一条。
+    pub(crate) fn on_request_finished(&mut self) {
+        self.current_request_text = None;
+        if self.queue.is_empty() || self.queue_paused || self.any_generating() {
+            return;
+        }
+        self.dispatch_next_queued();
+    }
+
+    /// 用户手动取消当前请求时暂停队列（避免误把后续请求继续跑掉）。返回是否确实存在排队项。
+    pub(crate) fn pause_queue_for_cancel(&mut self) -> bool {
+        if self.queue.is_empty() {
+            false
+        } else {
+            self.queue_paused = true;
+            true
+        }
+    }
+
+    fn adjust_queue_selection_after_remove(&mut self, removed: usize) {
+        if self.queue.is_empty() {
+            self.queue_selected = 0;
+        } else if removed < self.queue_selected {
+            self.queue_selected -= 1;
+        }
+        if !self.queue.is_empty() {
+            self.queue_selected = self.queue_selected.min(self.queue.len() - 1);
+        }
+    }
+
+    pub(crate) fn queue_select_delta(&mut self, delta: isize) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let last = self.queue.len() - 1;
+        let next = self.queue_selected as isize + delta;
+        self.queue_selected = next.clamp(0, last as isize) as usize;
+    }
+
+    pub(crate) fn queue_move_selected(&mut self, delta: isize) {
+        if self.queue.is_empty() {
+            self.toast(ToastLevel::Info, "队列为空");
+            return;
+        }
+        let from = self.queue_selected.min(self.queue.len() - 1);
+        let to = from as isize + delta;
+        if to < 0 || to >= self.queue.len() as isize || delta == 0 {
+            return;
+        }
+        let to = to as usize;
+        self.queue.swap(from, to);
+        self.queue_selected = to;
+        self.toast(ToastLevel::Info, format!("已将排队请求移动到第 {} 项", to + 1));
+    }
+
+    pub(crate) fn queue_delete_selected(&mut self) {
+        if self.queue.is_empty() {
+            self.toast(ToastLevel::Info, "队列为空");
+            return;
+        }
+        let idx = self.queue_selected.min(self.queue.len() - 1);
+        self.queue.remove(idx);
+        self.queue_editor = None;
+        self.adjust_queue_selection_after_remove(idx);
+        if self.queue.is_empty() {
+            self.queue_paused = false;
+            self.toast(ToastLevel::Info, "已删除排队请求，队列已清空");
+        } else {
+            self.toast(ToastLevel::Info, format!("已删除第 {} 项排队请求", idx + 1));
+        }
+    }
+
+    pub(crate) fn queue_toggle_pause(&mut self) {
+        if self.queue.is_empty() {
+            self.toast(ToastLevel::Info, "队列为空");
+            return;
+        }
+        self.queue_paused = !self.queue_paused;
+        if self.queue_paused {
+            self.toast(ToastLevel::Info, "队列已暂停（按 P 或 R 恢复）");
+        } else {
+            self.toast(ToastLevel::Info, "队列已恢复，将按顺序自动执行");
+            if !self.any_generating() {
+                self.dispatch_next_queued();
+            }
+        }
+    }
+
+    pub(crate) fn queue_resume_now(&mut self) {
+        if self.queue.is_empty() {
+            self.toast(ToastLevel::Info, "队列为空");
+            return;
+        }
+        self.queue_paused = false;
+        if self.any_generating() {
+            self.toast(ToastLevel::Info, "将在当前请求完成后依次执行排队请求");
+        } else {
+            self.toast(ToastLevel::Info, "已恢复队列执行");
+            self.dispatch_next_queued();
+        }
+    }
+
+    pub(crate) fn open_queue_overlay(&mut self) {
+        if self.queue.is_empty() {
+            self.toast(ToastLevel::Info, "当前没有排队请求；模型运行时输入的消息会自动排队");
+            return;
+        }
+        if self.queue_selected >= self.queue.len() {
+            self.queue_selected = self.queue.len() - 1;
+        }
+        self.queue_editor = None;
+        self.overlay = Some(OverlayKind::Queue);
+    }
+
+    pub(crate) fn queue_open_edit_selected(&mut self) {
+        if self.queue.is_empty() {
+            self.toast(ToastLevel::Info, "队列为空");
+            return;
+        }
+        if self.queue_selected >= self.queue.len() {
+            self.queue_selected = self.queue.len() - 1;
+        }
+        let idx = self.queue_selected;
+        let mut editor = InputEditor::new(Vec::new());
+        editor.set_text(self.queue[idx].text.clone());
+        self.queue_editor = Some(QueueEditState { index: idx, editor });
+        self.overlay = Some(OverlayKind::Queue);
+    }
+
+    pub(crate) fn queue_start_edit_selected(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let idx = self.queue_selected.min(self.queue.len() - 1);
+        let mut editor = InputEditor::new(Vec::new());
+        editor.set_text(self.queue[idx].text.clone());
+        self.queue_editor = Some(QueueEditState { index: idx, editor });
+    }
+
+    pub(crate) fn queue_save_edit(&mut self) {
+        let Some(state) = self.queue_editor.take() else { return };
+        let text = state.editor.text.trim().to_string();
+        if text.is_empty() {
+            self.toast(ToastLevel::Warn, "排队请求内容不能为空（继续编辑或按 Esc 取消）");
+            self.queue_editor = Some(state);
+            return;
+        }
+        if let Some(item) = self.queue.get_mut(state.index) {
+            item.text = text;
+            self.queue_selected = state.index.min(self.queue.len().saturating_sub(1));
+            self.toast(ToastLevel::Success, format!("已更新第 {} 项排队请求", state.index + 1));
+        }
+    }
+
+    pub(crate) fn queue_cancel_edit(&mut self) {
+        self.queue_editor = None;
+        self.toast(ToastLevel::Info, "已取消编辑排队请求");
+    }
+
+    // ───────────────────────────── DSH 转发事件 / 审批 ─────────────────────────────
+
+    pub(crate) fn spawn_dsh_event_stream(&mut self) {
+        if let Some(task) = self.dsh_forward_task.take() {
+            task.abort();
+        }
+        self.dsh_forward_client_id = None;
+        self.dsh_forward_cookie = None;
+        let Some(client) = self.dsh_client.clone() else { return };
+        let seq = self.dsh_connect_seq;
+        let tx = self.tx.clone();
+        let handle = tokio::spawn(async move {
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+            let stream_task = tokio::spawn(crate::dsh_stream::run_event_stream(client, frame_tx));
+            while let Some(frame) = frame_rx.recv().await {
+                if tx.send(AppEvent::DshForward { seq, frame }).is_err() {
+                    break;
+                }
+            }
+            stream_task.abort();
+        });
+        self.dsh_forward_task = Some(handle);
+    }
+
+    pub(crate) fn clear_pending_approvals(&mut self) -> bool {
+        let had = !self.approval_queue.is_empty() || self.overlay == Some(OverlayKind::Confirm);
+        self.approval_queue.clear();
+        self.confirm_mode = ConfirmMode::Menu;
+        self.confirm_editor.clear();
+        if self.overlay == Some(OverlayKind::Confirm) {
+            self.overlay = None;
+        }
+        had
+    }
+
+    pub(crate) fn show_next_approval(&mut self) {
+        if self.approval_queue.is_empty() {
+            if self.overlay == Some(OverlayKind::Confirm) {
+                self.overlay = None;
+            }
+            return;
+        }
+        self.confirm_selected = 0;
+        self.confirm_mode = ConfirmMode::Menu;
+        self.confirm_editor = InputEditor::new(Vec::new());
+        self.overlay = Some(OverlayKind::Confirm);
+    }
+
+    pub(crate) fn handle_approval_event(
+        &mut self,
+        client_id: String,
+        event_id: String,
+        agent_id: String,
+        request: Value,
+    ) {
+        let tool_name = request
+            .get("toolName")
+            .or_else(|| request.get("tool"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("未知工具")
+            .to_string();
+        let category = permissions::classify_tool(&tool_name);
+        let call_id = request.get("callId").and_then(Value::as_str).map(ToString::to_string);
+        let reason = request.get("reason").and_then(Value::as_str).map(ToString::to_string);
+        let display_reason = request
+            .get("displayReason")
+            .and_then(|v| {
+                v.get("zh-CN").or_else(|| v.get("zh")).or_else(|| v.get("en")).and_then(Value::as_str)
+            })
+            .map(ToString::to_string);
+        // 审批事件里 displayReason/reason/toolName/callId 已单独展示；其余字段才作为“请求参数”摘要。
+        let mut extra = serde_json::Map::new();
+        if let Some(obj) = request.as_object() {
+            for (k, v) in obj {
+                if !matches!(
+                    k.as_str(),
+                    "toolName" | "tool" | "callId" | "reason" | "displayReason" | "agent" | "signal"
+                ) {
+                    extra.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let request_excerpt = if extra.is_empty() {
+            String::new()
+        } else {
+            crate::util::truncate_display(&Value::Object(extra).to_string(), 500)
+        };
+
+        // 1) 工具类别不允许 → 自动拒绝，不弹窗
+        if !permissions::category_allowed(&self.config.permissions, category) {
+            self.spawn_approval_decision(
+                &client_id,
+                &event_id,
+                false,
+                &tool_name,
+                Some(format!("已按权限范围拒绝工具 {tool_name}（{}：未允许）", category.label())),
+            );
+            return;
+        }
+        // 2) 审批策略
+        match self.config.permissions.approval.as_str() {
+            "auto_allow" => {
+                self.spawn_approval_decision(
+                    &client_id,
+                    &event_id,
+                    true,
+                    &tool_name,
+                    Some(format!("已按审批策略自动批准工具 {tool_name}（{}）", category.label())),
+                );
+                return;
+            }
+            "auto_deny" => {
+                self.spawn_approval_decision(
+                    &client_id,
+                    &event_id,
+                    false,
+                    &tool_name,
+                    Some(format!("已按审批策略自动拒绝工具 {tool_name}（{}）", category.label())),
+                );
+                return;
+            }
+            _ => {}
+        }
+        // 3) 每次询问 → 入队并弹出确认菜单
+        if self.approval_queue.iter().any(|a| a.event_id == event_id) {
+            return;
+        }
+        self.approval_queue.push_back(ApprovalPrompt {
+            client_id,
+            event_id,
+            agent_id,
+            tool_name,
+            call_id,
+            reason,
+            display_reason,
+            request_excerpt,
+            category,
+        });
+        self.show_next_approval();
+    }
+
+    fn spawn_approval_decision(
+        &mut self,
+        client_id: &str,
+        event_id: &str,
+        allow: bool,
+        tool: &str,
+        toast_text: Option<String>,
+    ) {
+        let Some(client) = self.dsh_client.clone() else {
+            if let Some(text) = toast_text {
+                self.toast(ToastLevel::Warn, text);
+            }
+            return;
+        };
+        let Some(cookie) = self.dsh_forward_cookie.clone() else {
+            self.toast(ToastLevel::Warn, "DSH 审批事件流尚未就绪：无法回传决定，请稍候重试");
+            return;
+        };
+        let outcome = if allow {
+            json!({ "kind": "result", "value": "allowed-once" })
+        } else {
+            json!({ "kind": "result", "value": "rejected" })
+        };
+        let client_id = client_id.to_string();
+        let event_id = event_id.to_string();
+        let tool = tool.to_string();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .resolve_forwarded_event(&cookie, &client_id, &event_id, outcome)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ApprovalResolved { result, tool, allowed: allow });
+        });
+        if let Some(text) = toast_text {
+            if allow {
+                self.toast(ToastLevel::Info, text);
+            } else {
+                self.toast(ToastLevel::Warn, text);
+            }
+        }
+    }
+
+    pub(crate) fn resolve_front_approval(&mut self, allow: bool) {
+        let Some(front) = self.approval_queue.pop_front() else {
+            self.show_next_approval();
+            return;
+        };
+        self.spawn_approval_decision(
+            &front.client_id,
+            &front.event_id,
+            allow,
+            &front.tool_name,
+            Some(if allow {
+                format!("已确认：允许本次工具操作（{}）", front.tool_name)
+            } else {
+                format!("已拒绝本次工具操作（{}）", front.tool_name)
+            }),
+        );
+        self.show_next_approval();
+    }
+
+    pub(crate) fn submit_approval_supplement(&mut self) {
+        let supplement = self.confirm_editor.text.trim().to_string();
+        if supplement.is_empty() {
+            self.toast(ToastLevel::Warn, "请填写补充要求（Esc 返回菜单）");
+            return;
+        }
+        let Some(front) = self.approval_queue.pop_front() else {
+            self.show_next_approval();
+            return;
+        };
+        // 拒绝当前操作，让模型停止等待审批；补充要求插入队列最前，当前回合结束后优先执行。
+        self.spawn_approval_decision(
+            &front.client_id,
+            &front.event_id,
+            false,
+            &front.tool_name,
+            Some(format!("已拒绝工具 {}，并提交补充要求", front.tool_name)),
+        );
+        let original = self.current_request_text.clone().unwrap_or_default();
+        let combined = if original.trim().is_empty() {
+            format!("【补充要求】{supplement}")
+        } else {
+            format!("{}\n\n【补充要求】{supplement}", original.trim())
+        };
+        self.queue_next_id = self.queue_next_id.saturating_add(1);
+        let id = self.queue_next_id;
+        self.queue.insert(
+            0,
+            QueueItem { id, text: combined, backend: self.backend.clone(), created_at: now_millis() },
+        );
+        self.queue_selected = 0;
+        self.queue_paused = false;
+        self.show_next_approval();
+        self.toast(ToastLevel::Success, "已提交补充要求并置于队列最前；当前回合结束后将自动执行");
+    }
+
+    pub(crate) fn cancel_pending_approval(&mut self, event_id: &str) {
+        let Some(pos) = self.approval_queue.iter().position(|a| a.event_id == event_id) else {
+            return;
+        };
+        self.approval_queue.remove(pos);
+        if pos == 0 {
+            self.show_next_approval();
+        }
+    }
+}

@@ -22,6 +22,11 @@ impl App {
                 OverlayKind::Params => self.handle_params_key(key),
                 OverlayKind::Usage => self.handle_usage_key(key),
                 OverlayKind::Backends => self.handle_backends_key(key),
+                OverlayKind::Permissions => self.handle_permissions_key(key),
+                OverlayKind::Queue => self.handle_queue_key(key),
+                OverlayKind::Confirm => self.handle_confirm_key(key),
+                OverlayKind::Rename => self.handle_rename_key(key),
+                OverlayKind::Save => self.handle_save_key(key),
             }
             return;
         }
@@ -58,22 +63,59 @@ impl App {
                 self.open_usage_overlay();
                 return;
             }
+            KeyCode::F(9) => {
+                self.open_permissions_overlay();
+                return;
+            }
+            KeyCode::F(10) => {
+                self.open_queue_overlay();
+                return;
+            }
             _ => {}
         }
         self.handle_editor_key(key);
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        if let Some(OverlayKind::Login) = self.overlay {
-            if !self.login_form.submitting
-                && let Some(field) = self.login_form.fields.get_mut(self.login_form.focus)
-            {
-                field.insert_str(text);
+        match self.overlay {
+            Some(OverlayKind::Login) => {
+                if !self.login_form.submitting
+                    && let Some(field) = self.login_form.fields.get_mut(self.login_form.focus)
+                {
+                    field.insert_str(text);
+                }
+                return;
             }
-            return;
-        }
-        if self.overlay.is_some() {
-            return;
+            Some(OverlayKind::Rename) => {
+                self.rename_editor.insert_str(&text.replace(['\r', '\n'], " "));
+                return;
+            }
+            Some(OverlayKind::Permissions) if self.permissions_editor.is_some() => {
+                if let Some(ed) = self.permissions_editor.as_mut() {
+                    ed.insert_str(&text.replace(['\r', '\n'], " "));
+                }
+                return;
+            }
+            Some(OverlayKind::Queue) if self.queue_editor.is_some() => {
+                if let Some(state) = self.queue_editor.as_mut() {
+                    state.editor.insert_str(text);
+                }
+                return;
+            }
+            Some(OverlayKind::Confirm) if self.confirm_mode == ConfirmMode::Supplement => {
+                self.confirm_editor.insert_str(text);
+                return;
+            }
+            Some(OverlayKind::Save) => {
+                if let Some(state) = self.save_state.as_mut()
+                    && state.focus == 0
+                {
+                    state.path.insert_str(&text.replace(['\r', '\n'], " "));
+                }
+                return;
+            }
+            Some(_) => return,
+            None => {}
         }
         self.editor.insert_str(text);
         self.menu_selected = 0;
@@ -83,6 +125,35 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if alt && !ctrl && !self.queue.is_empty() {
+            match key.code {
+                KeyCode::Up if shift => {
+                    self.queue_move_selected(-1);
+                    return;
+                }
+                KeyCode::Down if shift => {
+                    self.queue_move_selected(1);
+                    return;
+                }
+                KeyCode::Up => {
+                    self.queue_select_delta(-1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.queue_select_delta(1);
+                    return;
+                }
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'e') => {
+                    self.queue_open_edit_selected();
+                    return;
+                }
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => {
+                    self.queue_delete_selected();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Enter => {
                 if shift || alt {
@@ -230,8 +301,15 @@ impl App {
                 return;
             }
         }
-        if self.active_generating() {
-            self.toast(ToastLevel::Warn, "正在生成中：按 Esc 取消，或等待完成后再发送");
+        if raw.trim().is_empty() {
+            return;
+        }
+        // 模型思考/执行期间，或队列尚未清空时：新需求追加到队列尾部，按顺序自动执行。
+        if self.active_generating() || !self.queue.is_empty() {
+            let raw = self.editor.take();
+            self.push_history(&raw);
+            self.menu_selected = 0;
+            self.enqueue_request(raw.trim().to_string());
             return;
         }
         let raw = self.editor.take();
@@ -240,9 +318,14 @@ impl App {
         self.scroll = 0;
         self.think_scroll = 0;
         let text = raw.trim().to_string();
-        match &self.backend {
+        let sent = match &self.backend {
             BackendKind::Dsh => self.send_dsh(text),
             BackendKind::Strata | BackendKind::Provider(_) => self.send_openai_like(text),
+        };
+        if !sent {
+            // 发送失败（如 DSH 未登录/提供方不可用）时恢复输入，避免用户内容丢失。
+            self.editor.set_text(raw);
+            self.menu_selected = 0;
         }
     }
 
@@ -632,5 +715,317 @@ impl App {
             }
             _ => {}
         }
+    }
+    // ───────────────────────────── 权限弹层 ─────────────────────────────
+
+    pub(crate) fn handle_permissions_key(&mut self, key: KeyEvent) {
+        if self.permissions_editor.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.permissions_editor = None;
+                }
+                KeyCode::Enter => {
+                    self.save_permission_workspace_edit();
+                }
+                _ => {
+                    if let Some(ed) = self.permissions_editor.as_mut() {
+                        let _ = edit_buffer(ed, key, false);
+                    }
+                }
+            }
+            return;
+        }
+        let rows = perm::PERMISSION_ROWS;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.permissions_editor = None;
+                self.overlay = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.permissions_selected = self.permissions_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.permissions_selected = (self.permissions_selected + 1).min(rows - 1);
+            }
+            KeyCode::Home => self.permissions_selected = 0,
+            KeyCode::End => self.permissions_selected = rows - 1,
+            KeyCode::Left | KeyCode::Char('h') if self.permissions_selected <= 5 => {
+                self.adjust_permission_row(self.permissions_selected, -1);
+            }
+            KeyCode::Right | KeyCode::Char('l') if self.permissions_selected <= 5 => {
+                self.adjust_permission_row(self.permissions_selected, 1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if self.permissions_selected == 6 {
+                    self.start_permission_workspace_edit();
+                } else {
+                    self.adjust_permission_row(self.permissions_selected, 1);
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
+                    self.spawn_fetch_permission_catalog();
+                    self.spawn_refresh_dsh_sessions();
+                    self.toast(ToastLevel::Info, "正在刷新 DSH 权限目录与会话权限…");
+                } else {
+                    self.toast(ToastLevel::Info, "尚未连接在线 DSH，当前使用内置/已保存的权限预设");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ───────────────────────────── 队列弹层 ─────────────────────────────
+
+    pub(crate) fn handle_queue_key(&mut self, key: KeyEvent) {
+        if self.queue_editor.is_some() {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Esc => self.queue_cancel_edit(),
+                KeyCode::Enter if shift || alt => {
+                    if let Some(state) = self.queue_editor.as_mut() {
+                        state.editor.insert_newline();
+                    }
+                }
+                KeyCode::Enter => self.queue_save_edit(),
+                KeyCode::Up | KeyCode::Down => {}
+                _ => {
+                    if let Some(state) = self.queue_editor.as_mut() {
+                        let _ = edit_buffer(&mut state.editor, key, true);
+                    }
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.queue_editor = None;
+                self.overlay = None;
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => self.queue_move_selected(-1),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => self.queue_move_selected(1),
+            KeyCode::Up | KeyCode::Char('k') => self.queue_select_delta(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.queue_select_delta(1),
+            KeyCode::PageUp => self.queue_select_delta(-5),
+            KeyCode::PageDown => self.queue_select_delta(5),
+            KeyCode::Home => self.queue_selected = 0,
+            KeyCode::End => {
+                if !self.queue.is_empty() {
+                    self.queue_selected = self.queue.len() - 1;
+                }
+            }
+            KeyCode::Char('K') => self.queue_move_selected(-1),
+            KeyCode::Char('J') => self.queue_move_selected(1),
+            KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('E') => {
+                self.queue_start_edit_selected();
+            }
+            KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('d') | KeyCode::Char('D') => {
+                self.queue_delete_selected();
+                if self.queue.is_empty() {
+                    self.overlay = None;
+                    self.queue_editor = None;
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => self.queue_toggle_pause(),
+            KeyCode::Char('r') | KeyCode::Char('R') => self.queue_resume_now(),
+            _ => {}
+        }
+    }
+
+    // ───────────────────────────── 审批确认弹层 ─────────────────────────────
+
+    pub(crate) fn handle_confirm_key(&mut self, key: KeyEvent) {
+        if self.confirm_mode == ConfirmMode::Supplement {
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Esc => {
+                    self.confirm_mode = ConfirmMode::Menu;
+                    self.confirm_editor.clear();
+                    self.confirm_selected = 2;
+                }
+                KeyCode::Enter if shift || alt => {
+                    self.confirm_editor.insert_newline();
+                }
+                KeyCode::Enter => self.submit_approval_supplement(),
+                KeyCode::Up | KeyCode::Down => {}
+                _ => {
+                    let _ = edit_buffer(&mut self.confirm_editor, key, true);
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.resolve_front_approval(false),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.resolve_front_approval(false)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.confirm_selected = (self.confirm_selected + 2) % 3;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.confirm_selected = (self.confirm_selected + 1) % 3;
+            }
+            KeyCode::Char('1') | KeyCode::Char('y') | KeyCode::Char('Y') => self.resolve_front_approval(true),
+            KeyCode::Char('2') | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.resolve_front_approval(false)
+            }
+            KeyCode::Char('3') => {
+                self.confirm_selected = 2;
+                self.confirm_mode = ConfirmMode::Supplement;
+                self.confirm_editor = InputEditor::new(Vec::new());
+            }
+            KeyCode::Enter => match self.confirm_selected {
+                0 => self.resolve_front_approval(true),
+                1 => self.resolve_front_approval(false),
+                _ => {
+                    self.confirm_mode = ConfirmMode::Supplement;
+                    self.confirm_editor = InputEditor::new(Vec::new());
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // ───────────────────────────── 重命名弹层 ─────────────────────────────
+
+    pub(crate) fn handle_rename_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = None;
+            }
+            KeyCode::Enter => {
+                if !key.modifiers.contains(KeyModifiers::SHIFT) && !key.modifiers.contains(KeyModifiers::ALT)
+                {
+                    self.submit_rename();
+                }
+            }
+            _ => {
+                let _ = edit_buffer(&mut self.rename_editor, key, false);
+            }
+        }
+    }
+
+    // ───────────────────────────── 保存聊天记录弹层 ─────────────────────────────
+
+    pub(crate) fn handle_save_key(&mut self, key: KeyEvent) {
+        let Some(focus) = self.save_state.as_ref().map(|s| s.focus) else {
+            self.overlay = None;
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.save_state = None;
+                self.overlay = None;
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') if ctrl => self.submit_save_overlay(),
+            KeyCode::Tab | KeyCode::Down => {
+                if let Some(state) = self.save_state.as_mut() {
+                    state.focus = (state.focus + 1) % 4;
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if let Some(state) = self.save_state.as_mut() {
+                    state.focus = (state.focus + 3) % 4;
+                }
+            }
+            KeyCode::Enter => match focus {
+                1 => {
+                    if let Some(state) = self.save_state.as_mut() {
+                        state.include_reasoning = !state.include_reasoning;
+                    }
+                }
+                2 => {
+                    if let Some(state) = self.save_state.as_mut() {
+                        state.include_tools = !state.include_tools;
+                    }
+                }
+                _ => self.submit_save_overlay(),
+            },
+            KeyCode::Char(' ') if focus == 1 => {
+                if let Some(state) = self.save_state.as_mut() {
+                    state.include_reasoning = !state.include_reasoning;
+                }
+            }
+            KeyCode::Char(' ') if focus == 2 => {
+                if let Some(state) = self.save_state.as_mut() {
+                    state.include_tools = !state.include_tools;
+                }
+            }
+            _ => {
+                if focus == 0
+                    && let Some(state) = self.save_state.as_mut()
+                {
+                    let _ = edit_buffer(&mut state.path, key, false);
+                }
+            }
+        }
+    }
+}
+
+/// 输入缓冲区通用编辑（不处理 Enter/Esc 与上下选择等弹层语义）。
+fn edit_buffer(editor: &mut InputEditor, key: KeyEvent, allow_newline: bool) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char('j') if ctrl && allow_newline => {
+            editor.insert_newline();
+            true
+        }
+        KeyCode::Char('a') if ctrl => {
+            editor.home();
+            true
+        }
+        KeyCode::Char('e') if ctrl => {
+            editor.end();
+            true
+        }
+        KeyCode::Char('u') if ctrl => {
+            editor.kill_to_start();
+            true
+        }
+        KeyCode::Char('k') if ctrl => {
+            editor.kill_to_end();
+            true
+        }
+        KeyCode::Char('w') if ctrl => {
+            editor.delete_word_back();
+            true
+        }
+        KeyCode::Char('h') if ctrl => {
+            editor.backspace();
+            true
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            editor.insert_char(c);
+            true
+        }
+        KeyCode::Backspace => {
+            editor.backspace();
+            true
+        }
+        KeyCode::Delete => {
+            editor.delete();
+            true
+        }
+        KeyCode::Left => {
+            editor.move_left();
+            true
+        }
+        KeyCode::Right => {
+            editor.move_right();
+            true
+        }
+        KeyCode::Home => {
+            editor.home();
+            true
+        }
+        KeyCode::End => {
+            editor.end();
+            true
+        }
+        _ => false,
     }
 }

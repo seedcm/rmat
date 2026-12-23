@@ -1,124 +1,164 @@
-# MT (AI-TUI) 架构说明（v0.2）
+# MT (AI-TUI) 架构说明（v0.3）
 
 ## 1. 设计目标
 
 - **本地优先**：默认后端是本地 Strata；只有主动登录 DSH、切换到在线模型提供方或显式配置远程提供方后才会访问远端。
 - **控制面而非重复造轮子**：MT 不内嵌推理引擎或模型权重；驱动本机 Strata，并把任何 OpenAI 兼容服务（在线或本地）视为可插拔提供方。
 - **资源自适应**：启动时探测硬件并按显存档位推荐模型参数，写入配置；用户可随时手动覆盖。
-- **可回看**：所有后端的会话在本地持久化（DSH 会话额外保留远端来源），带预览的历史浏览器随时可查看。
-- **单二进制 TUI**：Rust 2024，`ratatui` + `crossterm` 渲染，`tokio` 驱动异步请求、子进程与轮询。
+- **权限可控**：为在线 DSH 会话设定权限预设、审批策略、工具类别与工作区范围；权限预设通过主机 `/permission` 强制应用，审批请求在 MT 内弹出确认菜单。
+- **可排队、可回看、可带走**：模型运行中可继续提交需求，按编号排队并自动续跑；历史会话与 DSH 缓存可预览、离线查看；当前会话可重命名并可导出到用户指定路径；侧栏实时展示本机硬件占用。
 
 ## 2. 模块一览
 
 ```
 src/
-├── main.rs        入口：clap 解析 → cli::run
+├── main.rs        入口：SIGPIPE 处理、clap 解析 → cli::run
 ├── cli.rs         TUI 启动与 doctor / login / ask 子命令
 ├── tui.rs         终端初始化、EventStream + mpsc + tick 循环、清理
-├── app.rs         状态结构、构造、硬件/参数、提供方、Strata、会话、DSH、历史、模型选择器、命令
+├── app.rs         App 状态、构造、硬件/参数、提供方、Strata、DSH、历史、命令入口
 ├── app/
-│   ├── keys.rs    所有键位处理与 9 个弹层的交互
-│   └── events.rs  AppEvent 处理（后台任务回传的结果）
-├── hardware.rs    CPU/内存/nvidia-smi 探测、参数推荐、显存回退、token 估算
-├── providers.rs   OpenAI 兼容提供方探测、自动发现、模型合并、余额查询与解析
-├── config.rs      配置、路径、DshAccount、BackendKind（strata/dsh/provider:<id>）、ModelParams、ProviderConfig
+│   ├── keys.rs    所有键位处理、输入编辑与 14 个弹层交互
+│   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名）
+│   ├── queue.rs   排队、自动续跑、编辑/排序/删除、DSH 审批弹窗与回传
+│   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
+│   └── session_ops.rs  重命名当前会话与导出聊天记录
+├── permissions.rs 工具类别分类、权限预设展示与范围判断
+├── dsh_stream.rs  $events WebSocket 客户端、mux 帧与 waterfall 解析
+├── sysmon.rs      CPU/GPU/显存/内存/磁盘实时采样
+├── export.rs      Markdown / JSON / TXT 导出、路径与权限处理
+├── hardware.rs    CPU/内存/nvidia-smi 探测、参数推荐、显存回退
+├── providers.rs   OpenAI 兼容提供方探测、自动发现、模型合并、余额查询
+├── config.rs      配置、路径、DshAccount、BackendKind、ModelParams、ProviderConfig、PermissionsConfig
 ├── theme.rs       aurora / ember / mono 三套配色
 ├── model.rs       Message / MessageStats / TokenTotals、DSH 事件→消息、上下文预算裁剪
-├── session.rs     会话持久化（backend 标记、DSH 缓存 remote_id）、输入历史
+├── session.rs     会话持久化（backend 标记、DSH 缓存）、输入历史
 ├── strata.rs      Strata CLI 发现、/v1 探测、runtime start/stop/restart/verify
 ├── openai.rs      OpenAI 兼容流式客户端：SSE 解析、请求参数构造、stream_options 重试
-├── dsh.rs         DSH /connect 握手、RPC 信封、session/* 与 account/*、轮询与用量解析
+├── dsh.rs         DSH /connect 握手、RPC 信封、session/*、commands/execute、permissionPresets/*、account/*
 ├── input.rs       多行 Unicode 安全输入编辑器
 ├── util.rs        折行、截断、标题清理、金额与 token 格式
 └── ui/
-    ├── mod.rs     主布局：侧栏、头部、左右分栏对话区、输入区、状态栏、命令菜单
-    └── overlays.rs 帮助/登录/Strata/历史/模型/DSH/参数/用量余额/后端提供方
+    ├── mod.rs     主布局：侧栏（含实时监控）、头部、左右分栏对话区、排队固定区、输入区、状态栏、命令菜单
+    └── overlays.rs 帮助/登录/Strata/历史/模型/DSH/参数/权限/队列/审批/重命名/保存/用量余额/后端提供方
 ```
 
 ## 3. 后端模型
 
-`BackendKind` 有三类：
-
-- `Strata`：内置本地 Strata，使用 `local_session` 作为会话。
-- `Dsh`：内置在线 DSH，使用 `dsh_messages` 并在本地缓存 `LocalStore` 中同步一份。
-- `Provider(id)`：自定义 OpenAI 兼容提供方（在线或本地），与 Strata 一样复用 `local_session`，但按 `provider:<id>` 隔离会话文件（`Session.backend`）。
-
-切换非 DSH 后端时：保存当前会话 → 若内存会话已属于目标后端则沿用（例如从 DSH 切回）→ 否则从存储加载该后端最近的会话或新建；`local_generating` 期间禁止切换以避免丢失进行中的流。
+`BackendKind` 有三类：`Strata`（内置本地 Strata）、`Dsh`（内置在线 DSH）、`Provider(id)`（自定义 OpenAI 兼容在线/本地提供方）。Strata 与 Provider 共享 `local_session` 并按 `Session.backend` 隔离；DSH 使用 `dsh_messages` 并同步到本地缓存。切换后端在请求或队列未完成时被阻止（`block_if_pipeline_busy`）。
 
 ## 4. 运行时与事件循环
 
-- `tui.rs` 用 `tokio::select!` 同时等待键盘/粘贴（`EventStream`）、`AppEvent` 与 120ms tick；每轮最多绘制一次。
-- 所有 I/O 在后台任务中执行，通过 `AppEvent` 回到状态机。
-- 序号防陈旧：本地流 `local_seq`、DSH 连接 `dsh_connect_seq`、DSH 回合 `dsh_turn_seq`、DSH 会话载入按 `session_id`；账号余额查询亦携带连接序号。
-- 取消：`Esc`/`Ctrl+C` 直接 `abort()` 任务；DSH 取消额外调用 `session/cancel` 并重新载入会话。
+- `tui.rs` 用 `tokio::select!` 同时等待键盘/粘贴（`EventStream`）、`AppEvent` 与 120ms tick。
+- 后台任务：
+  - 本地流式请求、DSH 连接/回合、DSH 账号余额、提供方探测/余额、Strata 探测/操作；
+  - 实时系统监控循环（`sysmon::spawn_monitor` → 转发为 `AppEvent::HardwareUsage`），约 1 秒一次；
+  - DSH 审批事件流循环（`dsh_stream::run_event_stream` → `DshForwardFrame` → `AppEvent::DshForward`），断线 3 秒重连；
+  - 导出任务（成功/失败通过 `AppEvent::Exported` 回报）。
+- 序号防陈旧：本地流 `local_seq`、DSH 连接 `dsh_connect_seq`、DSH 回合 `dsh_turn_seq`、会话载入按 `session_id`、账号/权限/审批按连接序号或事件流 ready 的 `clientId`。
+- `shutdown` 中止本地流、DSH 回合、监控、事件流任务并保存会话/输入历史。
 
 ## 5. 关键数据流
 
-### 5.1 硬件与参数
+### 5.1 硬件与模型参数（v0.2）
 
-- 启动：`spawn_hardware_detect` → `hardware::detect()`（`/proc/meminfo`、`/proc/cpuinfo`、`nvidia-smi`）→ `HardwareDetected`。
-- 若 `[params].auto = true`：`apply_hardware_info` 调用 `recommended_params` 并写回配置，toast 提示推荐依据。
-- 若 Strata `/v1/status` 提供 GPU 信息而本地 `nvidia-smi` 没探测到，`merge_strata_gpu_if_needed` 合并后重新推荐（仅一次）。
-- `F7` 修改任意项会设置 `auto = false` 并持久化；`A` 重新推荐并恢复自动模式。
-- 发送请求时：`OpenAiEndpoint.params` 由 `ModelParams` 生成。`RequestParams` 对 Strata 携带 temperature/top_p/top_k/max_tokens/reasoning_effort/reasoning_budget_tokens；对通用提供方仅 temperature/top_p/max_tokens。`history_to_turns_budget` 以 `上下文预算 − max_tokens` 为 prompt 历史预算保留最近消息。
+- 启动：`spawn_hardware_detect` → `hardware::detect()` → `HardwareDetected`；`[params].auto = true` 时应用 `recommended_params` 并写回配置；Strata GPU 信息回退合并。
+- `F7` 修改任意项设置 `auto = false`；`A` 重新推荐。
+- 请求参数：`RequestParams` 对 Strata 发送 temperature/top_p/top_k/max_tokens/reasoning_effort/reasoning_budget_tokens；对通用提供方只发送 temperature/top_p/max_tokens。历史由 `history_to_turns_budget` 按上下文预算裁剪。
 
-### 5.2 OpenAI 兼容对话（Strata 与提供方）
+### 5.2 OpenAI 兼容对话
 
-1. `send_openai_like` 根据当前后端构造 `OpenAiEndpoint`（label、flavor、params、base_url、api_key、model）。
-2. 追加用户消息与 pending 助手消息并保存会话；后台任务调用 `openai::stream_chat`。
-3. `stream_chat` 构造请求体：`build_request_body` 写入参数；通用提供方遇 400/422 且错误体提及 `stream_options` 时去掉该字段重试一次。
-4. `SseParser` 按字节换行切分（UTF-8 跨分片安全），`ChatCollector` 汇总 content/reasoning/usage；`LocalStream/LocalDone` 更新消息统计并保存。
-5. 错误被映射为中文可行动提示（401/403、402/余额不足、404、上下文超限、连接失败）。
+同 v0.2：构造 `OpenAiEndpoint` → 流式 `stream_chat`（通用提供方遇 `stream_options` 拒绝重试一次）→ `LocalStream/LocalDone` 更新消息与统计；错误映射为可行动中文提示。
 
 ### 5.3 提供方发现与余额
 
-- `providers::discover_all`：先校验 `[[providers]]` 配置（id 合法、URL 合法、enabled），再加入 `DEEPSEEK_API_KEY` 对应的 DeepSeek 官方候选与四个本机预设（Ollama 11434、LM Studio 1234、vLLM 8000、llama.cpp 8080）；与 Strata 或已配置提供方相同的地址会被排除。并发探测 `GET {base}/models`（3s 超时）。
-- 自动发现的本机服务仅在可达时加入；环境变量 DeepSeek 即使报错也保留以便排查；已配置提供方总是显示，错误原因写入 `ProviderState.error`。
-- 余额：`fetch_balance` 对本地提供方直接返回 Unsupported；对在线提供方使用 `balance_url` 或 DeepSeek 自动 `/user/balance`；解析 DeepSeek `balance_infos` 或简化 JSON；结果通过 `ProviderBalance` 事件写回 `provider_balances`。
-- `F2` 根据 `backend_entries` 展示 Strata、DSH 与所有提供方；`R` 触发 Strata 探测与提供方重新发现。
+同 v0.2：配置 + 环境变量 DeepSeek + 本地预设（Ollama 11434 / LM Studio 1234 / vLLM 8000 / llama.cpp 8080）并发探测；余额由 `balance_url` 或 DeepSeek `/user/balance`；`F8` 汇总会话/缓存/远端 token 与账号钱包。
 
-### 5.4 历史聊天记录与 DSH 缓存
+### 5.4 权限控制
 
-- `Session.backend` 记录所属后端；旧数据缺省为 strata。`SessionStore::list_sessions` 读出全部带对话的会话。
-- DSH：`Session::dsh_cache` 以远端 `sessionId` 为本地文件 id 保存标题、模型、消息；在 `DshLoaded`、每次 `DshTurnUpdate`、`DshTurnFinished`、`DshCancelDone`、`DshSessionsRefreshed` 时更新缓存。
-- `F3`：`rebuild_history_entries` 合并本地缓存与远端 DSH 列表（在线时）：远端存在且已缓存的取远端标题/时间并保留本地预览；未缓存的标记 `remote_only`；本地有缓存但远端不存在（或离线）的标注「仅本地缓存/离线可查看」。
-- 打开：Strata/提供方走 `switch_backend_internal` + `load_local_session`；DSH 已连接走远端载入，未连接但已缓存则直接载入 `dsh_messages` 为离线只读视图（保持 `dsh_active_session`，重新登录时自动从远端刷新）。
-- 右侧预览由 `build_preview_lines` 生成（角色、正文、工具摘要、思考摘要、token 统计），`PgUp/PgDn` 滚动，选中变化时重置。
+- 配置：`[permissions]` 映射为 `PermissionsConfig`：dsh_preset、workspace、approval（ask/auto_allow/auto_deny）、allow_write/exec/network/other；`Config::load` 调用 `normalize()` 规整。
+- 权限目录：DSH 连接时 `DshClient::permission_catalog()` 调用 `permissionPresets/catalog`，解析为 `DshPermissionCatalog`；失败使用内置 read-only/workspace-write/danger-full-access 回退。会话当前权限从 `session/list` 的 `projections.values.permissions.currentValue` 解析到 `DshSessionSummary.permission`。
+- 应用：`set_permission_preset` 调用 `commands/execute` 执行 `/permission <preset>`。
+  - 在 F9 中切换预设：立即应用到当前 DSH 会话（有会话且已连接），成功后刷新会话列表；无会话/离线只保存配置并提示新会话生效。
+  - `send_dsh`：新会话在创建并选模型后应用预设；已有会话若摘要权限与配置不一致则先应用；应用失败发送 `DshTurnFinished` 错误并中止本次执行（事件处理会把队列暂停）。工作区优先取 `permissions.workspace`，否则 `dsh.default_cwd`。
+  - CLI `mt ask --backend dsh` 同样应用工作区与预设。
+- 工具类别：`permissions::classify_tool` 按名称启发式归为 Read / Write / Exec / Network / Other；`category_allowed` 检查开关（Read 恒允许）。`F9` 行 0 预设、行 1 审批策略、行 2–5 类别开关、行 6 工作区（Enter 编辑）。
+- 说明：本地 Strata/自定义提供方为纯对话，不执行工具；权限配置保存在全局供 DSH 使用，界面明确提示。
 
-### 5.5 用量与余额
+### 5.5 需求队列与自动续跑
 
-- `session_token_totals`：DSH 优先取当前会话的远端累计 tokenUsage；否则对当前消息的 `MessageStats` 求和。
-- `MessageStats` 扩展 cache_read/cache_write；`stats_from_dsh_usage` 把 DSH 互斥计数（input/output/cacheRead/cacheWrite/total）映射为 prompt（含缓存）/completion/total/cache 字段；`TokenTotals` 提供合计与缓存命中率。
-- `F8` 打开时触发：`Dsh` → `spawn_dsh_account_refresh`（`DshClient::account_info`：getState → getProfile → getBalance）；`Provider(online)` → `refresh_provider_balance`；`R` 重新触发。
-- DSH 账号客户端元数据 `{version, locale, timezoneOffsetSeconds}` 随 getProfile/getBalance 发送。
+- 状态：`queue: Vec<QueueItem>`（id、text、backend、created_at）、`queue_selected`、`queue_paused`、`queue_editor`、`current_request_text`。
+- 提交（`handle_enter`）：当 `active_generating() || !queue.is_empty()` 时调用 `enqueue_request`，否则直接发送。发送函数返回 `bool`，失败时恢复输入框内容，避免丢失。
+- 调度（`queue.rs`）：
+  - `enqueue_request` 追加到队尾；若空闲且未暂停则立即 `dispatch_next_queued`。
+  - `dispatch_next_queued` 检查暂停/正在生成/后端一致/DSH 已连接且未载入/提供方存在；失败时保留队首并暂停队列；成功则弹出队首、记录 `current_request_text`、调用 `send_dsh` 或 `send_openai_like`；若同步失败则把项放回队首并暂停。
+  - `on_request_finished` 在 `LocalDone` 与 `DshTurnFinished` 末尾调用，清除当前请求并在未暂停时自动派发下一条；DSH 权限预设失败会先暂停队列。
+  - `cancel_local/cancel_dsh` 手动取消时调用 `pause_queue_for_cancel`，暂停后续请求；F10 的 P/R 恢复。
+  - `block_if_pipeline_busy` 阻止切换后端、新建/打开/清空历史会话与退出 DSH 登录，保证队列后端上下文一致。
+- 管理：固定区（UI 最多 4 行，随选择滚动）编号显示；主界面 `Alt+↑/↓` 选择、`Alt+Shift+↑/↓` 排序、`Alt+E` 编辑、`Alt+D` 删除；F10 弹层支持查看全文、编辑（InputEditor 多行）、排序、删除、暂停/恢复、立即执行。队列仅保存于内存。
 
-### 5.6 Strata 控制面（与 v0.1 相同）
+### 5.6 DSH 审批确认（$events 事件流）
 
-`discover`（version → profile list --json → runtime start --plan --json）→ 确定有效地址 → `probe`（models + status）。操作映射到 `strata runtime start/stop/restart/verify --json`。运行时由 Strata 托管，MT 退出不停止。
+1. 连接：DSH 连接成功（`DshConnected`）后 `spawn_dsh_event_stream` 启动后台任务；`dsh_stream::pump_once` 通过独立 `/connect?token=…&interactions=answer`（`fresh_cookie`）获取只属于事件流的 Cookie 与 API Peer，再带该 Cookie（及可选 Basic Auth）连接 `ws(s)://{base}/api/remote.mux`。
+2. 打开逻辑流：发送 `{"type":"open","streamId":…,"endpoint":"$events","payload":{"args":{}}}`；收到 mux `item` 帧后解析 `value`：
+   - `{"type":"ready","clientId":…}` → `DshForwardFrame::Ready{client_id, cookie}`；App 保存 `dsh_forward_client_id` / `dsh_forward_cookie`。
+   - `{"type":"waterfall","event":"approval/request","eventId","agentId","request"}` → 解析为审批请求。
+   - `{"type":"cancel","eventId"}` → 移除对应待确认项。
+3. 处理：`handle_approval_event` 提取 toolName/callId/reason/displayReason，`classify_tool` 分类。
+   - 类别禁止 → 立即回传 rejected 并提示；
+   - approval=auto_allow/auto_deny → 自动回传 allowed-once/rejected；
+   - approval=ask → 入队 `approval_queue`（VecDeque），弹出 `OverlayKind::Confirm`，支持确认/拒绝/补充要求后重试；多条待确认依次显示。
+4. 回传：`DshClient::resolve_forwarded_event` 使用**事件流 Peer 的 Cookie** 经 `rpc_with_cookie("$events/result")` 发送 `{"clientId","eventId","outcome"}`（主机要求结果必须来自事件流同一 Peer；沿用主 RPC Cookie 会得到 `gateway/interactions-forbidden`）。补充要求：拒绝当前操作，把「原请求 + 【补充要求】…」插入队列最前，当前回合结束时由队列自动重试。
+5. 异常：事件流断开/重连失败发送 `Disconnected`；App 清理待确认弹窗与 Cookie，3 秒后重连；未知 waterfall（如 ask_user_question）由 MT 回传 `next` 委托其它 answerer，不阻塞主机。
 
-## 6. 渲染：左右分栏
+### 5.7 系统监控
 
-- 根布局：侧栏（宽度 ≥112 且高度 ≥24，可 Ctrl+B 切换）+ 主区（头部 3 行、对话区弹性、输入框动态 1–6 行、状态栏 1 行）。
-- 对话区：空会话绘制欢迎页（含提供方、硬件与参数、快捷提示）。有消息且内容宽度 ≥78 时左右分栏：
-  - 左栏宽度 = 60%（最小 46，右栏至少 30），标题「执行过程与结果」，边框 accent，使用 `TranscriptMode::ProcessOnly`：跳过 reasoning 块，只绘制用户/系统、助手模型与统计、工具调用、正文与错误。
-  - 右栏标题「思考过程」，边框 purple，使用 `TranscriptMode::ThinkingOnly`：只为带 reasoning 的助手消息生成块（徽标、模型、时间、思考中动画、斜体正文），`Ctrl+O` 隐藏时显示占位说明。
-  - 两栏各自按距底部行数保存滚动（`scroll` / `think_scroll`），渲染时独立裁剪；`PgUp/PgDn` 控制左栏，`Ctrl+PgUp/PgDn` 控制右栏。
-  - 窄屏退化为 `TranscriptMode::Combined` 单栏（含 reasoning 块）。
-- Markdown 子集：标题、列表、引用、分隔线、围栏代码块、行内加粗与代码。
-- 输入框：高度由 `layout_input` 折行决定；仅无弹层时显示输入光标；登录弹层自行定位光标。
-- 弹层：统一居中圆角边框 + Clear，高度随内容收缩（历史/模型/后端/用量）或固定适屏（帮助/登录/DSH/Strata/参数），底部固定按键提示。
+- `sysmon::spawn_monitor` 每秒采样并发送 `SystemMetrics`：
+  - CPU：读取 `/proc/stat` 首行与上次差分计算使用率；
+  - 内存：`/proc/meminfo`（MemAvailable 优先）；
+  - 磁盘：Unix `statvfs`（主目录所在文件系统，label 为 `~` 或 `/`）；
+  - GPU：异步 `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`（1.5s 超时，解析 name/利用率/显存/温度）。
+- `ui/mod.rs` 侧栏 Logo 下方绘制监控条（标签 + 方块进度条 + 数值，阈值变色）；高度 <40 时 Logo 收缩为单行，监控区保留；窗口宽度/高度不足时侧栏隐藏（Ctrl+B 可切换）。
+
+### 5.8 重命名与聊天导出
+
+- 重命名（`app/session_ops.rs`）：`/rename [名称]` 直接调用 `rename_with_title` 或 `/rename` 打开 `OverlayKind::Rename`；本地会话更新 `Session.title` 并保存；DSH 在线调用 `session/rename`（事件 `DshRenameDone` 处理成功/回滚），离线只改缓存并提示。
+- 导出（`/save [路径]` 或 `OverlayKind::Save`）：`export::resolve_export_path` 解析 ~/相对/绝对/目录/无扩展名路径；`export_chat_to_path` 按扩展名渲染 Markdown/JSON/纯文本并以 0600 原子写入；DSH 在线时任务先 `load_session(sid, 200)` 再导出，失败回退缓存；`Exported` 事件提示实际路径。
+- 保存弹层字段：可编辑路径（InputEditor）、包含思考过程/工具调用摘要开关、保存按钮；支持粘贴、Ctrl+U、Ctrl+S。
+
+### 5.9 历史聊天记录与 DSH 缓存
+
+- 同 v0.2：`Session.backend` 区分后端；DSH 缓存以远端 session id 为本地 id；`F3` 合并本地与远端列表（在线），支持预览、打开、新建、刷新；离线可打开缓存；DSH 载入 40 条/导出 200 条消息。
+
+### 5.10 用量与余额
+
+- 同 v0.2：`session_token_totals`/`dsh_remote_token_totals`/`cached_backend_token_totals`；`F8` 触发 DSH `account/*` 与提供方余额刷新；金额最多 4 位小数；token 使用 k/M/B。
+
+### 5.11 Strata 控制面
+
+- 同 v0.2：`discover`、`probe`、`runtime start/stop/restart/verify`；运行时由 Strata 托管。
+
+## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
+
+- 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。主区垂直约束依次为：头部 3 行、对话区（Min 3）、排队固定区（仅队列非空：min(队列长度,4)+2 行）、输入框（1–6 行 + 边框）、状态栏 1 行。命令菜单向上覆盖于输入框上方。
+- 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 60% 执行过程与结果、右思考过程），各自独立滚动（`scroll` / `think_scroll`）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
+- 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、状态和快捷键提示；行内容为选中标记 + 编号 + 摘要文本，选中行反色。
+- 弹层共 14 个：帮助、登录、Strata、历史、模型、DSH、参数、权限、队列、审批确认、重命名、保存、用量余额、后端提供方。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
+- 系统监控侧栏与欢迎页信息（硬件/参数/权限/队列/导出提示）均实时读取 App 状态。
 
 ## 7. 持久化
 
 | 路径 | 内容 | 权限 |
 | --- | --- | --- |
-| `~/.config/mt/config.toml` | 配置（含 [params]、[[providers]]） | 0600 原子写 |
+| `~/.config/mt/config.toml` | 配置（含 [params]、[permissions]、[[providers]]） | 0600 原子写 |
 | `~/.config/mt/dsh_account.toml` | DSH 地址、用户名、密码、令牌 | 0600 原子写 |
 | `~/.local/share/mt/sessions/<id>.json` | 所有后端会话（DSH 缓存用远端 id） | 0600 |
 | `~/.local/share/mt/input_history.json` | 最近 200 条输入 | 0600 |
+| 用户指定导出路径（默认 `~/mt-exports/`） | Markdown / JSON / TXT 聊天记录 | 0600 原子写，父目录自动创建 |
+
+队列与待确认审批/事件流 Cookie 仅保存在内存，不写入磁盘。
 
 ## 8. 测试策略
 
-- 单元测试 58 个：工具函数（折行/截断/标题/金额/token 格式）、输入编辑器、配置序列化与 BackendKind 解析、凭据与提供方 key 脱敏、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/默认模型回退、提供方探测与余额解析、TokenTotals、上下文预算裁剪、App 参数调整/提供方会话隔离/历史条目/命令菜单等。
-- 集成测试 7 个（进程内 HTTP Mock）：本地流式与参数透传 + 探测 + 鉴权提示；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询/cancel；DSH 账号资料与钱包；提供方探测与余额（成功/坏 key/无 key/本地）；stream_options 自动重试；假 strata CLI 控制面。
-- 实时联调：Strata mock 引擎、demo-mock.py、本机 dsh web（模型指向 Mock）与 tmux 抓屏，覆盖登录、DSH 对话、分栏、用量余额、历史缓存/离线查看、参数面板、F2 选择器与自定义 online/local 提供方。
+- **75 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
+- **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

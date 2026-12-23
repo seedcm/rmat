@@ -112,7 +112,9 @@ MT 校验 `type`、`rpcId` 与 `result.ok`，并将 `error.code/message` 包装�
 | `session/state` | `{ "request": { "sessionId" } }` | cursor、active、running、queue[]、pendingInput[] |
 | `session/events` | `{ "request": { "address": { "kind": "session", "sessionId" }, "maxMessages": N } }` | cursor、records[]（每项形如 {"type":"event","event":{...}}） |
 | `session/cancel` | `{ "request": { "sessionId" } }` | accepted: true |
-| `session/rename` | `{ "request": { "sessionId", "title" } }` | title、seq（客户端 API 已实现，TUI 暂未使用） |
+| `session/rename` | `{ "request": { "sessionId", "title" } }` | title、seq（用于 `/rename` 重命名会话） |
+| `permissionPresets/catalog` | `{}` | options[]、defaultOptions[]（每项 value/name/description）、defaultPreset |
+| `commands/execute` | `{"agentId": "<sessionId>", "line": "/permission <preset>", "submittedAttachments": []}` | commandId、result（kind=success/failed、text） |
 | `account/getState` | `{}` | status（`credential-stored` / `signed-out`）、links.usageUrl、links.topUpUrl |
 | `account/getProfile` | `{ "client": AccountClientMetadata }` | null，或 `{status:"ready", value:{id, name, contact, avatarUrl}}` / `{status:"failed"}` |
 | `account/getBalance` | `{ "client": AccountClientMetadata }` | null，或 `{status:"ready", value:[钱包], bonusWallets:[钱包]}` / `{status:"failed"}`；钱包为 `{currency, balance}` |
@@ -121,10 +123,12 @@ MT 校验 `type`、`rpcId` 与 `result.ok`，并将 `error.code/message` 包装�
 
 `session/list` 的 `projections.values.tokenUsage` 给出会话累计用量（`uncachedInputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`），MT 将其解析到 `DshSessionSummary.token_usage`，用于头部 Σ token、F3 历史详情与 F8 用量面板。
 
+`session/list` 的 `projections.values.permissions.currentValue` 给出当前会话的权限预设（例如 `read-only` / `workspace-write` / `danger-full-access` / 主机自定义预设 / `custom`），MT 将其解析到 `DshSessionSummary.permission` 用于权限面板展示与发送前比较。
+
 `AccountClientMetadata` 形如：
 
 ```json
-{ "version": "0.2.0", "locale": "zh-CN", "timezoneOffsetSeconds": 28800 }
+{ "version": "0.3.0", "locale": "zh-CN", "timezoneOffsetSeconds": 28800 }
 ```
 
 `version` 为 MT 版本，`locale` 固定 `zh-CN`，`timezoneOffsetSeconds` 取本机时区偏移。`getBalance` 返回的余额是十进制字符串（可能带很多位小数），MT 展示时最多保留 4 位并去掉末尾 0。
@@ -155,7 +159,7 @@ MT 只读取以下事件类型，其余（system/message、system-reminder、too
    - 超过 `wait_timeout_secs`（默认 900s）返回超时错误；UI 中可按 Esc 取消。
 4. 取消时 MT 中止本地轮询，调用 `session/cancel`，随后拉取最新 `state` 与 `events` 更新界面。
 
-**为什么不用 WebSocket**：DSH 的令牌级增量流（`session/follow`、`observeEvent` 等）走 `/api/remote.mux` WebSocket 多路复用协议。MT 采用纯 HTTP 轮询，实现更简单、对代理更友好，代价是回合中的步骤级更新（每个 `assistant/message` / 工具步骤提交后）而非逐 token 实时显示。回合完成后最终文本与工具调用记录是完整的。
+**为什么回合更新仍用 HTTP 轮询**：DSH 的令牌级增量流（`session/follow`、`observeEvent` 等）走 `/api/remote.mux` WebSocket 多路复用协议。MT 只在审批事件（`$events`）上使用 WebSocket，回合更新仍采用纯 HTTP 轮询，实现更简单、对代理更友好，代价是步骤级更新（每个 `assistant/message` / 工具步骤提交后）而非逐 token 实时显示。回合完成后最终文本与工具调用记录是完整的。
 
 ## 7. Token 用量与账号余额
 
@@ -183,15 +187,51 @@ F8 打开（或 DSH 面板按 `U`、DSH 连接后按 `R` 刷新）时，MT 依�
 
 注意：余额属于**在线 DSH 主机所登录的 DeepSeek 账号**，不是 MT 的 DSH 登录用户名/令牌所对应的余额。若 DSH 只配置了 DeepSeek API key 而没有浏览器账号登录，`getState` 会显示未登录，钱包余额不可读；此时如需在 MT 中直接按 API key 查余额，可把该 API key 配置为一个在线模型提供方（DeepSeek 官方地址自动使用 `/user/balance`）。
 
-## 8. 交互式卡片（当前限制）
+## 8. 权限预设与审批事件流（`$events`）
 
-当 DSH 需要工具审批、问卷或其他交互式输入时，`state.pendingInput` 会出现非空值（如 `approval`、`question`）。MT 会：
+### 8.1 权限预设
 
-- 在状态栏与对话中以警告提示“请在 DSH Web 中处理，或按 Esc 取消本次回合”；
-- 继续轮询等待外部处理；
-- 允许 Esc 调用 `session/cancel`。
+1. 读取目录：`POST /api/permissionPresets/catalog`，`args: {}` → `options[]`、`defaultOptions[]`、`defaultPreset`。默认部署通常提供 `read-only`、`workspace-write`、`danger-full-access`（可能还注册 `auto`）。MT 按已知名称显示中文别名（只读 / 工作区可写 / 完全访问 / 自动审查），其它预设显示原始名称。
+2. 切换会话权限：`POST /api/commands/execute`，`args: {"agentId": "<sessionId>", "line": "/permission <preset>", "submittedAttachments": []}`。成功响应形如 `{"commandId":"cmd-…","result":{"kind":"success","text":"preset read-only"}}`；随后 `session/list` 的 `projections.values.permissions.currentValue` 更新为新预设。
+3. MT 在以下时机应用预设：用户于 F9 切换预设且当前存在 DSH 会话；创建新 DSH 会话后；每次发送 prompt 前若会话当前权限与配置不一致。工作区范围（`[permissions].workspace`）作为 `session/create` 的 `cwd` 传入（留空则不传，使用服务端默认）。预设应用失败会中止本次执行并把 MT 队列暂停，避免在错误权限下运行。
 
-MT 目前不直接回答审批/问卷卡片，因为这些交互通过另外的 Remote 事件通道与 Web UI 完成。
+### 8.2 `$events` 事件流
+
+DSH 把需要浏览器/客户端回答的 Host waterfall（包括 `approval/request`、`user-questions/request`）通过网关内部 endpoint `$events` 转发给客户端。协议要点：
+
+1. **独立握手**：`GET {base}/connect?token=<API 令牌>&interactions=answer`（禁用自动重定向），保存返回的 Cookie。该 Cookie 对应的 API Peer 必须拥有 `interactions=answer`。MT 把事件流与普通 RPC 分成两个 API Peer：普通 RPC 使用主 Cookie，事件流使用独立 `/connect` 握手得到的 Cookie。
+2. **WebSocket 连接**：`wss://{host}{prefix}/api/remote.mux`（或 `ws://`），携带事件流 Cookie（反向代理 Basic Auth 时附带 `Authorization: Basic …`）。
+3. **打开逻辑流**：发送文本帧：
+   ```json
+   {"type":"open","streamId":"<uuid>","endpoint":"$events","payload":{"args":{}}}
+   ```
+4. **服务端 mux 帧**：
+   - `{"type":"item","streamId":"<uuid>","value": <item>}`
+   - `{"type":"error","streamId":"<uuid>","error":{"message":"…"}}`
+   - `{"type":"end","streamId":"<uuid>"}`
+   其它 `streamId` 的帧忽略；服务端 Ping 控制帧以 Pong 回应。
+5. **`$events` item 类型**：
+   - `{"type":"ready","clientId":"<RemoteEventClientId>","host":{"home":"/home/…"}}` — 首个 item，后续回传结果必须携带该 `clientId`；MT 同时保留该连接 Cookie 用于回传。
+   - `{"type":"waterfall","event":"approval/request","eventId":"<RemoteEventId>","agentId":"<sessionId>","request":{…}}` — 审批请求；`request` 含 `toolName`、可选 `callId`、`reason`、`displayReason`（多语言）等。
+   - `{"type":"cancel","eventId":"<RemoteEventId>"}` — Host 取消该待处理请求，MT 移除对应弹窗项。
+   - `{"type":"emit",…}` — 普通转发事件，MT 忽略（可用作其它监听）。
+6. 连接断开后 MT 清理待确认项并每 3 秒用新的 `/connect` Cookie 重连；收到 `ready` 后恢复审批处理。
+
+### 8.3 回传审批结果
+
+- 通过普通 Connection RPC 调用 `POST /api/$events/result`，`args` 即一个 `RemoteEventResult`：
+  ```json
+  {
+    "clientId": "<ready.clientId>",
+    "eventId": "<waterfall.eventId>",
+    "outcome": { "kind": "result", "value": "allowed-once" }
+  }
+  ```
+  `outcome.kind` 可为 `result`（`value` 为审批结果）、`next`（委托链上下一个 answerer）、`rejected`（带 `error` 字段，客户端监听器抛错时使用）。
+- **同一 Peer 限制**：网关要求 `$events/result` 的 HTTP Peer 与打开 `$events` 的 Peer 完全相同（相同的认证 Cookie / API Peer），否则返回 `gateway/interactions-forbidden`。MT 用事件流握手得到的独立 Cookie 发送该 RPC，而不是普通 RPC 的主 Cookie。
+- 审批结果值：`allowed-once`（允许本次操作）、`rejected`（拒绝）、`cancelled`、`unavailable`。MT 的确认菜单回传 `allowed-once` 或 `rejected`；未知 waterfall（例如 `user-questions/request`）回传 `{"kind":"next"}` 让其它已连接 answerer（DSH Web）处理，避免阻塞主机。
+- 待审批期间 `session/state` 的 `pendingInput` 包含 `approval`；即使用户在 DSH Web 或其他客户端先做出了决定，Host 也会通过 `cancel` 帧撤销本客户端待确认项。MT 的审批弹窗支持：确认（允许本次）、拒绝、补充要求后重试（拒绝当前操作 + 把「原请求 + 【补充要求】」插入队列最前，当前回合结束后自动重试）。自动批准/自动拒绝策略与工具类别开关由 MT 在收到 waterfall 后直接回传对应结果，不弹窗。
+- 当前限制：`ask_user_question` 等用户问卷卡片仍由 DSH Web 回答；若反向代理禁用 WebSocket 升级，审批事件无法到达 MT，只能在 DSH Web 处理或取消回合。
 
 ## 9. 凭据存储
 
@@ -215,7 +255,11 @@ curl -s -b /tmp/dsh.cookies -H 'content-type: application/json' \
   -X POST http://127.0.0.1:39123/api/session/modelCatalog \
   --data '{"type":"client-request","rpcId":"demo-1","method":"session/modelCatalog","payload":{"args":{}}}'
 
-# 4) 读取账号状态与余额（需 DSH 主机已登录 DeepSeek 账号；client 元数据必填）
+# 4) 权限目录与切换预设（示例会话 id 需替换为本机创建的会话）
+curl -s -b /tmp/dsh.cookies -H 'content-type: application/json'   -X POST http://127.0.0.1:39123/api/permissionPresets/catalog   --data '{"type":"client-request","rpcId":"perm-1","method":"permissionPresets/catalog","payload":{"args":{}}}'
+curl -s -b /tmp/dsh.cookies -H 'content-type: application/json'   -X POST http://127.0.0.1:39123/api/commands/execute   --data '{"type":"client-request","rpcId":"perm-2","method":"commands/execute","payload":{"args":{"agentId":"<sessionId>","line":"/permission read-only","submittedAttachments":[]}}}'
+
+# 5) 读取账号状态与余额（需 DSH 主机已登录 DeepSeek 账号；client 元数据必填）
 curl -s -b /tmp/dsh.cookies -H 'content-type: application/json' \
   -X POST http://127.0.0.1:39123/api/account/getState \
   --data '{"type":"client-request","rpcId":"acc-1","method":"account/getState","payload":{"args":{}}}'
@@ -223,7 +267,9 @@ curl -s -b /tmp/dsh.cookies -H 'content-type: application/json' \
   -X POST http://127.0.0.1:39123/api/account/getBalance \
   --data '{"type":"client-request","rpcId":"acc-2","method":"account/getBalance","payload":{"args":{"client":{"version":"0.2.0","locale":"zh-CN","timezoneOffsetSeconds":28800}}}}'
 
-# 5) 由 MT 完成同样的握手并验证
+# 6) 由 MT 完成同样的握手并验证
 mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 mt ask --backend dsh "你好"
 ```
+
+审批事件流可用任意 WebSocket 客户端（例如 DSH 自带依赖里的 `ws` 或 `wscat`）复验：用一次独立的 `/connect?token=…&interactions=answer` 获取事件 Cookie，连接 `ws://127.0.0.1:39123/api/remote.mux` 并发送 `open`（endpoint=`$events`），应收到带 `clientId` 的 `ready` item；触发工具审批时收到 `waterfall` item。回传结果时必须使用同一事件 Cookie 调用 `/api/$events/result`。

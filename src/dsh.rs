@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::config::{DshAccount, join_url, normalize_server_url};
+use crate::config::{DshAccount, PermissionsConfig, join_url, normalize_server_url};
 use crate::model::{Message, messages_from_dsh_events};
 
 #[derive(Debug, Error)]
@@ -237,6 +237,9 @@ pub struct DshSessionSummary {
     pub model: Option<DshModelSelection>,
     #[serde(default)]
     pub token_usage: Option<DshTokenUsage>,
+    /// 当前会话的权限预设（来自 projections.values.permissions.currentValue）。
+    #[serde(default)]
+    pub permission: Option<String>,
 }
 
 /// DSH 主机账号的钱包余额（来自 DeepSeek Platform）。
@@ -258,6 +261,84 @@ pub struct DshAccountInfo {
     pub topup_url: Option<String>,
     /// 未登录、余额接口不可用或查询失败时的说明（非致命）。
     pub note: Option<String>,
+}
+
+/// DSH 主机允许选择的权限预设（来自 `permissionPresets/catalog`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DshPermissionOption {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DshPermissionCatalog {
+    pub options: Vec<DshPermissionOption>,
+    pub default_preset: String,
+    /// 读取失败时使用的回退说明（使用内置三个预设）。
+    pub note: Option<String>,
+}
+
+impl DshPermissionCatalog {
+    /// 无服务端目录时的回退选项。
+    pub fn fallback() -> Self {
+        Self {
+            options: PermissionsConfig::DEFAULT_PRESETS
+                .iter()
+                .map(|v| DshPermissionOption {
+                    value: (*v).to_string(),
+                    name: crate::permissions::preset_label(v),
+                    description: Some(crate::permissions::preset_description(v).to_string()),
+                })
+                .collect(),
+            default_preset: "workspace-write".to_string(),
+            note: None,
+        }
+    }
+
+    pub fn option_values(&self) -> Vec<String> {
+        let values: Vec<String> = self.options.iter().map(|o| o.value.clone()).collect();
+        if values.is_empty() {
+            PermissionsConfig::DEFAULT_PRESETS.iter().map(|s| s.to_string()).collect()
+        } else {
+            values
+        }
+    }
+
+    pub fn find(&self, value: &str) -> Option<&DshPermissionOption> {
+        self.options.iter().find(|o| o.value == value)
+    }
+}
+
+pub fn parse_permission_catalog(value: &Value) -> DshPermissionCatalog {
+    let mut catalog = DshPermissionCatalog::default();
+    if let Some(options) = value.get("options").and_then(Value::as_array) {
+        for item in options {
+            let Some(option_value) = item.get("value").and_then(Value::as_str) else { continue };
+            if option_value.trim().is_empty() {
+                continue;
+            }
+            let name = crate::permissions::preset_label(option_value);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|d| !d.trim().is_empty())
+                .map(ToString::to_string);
+            catalog.options.push(DshPermissionOption { value: option_value.to_string(), name, description });
+        }
+    }
+    if catalog.options.is_empty() {
+        let mut fallback = DshPermissionCatalog::fallback();
+        fallback.note = Some("DSH 主机未返回权限目录，已使用内置预设".to_string());
+        catalog = fallback;
+    }
+    catalog.default_preset = value
+        .get("defaultPreset")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "workspace-write".to_string());
+    catalog
 }
 
 /// `AccountClientMetadata`：DSH 用它推导平台请求头与语言。
@@ -389,6 +470,11 @@ pub fn parse_sessions(value: &Value) -> Vec<DshSessionSummary> {
             .and_then(|v| v.pointer("/modelSelection/next").or_else(|| v.pointer("/modelSelection/lastUsed")))
             .and_then(DshModelSelection::parse);
         let token_usage = values.and_then(|v| v.get("tokenUsage")).and_then(DshTokenUsage::parse);
+        let permission = values
+            .and_then(|v| v.get("permissions"))
+            .and_then(|p| p.get("currentValue"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         out.push(DshSessionSummary {
             id: id.to_string(),
             title,
@@ -398,6 +484,7 @@ pub fn parse_sessions(value: &Value) -> Vec<DshSessionSummary> {
             blank: item.get("blank").and_then(Value::as_bool).unwrap_or(false),
             model,
             token_usage,
+            permission,
         });
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -561,6 +648,16 @@ impl DshClient {
         !self.username.is_empty() || !self.password.is_empty()
     }
 
+    /// WebSocket 握手的 Authorization 头（HTTP Basic Auth，可选）。
+    pub fn basic_auth_header(&self) -> Option<String> {
+        if !self.has_basic_auth() {
+            return None;
+        }
+        use base64::Engine as _;
+        let raw = format!("{}:{}", self.username, self.password);
+        Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw)))
+    }
+
     fn apply_basic(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if self.username.is_empty() && self.password.is_empty() {
             req
@@ -622,6 +719,20 @@ impl DshClient {
         *self.cookie.lock().await = None;
     }
 
+    /// 为转发事件流（`$events`）单独握手获得一个新的 API Cookie/Peer，避免与 RPC 连接互相影响。
+    pub async fn fresh_cookie(&self) -> Result<String, DshError> {
+        self.exchange_token().await
+    }
+
+    /// 转发事件流的 WebSocket 地址：`ws(s)://{host}{prefix}/api/remote.mux`。
+    pub fn event_stream_url(&self) -> Result<String, DshError> {
+        let mut url = reqwest::Url::parse(&join_url(&self.base_url, "api/remote.mux"))
+            .map_err(|e| DshError::Other(format!("DSH 地址无效：{e}")))?;
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme).map_err(|_| DshError::Other("无法生成 WebSocket 地址".to_string()))?;
+        Ok(url.to_string())
+    }
+
     /// 调用一个 Connection RPC。`args` 是 Typert 网关的具名参数对象。
     pub async fn rpc(&self, endpoint: &str, args: Value) -> Result<Value, DshError> {
         let mut retried = false;
@@ -672,6 +783,51 @@ impl DshClient {
             })?;
             return parse_rpc_envelope(&envelope, &rpc_id);
         }
+    }
+
+    /// 使用指定 Cookie 调用 Connection RPC（用于转发事件流同一 Peer 回传结果）。
+    pub async fn rpc_with_cookie(
+        &self,
+        cookie: &str,
+        endpoint: &str,
+        args: Value,
+    ) -> Result<Value, DshError> {
+        let rpc_id = uuid::Uuid::new_v4().to_string();
+        let url = join_url(&self.base_url, &format!("api/{endpoint}"));
+        let message = json!({
+            "type": "client-request",
+            "rpcId": rpc_id,
+            "method": endpoint,
+            "payload": { "args": args },
+        });
+        let req = self
+            .http
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(COOKIE, cookie)
+            .timeout(self.rpc_timeout)
+            .json(&message);
+        let resp = self.apply_basic(req).send().await.map_err(|e| network_error(&e, &self.base_url))?;
+        let status = resp.status();
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(DshError::Auth(format!(
+                "DSH 拒绝了 {endpoint}（HTTP {}）：事件流 Cookie 已失效或缺少 answer 权限",
+                status.as_u16()
+            )));
+        }
+        let text = resp.text().await.map_err(|e| DshError::Network(format!("读取 DSH 响应失败：{e}")))?;
+        if !status.is_success() {
+            return Err(DshError::Other(format!(
+                "DSH {endpoint} 返回 HTTP {}：{}",
+                status.as_u16(),
+                short_text(&text, 180)
+            )));
+        }
+        let envelope: Value = serde_json::from_str(&text).map_err(|e| {
+            DshError::Protocol(format!("解析 {endpoint} 响应失败：{e}（{}）", short_text(&text, 120)))
+        })?;
+        parse_rpc_envelope(&envelope, &rpc_id)
     }
 
     /// 强制重新握手，并验证令牌可以列出会话与模型目录。
@@ -775,6 +931,61 @@ impl DshClient {
             )
             .await?;
         Ok(parse_events_page(&value))
+    }
+
+    /// 读取 DSH 主机允许选择的权限预设目录。
+    pub async fn permission_catalog(&self) -> Result<DshPermissionCatalog, DshError> {
+        let value = self.rpc("permissionPresets/catalog", json!({})).await?;
+        Ok(parse_permission_catalog(&value))
+    }
+
+    /// 通过 `/permission <preset>` 命令为指定 DSH 会话设置权限预设。
+    pub async fn set_permission_preset(&self, session_id: &str, preset: &str) -> Result<(), DshError> {
+        let preset = preset.trim();
+        if preset.is_empty() {
+            return Err(DshError::Other("权限预设不能为空".to_string()));
+        }
+        let line = format!("/permission {preset}");
+        let value = self
+            .rpc(
+                "commands/execute",
+                json!({
+                    "agentId": session_id,
+                    "line": line,
+                    "submittedAttachments": [],
+                }),
+            )
+            .await?;
+        match value.pointer("/result/kind").and_then(Value::as_str) {
+            Some("success") => Ok(()),
+            Some(other) => {
+                let text = value.pointer("/result/text").and_then(Value::as_str).unwrap_or(other);
+                Err(DshError::Other(format!("设置权限预设失败：{text}")))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// 回应一个 Host 转发给 Client 的 waterfall 事件（例如审批 `approval/request`）。
+    /// `outcome` 例如 `{"kind":"result","value":"allowed-once"}` 或 `{"kind":"result","value":"rejected"}`。
+    pub async fn resolve_forwarded_event(
+        &self,
+        cookie: &str,
+        client_id: &str,
+        event_id: &str,
+        outcome: Value,
+    ) -> Result<(), DshError> {
+        self.rpc_with_cookie(
+            cookie,
+            "$events/result",
+            json!({
+                "clientId": client_id,
+                "eventId": event_id,
+                "outcome": outcome,
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn rename(&self, session_id: &str, title: &str) -> Result<(), DshError> {
@@ -1074,5 +1285,34 @@ mod tests {
         let client = DshClient::new(&account, 10).unwrap();
         assert_eq!(client.base_url(), "http://127.0.0.1:9");
         assert!(!format!("{client:?}").contains("secret"));
+    }
+
+    #[test]
+    fn parses_permission_catalog_and_session_permission_projection() {
+        let catalog = parse_permission_catalog(&json!({
+            "options": [
+                {"value":"read-only","name":"read-only"},
+                {"value":"workspace-write","name":"workspace-write"},
+                {"value":"danger-full-access","name":"danger-full-access"}
+            ],
+            "defaultPreset": "workspace-write"
+        }));
+        assert_eq!(catalog.option_values(), vec!["read-only", "workspace-write", "danger-full-access"]);
+        assert_eq!(catalog.default_preset, "workspace-write");
+        assert_eq!(catalog.find("read-only").unwrap().name, "只读");
+        let fallback = parse_permission_catalog(&json!({}));
+        assert_eq!(fallback.option_values().len(), 3);
+        assert!(fallback.note.is_some());
+        let sessions = parse_sessions(&json!({
+            "items": [{
+                "sessionId": "s1", "updatedAt": 1,
+                "projections": {"values": {"title": "T", "permissions": {"currentValue": "read-only"}}}
+            }]
+        }));
+        assert_eq!(sessions[0].permission.as_deref(), Some("read-only"));
+        let custom = parse_permission_catalog(&json!({
+            "options": [{"value": "custom-x", "name": "X"}], "defaultPreset": "custom-x"
+        }));
+        assert_eq!(custom.option_values(), vec!["custom-x"]);
     }
 }

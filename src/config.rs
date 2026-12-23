@@ -301,6 +301,68 @@ impl ModelParams {
     }
 }
 
+/// 模型执行操作的权限范围（主要作用于会执行工具的在线 DSH 会话）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PermissionsConfig {
+    /// DSH 权限预设：read-only / workspace-write / danger-full-access / auto，或主机自定义预设。
+    pub dsh_preset: String,
+    /// 工作区范围：新 DSH 会话的 cwd；留空使用 DSH 服务端默认工作目录。
+    pub workspace: String,
+    /// 审批请求处理策略：ask=弹窗询问；auto_allow=自动批准；auto_deny=自动拒绝。
+    pub approval: String,
+    /// 允许审批通过的工具类别：写入/修改文件。
+    pub allow_write: bool,
+    /// 允许审批通过的工具类别：执行命令。
+    pub allow_exec: bool,
+    /// 允许审批通过的工具类别：网络访问/检索。
+    pub allow_network: bool,
+    /// 允许审批通过的工具类别：其他工具。
+    pub allow_other: bool,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            dsh_preset: "workspace-write".to_string(),
+            workspace: String::new(),
+            approval: "ask".to_string(),
+            allow_write: true,
+            allow_exec: true,
+            allow_network: true,
+            allow_other: true,
+        }
+    }
+}
+
+impl PermissionsConfig {
+    pub const APPROVALS: [&'static str; 3] = ["ask", "auto_allow", "auto_deny"];
+    pub const DEFAULT_PRESETS: [&'static str; 3] = ["read-only", "workspace-write", "danger-full-access"];
+
+    pub fn normalize(&mut self) {
+        self.dsh_preset = self.dsh_preset.trim().to_string();
+        if self.dsh_preset.is_empty() {
+            self.dsh_preset = "workspace-write".to_string();
+        }
+        self.workspace = self.workspace.trim().to_string();
+        if !Self::APPROVALS.contains(&self.approval.as_str()) {
+            self.approval = "ask".to_string();
+        }
+    }
+
+    pub fn approval_label(&self) -> &'static str {
+        match self.approval.as_str() {
+            "auto_allow" => "自动批准",
+            "auto_deny" => "自动拒绝",
+            _ => "每次询问（弹窗确认）",
+        }
+    }
+
+    pub fn approval_index(&self) -> usize {
+        Self::APPROVALS.iter().position(|a| *a == self.approval).unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 #[derive(Default)]
@@ -313,6 +375,9 @@ pub struct Config {
     pub params: ModelParams,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
+    /// 模型工具执行权限（DSH 权限预设、工作区范围、审批策略与工具类别开关）。
+    #[serde(default)]
+    pub permissions: PermissionsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,7 +480,10 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
             Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("解析配置文件失败：{}", path.display()))
+                let mut config: Config =
+                    toml::from_str(&text).with_context(|| format!("解析配置文件失败：{}", path.display()))?;
+                config.permissions.normalize();
+                Ok(config)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(err) => Err(err).with_context(|| format!("读取配置文件失败：{}", path.display())),
@@ -894,6 +962,33 @@ mod tests {
         assert_eq!(p.max_tokens, 64);
         assert_eq!(p.reasoning_effort, "auto");
         assert!(p.effective_reasoning_effort().is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn permissions_roundtrip_and_normalize() {
+        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        let mut cfg = Config::default();
+        cfg.permissions.dsh_preset = "read-only".into();
+        cfg.permissions.workspace = "/tmp/ws".into();
+        cfg.permissions.approval = "auto_deny".into();
+        cfg.permissions.allow_exec = false;
+        let file = paths.config_file();
+        cfg.save(&file).unwrap();
+        let loaded = Config::load(&file).unwrap();
+        assert_eq!(loaded.permissions.dsh_preset, "read-only");
+        assert_eq!(loaded.permissions.workspace, "/tmp/ws");
+        assert_eq!(loaded.permissions.approval, "auto_deny");
+        assert!(!loaded.permissions.allow_exec);
+        assert_eq!(loaded.permissions.approval_index(), 2);
+        let mut bad =
+            PermissionsConfig { dsh_preset: " ".into(), approval: "x".into(), ..Default::default() };
+        bad.normalize();
+        assert_eq!(bad.dsh_preset, "workspace-write");
+        assert_eq!(bad.approval, "ask");
+        assert_eq!(PermissionsConfig::default().approval_index(), 0);
+        assert_eq!(PermissionsConfig::default().approval_label(), "每次询问（弹窗确认）");
         let _ = fs::remove_dir_all(&root);
     }
 }

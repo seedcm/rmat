@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::span_width;
-use crate::app::{App, COMMANDS, DshConnStatus, LoginField, PickerEntry};
+use crate::app::{App, COMMANDS, ConfirmMode, DshConnStatus, LoginField, PickerEntry};
 use crate::config::{BackendKind, ProviderKind, is_loopback_url, parse_login_target};
 use crate::model::{Message, Role};
 use crate::providers::BalanceStatus;
@@ -152,7 +152,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     )));
 
     help_section(&mut lines, "输入与发送", p);
-    help_pair(&mut lines, "Enter", "发送消息；在命令菜单中执行选中命令", p);
+    help_pair(&mut lines, "Enter", "发送消息；生成中或队列非空时自动加入排队；命令菜单中执行选中命令", p);
     help_pair(&mut lines, "Shift+Enter / Ctrl+J", "插入换行（Alt+Enter 亦可）", p);
     help_pair(&mut lines, "Tab", "补全 / 命令；↑↓ 在命令菜单或输入历史中移动", p);
     help_pair(&mut lines, "Esc", "取消当前生成 → 关闭弹层 → 清空输入（按序优先）", p);
@@ -165,6 +165,9 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "PgUp / PgDn", "滚动左侧「执行过程与结果」窗格（±10 行）", p);
     help_pair(&mut lines, "Ctrl+PgUp / PgDn", "滚动右侧「思考过程」窗格（±10 行）", p);
     help_pair(&mut lines, "Ctrl+Home / End", "左侧回到顶部 / 底部；Alt+Home / End 操作右侧", p);
+    help_pair(&mut lines, "Alt+↑ / Alt+↓", "队列非空时选择上一个 / 下一个排队需求", p);
+    help_pair(&mut lines, "Alt+Shift+↑ / ↓", "上移 / 下移选中的排队需求（调整执行顺序）", p);
+    help_pair(&mut lines, "Alt+E / Alt+D", "编辑 / 删除选中的排队需求", p);
 
     help_section(&mut lines, "功能键", p);
     help_pair(&mut lines, "F1 或 ?", "打开本帮助", p);
@@ -175,6 +178,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "F6", "在线 DSH 连接面板（未登录时打开登录表单）", p);
     help_pair(&mut lines, "F7", "模型参数设置（自动按硬件推荐 / 手动调整 / A 重新自动检测）", p);
     help_pair(&mut lines, "F8", "用量与余额：本会话 token、历史累计与在线模型余额", p);
+    help_pair(&mut lines, "F9 或 /permissions", "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围", p);
+    help_pair(&mut lines, "F10 或 /queue", "排队请求管理：查看全文、编辑、排序、删除、暂停/恢复", p);
     help_pair(&mut lines, "Ctrl+B / O / L / P", "侧栏 / 思考过程窗格 / 重绘屏幕 / 命令菜单", p);
 
     help_section(&mut lines, "斜杠命令", p);
@@ -209,6 +214,52 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
         "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "排队需求与审批确认", p);
+    for text in [
+        "• 模型思考/执行期间（或队列非空时）在输入框回车提交的需求会进入队列，当前需求完成（含失败/拒绝）后自动执行下一条；排队区固定在输入框上方，每条带编号。",
+        "• F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+↑↓ 选择、Alt+Shift+↑↓ 排序、Alt+E 编辑、Alt+D 删除。",
+        "• 手动取消当前生成（Esc/Ctrl+C）会暂停队列，避免误跑后续请求；在 F10 中按 P 或 R 恢复。切换后端、新建/打开历史会话在队列未清空时会被阻止，防止串后端。",
+        "• 在线 DSH 需要工具审批时自动弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；补充要求会拒绝当前操作并把「原请求 + 补充要求」放到队列最前，当前回合结束后优先执行。",
+        "• 权限不足或审批策略为自动拒绝/自动批准时，MT 会直接向 DSH 回传决定并提示；工具类别不允许时自动拒绝。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "权限控制（F9）", p);
+    for text in [
+        "• DSH 权限预设来自主机 permissionPresets/catalog（通常含 read-only 只读、workspace-write 工作区可写、danger-full-access 完全访问），写入当前会话并强制应用到每次 DSH 发送/新会话。",
+        "• 审批方式：ask=每次弹窗确认；auto_allow=自动批准（仍受工具类别限制）；auto_deny=自动拒绝。工具类别开关：写入/命令/网络/其他，关闭后对应审批自动拒绝；读取始终允许。",
+        "• 工作区范围（Enter 编辑）作为新 DSH 会话的 cwd，限制模型可见的工作目录；留空使用 DSH 服务端默认。",
+        "• 本地 Strata 与自定义模型提供方目前只做纯对话，不执行文件/命令工具；权限配置全局保存，在对在线 DSH 会话生效。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "重命名与保存聊天记录", p);
+    for text in [
+        "• /rename [新名称]：不带参数弹出重命名输入框，带参数直接修改当前会话名；本地/提供方会话立即保存，DSH 会话通过 session/rename 同步远端（离线时仅更新本地缓存）。",
+        "• /save [路径]：不带参数弹出保存弹窗（路径可编辑，可选包含思考过程与工具调用摘要）；带路径直接保存。支持 ~、相对/绝对路径、已有目录或以 / 结尾（自动追加文件名）；无扩展名自动补 .md；.json 导出完整结构化消息，.txt 纯文本，其余为 Markdown。",
+        "• 默认保存到 ~/mt-exports；文件以 0600 权限原子写入；DSH 在线时会先从远端拉取最多 200 条消息再导出。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "系统监控侧栏", p);
+    for text in [
+        "• 侧栏 Logo 下方实时显示 CPU（总使用率与线程数）、GPU（利用率与温度）、显存、内存与磁盘使用情况，约每秒刷新。",
+        "• GPU 数据来自 nvidia-smi；无法读取时显示「未检测」，内存/磁盘来自 /proc/meminfo 与 statvfs。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -1187,7 +1238,7 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     lines.push(Line::from(""));
     lines.extend(wrapped_line(
-        "连接方式：GET /connect?token=<API 令牌> 换取签名 API Cookie；后续请求发往 /api/session/* Remote。若在线部署在反向代理后启用了 HTTP Basic Auth，MT 会在每个请求附带用户名/密码。审批、问卷等交互式卡片目前仍需在 DSH Web 中处理。",
+        "连接方式：GET /connect?token=<API 令牌> 换取签名 API Cookie；后续请求发往 /api/session/* Remote。若在线部署在反向代理后启用了 HTTP Basic Auth，MT 会在每个请求附带用户名/密码。工具审批会通过 $events 事件流弹出确认菜单（确认/拒绝/补充要求）；ask-user 问卷等其它交互卡片仍需在 DSH Web 中处理。",
         width, "ⓘ ", "  ", Style::default().fg(p.muted).bg(p.panel), Style::default().fg(p.muted).bg(p.panel),
     ));
     if app.dsh_account.is_none() {
@@ -1801,6 +1852,649 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
     frame.render_widget(
         Paragraph::new(footer_keys(
             &[("↑↓", "选择"), ("Enter", "切换"), ("R", "重新探测"), ("Esc", "关闭")],
+            p,
+        )),
+        footer_rect,
+    );
+}
+
+// ───────────────────────────── 权限控制 ─────────────────────────────
+
+fn editor_with_cursor(editor: &crate::input::InputEditor) -> String {
+    let byte = crate::util::byte_index(&editor.text, editor.cursor);
+    let mut out = String::with_capacity(editor.text.len() + 4);
+    out.push_str(&editor.text[..byte]);
+    out.push('▌');
+    out.push_str(&editor.text[byte..]);
+    out
+}
+
+pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 104, 36, "权限控制 · 模型工具执行范围", p.accent2);
+    let inner = modal.inner;
+    if inner.height < 8 || inner.width < 32 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let badge_color = match &app.backend {
+        BackendKind::Strata => p.accent,
+        BackendKind::Dsh => p.purple,
+        BackendKind::Provider(_) => p.accent2,
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {} ", app.backend_display_name()),
+            Style::default().fg(p.bg).bg(badge_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}  ·  {}", app.active_model_label(), app.active_title()),
+            Style::default().fg(p.text).bg(p.panel),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" 当前范围：", Style::default().fg(p.muted).bg(p.panel)),
+        Span::styled(
+            crate::permissions::summary(&app.config.permissions),
+            Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    // DSH 权限目录信息
+    match &app.dsh_permission_catalog {
+        Some(catalog) => {
+            let values = catalog.option_values().join(" / ");
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " DSH 主机目录：{}  ·  默认 {}",
+                    values,
+                    crate::permissions::preset_label(&catalog.default_preset)
+                ),
+                Style::default().fg(p.muted).bg(p.panel),
+            )));
+            if let Some(note) = &catalog.note {
+                lines.push(Line::from(Span::styled(
+                    format!(" 目录说明：{note}"),
+                    Style::default().fg(p.accent2).bg(p.panel),
+                )));
+            }
+        }
+        None => lines.push(Line::from(Span::styled(
+            " DSH 主机目录：尚未读取（连接在线 DSH 后自动读取；当前可切换内置 read-only / workspace-write / danger-full-access）",
+            Style::default().fg(p.muted).bg(p.panel),
+        ))),
+    }
+    let session_perm = match (&app.backend, app.current_dsh_permission()) {
+        (BackendKind::Dsh, Some(perm)) => {
+            format!("当前 DSH 会话权限：{}（{}）", crate::permissions::preset_label(&perm), perm)
+        }
+        (BackendKind::Dsh, None) => {
+            "当前 DSH 会话尚未创建或尚未读取权限；发送/新建时按上方预设应用。".to_string()
+        }
+        _ => "当前后端不是在线 DSH：权限配置会保存，并在切换到在线 DSH 时生效。".to_string(),
+    };
+    lines.push(Line::from(Span::styled(
+        format!(" {session_perm}"),
+        Style::default().fg(if app.backend == BackendKind::Dsh { p.green } else { p.muted }).bg(p.panel),
+    )));
+    for line in wrap_line(
+        "生效方式：DSH 权限预设通过主机 /permission 命令写入当前会话，并在每次发送/新建时按本配置强制应用；本地 Strata 与自定义提供方目前只做纯对话，不执行工具。",
+        width,
+    ) {
+        lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+    }
+    lines.push(Line::from(""));
+
+    let cfg = &app.config.permissions;
+    let row_labels: [String; 7] = [
+        "DSH 权限预设".to_string(),
+        "审批方式".to_string(),
+        "允许写入/修改文件".to_string(),
+        "允许执行命令".to_string(),
+        "允许网络访问".to_string(),
+        "允许其他工具".to_string(),
+        "工作区范围".to_string(),
+    ];
+    let workspace_value = if cfg.workspace.trim().is_empty() {
+        "服务端默认".to_string()
+    } else {
+        cfg.workspace.trim().to_string()
+    };
+    let category_hint = "权限范围控制：不允许时遇到该类审批会自动拒绝";
+    let values: [String; 7] = [
+        app.preset_display_label(&cfg.dsh_preset),
+        cfg.approval_label().to_string(),
+        if cfg.allow_write { "允许".into() } else { "禁止".into() },
+        if cfg.allow_exec { "允许".into() } else { "禁止".into() },
+        if cfg.allow_network { "允许".into() } else { "禁止".into() },
+        if cfg.allow_other { "允许".into() } else { "禁止".into() },
+        workspace_value,
+    ];
+    let hints: [String; 7] = [
+        format!("←→ 切换；当前值 {}；DSH 会话立即应用，新会话/发送前强制应用", cfg.dsh_preset),
+        "←→ 切换：ask 弹窗确认 / auto_allow 自动批准 / auto_deny 自动拒绝".to_string(),
+        category_hint.to_string(),
+        category_hint.to_string(),
+        category_hint.to_string(),
+        category_hint.to_string(),
+        "Enter 编辑：新 DSH 会话的工作目录（cwd），建议绝对路径".to_string(),
+    ];
+    for idx in 0..crate::app::perm::PERMISSION_ROWS {
+        let selected = idx == app.permissions_selected;
+        let bg = if selected { p.panel_alt } else { p.panel };
+        let marker_color = if selected { p.accent } else { p.border };
+        let label_style = Style::default()
+            .fg(if selected { p.accent } else { p.accent2 })
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        let value_style =
+            Style::default().fg(if selected { p.text } else { p.green }).bg(bg).add_modifier(Modifier::BOLD);
+        let label_w = 18usize;
+        let label_shown = truncate_display(&row_labels[idx], label_w);
+        let pad1 = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
+        let value_w = 24usize;
+        let value_shown = truncate_display(&values[idx], value_w);
+        let pad2 = value_w.saturating_sub(UnicodeWidthStr::width(value_shown.as_str()));
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(marker_color).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{label_shown}{}", " ".repeat(pad1)), label_style),
+            Span::styled(format!("{value_shown}{}", " ".repeat(pad2)), value_style),
+            Span::styled("  ", Style::default().bg(bg)),
+        ];
+        let used: usize = spans.iter().map(span_width).sum();
+        spans.push(Span::styled(
+            truncate_display(&hints[idx], width.saturating_sub(used)),
+            Style::default().fg(p.muted).bg(bg).add_modifier(if selected {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+        ));
+        fill_row_bg(&mut spans, width, bg);
+        lines.push(Line::from(spans));
+    }
+    if let Some(editor) = &app.permissions_editor {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " 编辑工作区范围（Enter 保存 · Esc 取消 · 支持粘贴；清空表示使用服务端默认目录）",
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        let text = editor_with_cursor(editor);
+        for part in wrap_line(&text, width.saturating_sub(2)) {
+            lines
+                .push(Line::from(Span::styled(format!("  {part}"), Style::default().fg(p.text).bg(p.panel))));
+        }
+    }
+
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let wrapped = wrap_fit_lines(lines, width);
+    render_window(frame, content_rect, wrapped, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = if app.permissions_editor.is_some() {
+        footer_keys(&[("Enter", "保存"), ("Esc", "取消编辑")], p)
+    } else {
+        footer_keys(
+            &[("↑↓", "选择"), ("←→", "切换"), ("Enter", "编辑/切换"), ("R", "刷新目录"), ("Esc", "关闭")],
+            p,
+        )
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── 排队请求管理 ─────────────────────────────
+
+pub(super) fn draw_queue(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let state = if app.queue_paused {
+        "已暂停"
+    } else if app.any_generating() {
+        "当前完成后自动执行"
+    } else {
+        "自动执行"
+    };
+    let title = format!("排队请求 · {} 项 · {} ", app.queue.len(), state);
+    let modal = draw_modal(frame, p, 108, 30, &title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 5 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+
+    if app.queue.is_empty() {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  当前没有排队请求。",
+                Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "  模型思考/执行期间在输入框回车提交的需求会自动加入这里；也可在输入框继续提交新需求。",
+                Style::default().fg(p.muted).bg(p.panel),
+            )),
+            Line::from(Span::styled("  Esc 关闭", Style::default().fg(p.muted).bg(p.panel))),
+        ];
+        render_window(frame, content_rect, lines, p);
+        frame.render_widget(Paragraph::new(footer_keys(&[("Esc", "关闭")], p)), footer_rect);
+        return;
+    }
+
+    if let Some(edit) = &app.queue_editor {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(Span::styled(
+            format!(
+                " 正在编辑第 {} 项（Enter 保存 · Shift+Enter 换行 · Esc 取消 · 支持粘贴）",
+                edit.index + 1
+            ),
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        let text = editor_with_cursor(&edit.editor);
+        for raw in text.split('\n') {
+            for part in wrap_line(raw, width.saturating_sub(2)) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {part}"),
+                    Style::default().fg(p.text).bg(p.panel),
+                )));
+            }
+        }
+        render_window(frame, content_rect, wrap_fit_lines(lines, width), p);
+        frame.render_widget(
+            Paragraph::new(footer_keys(&[("Enter", "保存"), ("Shift+Enter", "换行"), ("Esc", "取消")], p)),
+            footer_rect,
+        );
+        return;
+    }
+
+    // 左侧列表 + 右侧详情
+    let list_w = (((width as u32) * 42) / 100).clamp(30, 46) as usize;
+    let gap = 1usize;
+    let detail_w = width.saturating_sub(list_w + gap);
+    let selected = app.queue_selected.min(app.queue.len() - 1);
+    let visible = content_h.max(1);
+    let start = if selected >= visible { selected + 1 - visible } else { 0 };
+
+    let mut list_lines: Vec<Line<'static>> = Vec::new();
+    for (row, idx) in (start..app.queue.len()).take(visible).enumerate() {
+        let _ = row;
+        let item = &app.queue[idx];
+        let is_sel = idx == selected;
+        let bg = if is_sel { p.accent } else { p.panel };
+        let fg = if is_sel { p.bg } else { p.text };
+        let number = format!("{:>2}. ", idx + 1);
+        let prefix = format!("{} {}", if is_sel { "▸" } else { " " }, number);
+        let text_w = list_w.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
+        let mut spans = vec![
+            Span::styled(prefix, Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                truncate_display(item.text.replace('\n', " ").as_str(), text_w),
+                Style::default().fg(fg).bg(bg),
+            ),
+        ];
+        fill_row_bg(&mut spans, list_w, bg);
+        list_lines.push(Line::from(spans));
+    }
+    let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
+    frame
+        .render_widget(Paragraph::new(Text::from(list_lines)).style(Style::default().bg(p.panel)), list_rect);
+
+    let detail_x = inner.x + list_w as u16 + gap as u16;
+    let detail_rect = Rect::new(detail_x, inner.y, detail_w as u16, content_h as u16);
+    let mut detail: Vec<Line<'static>> = Vec::new();
+    let item = &app.queue[selected];
+    detail.push(Line::from(Span::styled(
+        format!("第 {} 项 / 共 {} 项", selected + 1, app.queue.len()),
+        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+    )));
+    detail.push(Line::from(Span::styled(
+        format!("{} · 排队于 {}", item.backend.label(), crate::config::format_clock(item.created_at)),
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    detail.push(Line::from(""));
+    for raw in item.text.split('\n') {
+        if raw.trim().is_empty() {
+            detail.push(Line::from(""));
+            continue;
+        }
+        for part in wrap_line(raw, detail_w.saturating_sub(1)) {
+            detail.push(Line::from(Span::styled(part, Style::default().fg(p.text).bg(p.panel))));
+        }
+    }
+    frame.render_widget(Paragraph::new(Text::from(detail)).style(Style::default().bg(p.panel)), detail_rect);
+
+    frame.render_widget(
+        Paragraph::new(footer_keys(
+            &[
+                ("↑↓", "选择"),
+                ("K/J", "上移/下移"),
+                ("Enter/E", "编辑"),
+                ("D", "删除"),
+                ("P", "暂停/恢复"),
+                ("R", "立即执行"),
+                ("Esc", "关闭"),
+            ],
+            p,
+        )),
+        footer_rect,
+    );
+}
+
+// ───────────────────────────── DSH 审批确认 ─────────────────────────────
+
+pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let Some(front) = app.approval_queue.front().cloned() else {
+        return;
+    };
+    let modal = draw_modal(frame, p, 102, 28, "需要你的确认 · DSH 工具审批", p.accent2);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let pending_count = app.approval_queue.len();
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                " {} ",
+                if pending_count > 1 {
+                    format!("待确认 1/{pending_count}")
+                } else {
+                    "待确认".to_string()
+                }
+            ),
+            Style::default().fg(p.bg).bg(p.accent2).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  工具 {}（{}）", front.tool_name, front.category.label()),
+            Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    if !front.agent_id.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " 会话 / Agent：{}  ·  clientId {}",
+                truncate_display(&front.agent_id, 42),
+                truncate_display(&front.client_id, 22)
+            ),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    let reason_text = front
+        .display_reason
+        .clone()
+        .or_else(|| front.reason.clone())
+        .unwrap_or_else(|| "模型请求执行需要你确认的操作。".to_string());
+    for part in wrap_line(&format!("原因：{reason_text}"), width) {
+        lines.push(Line::from(Span::styled(part, Style::default().fg(p.text).bg(p.panel))));
+    }
+    if let Some(call_id) = &front.call_id {
+        lines.push(Line::from(Span::styled(
+            format!(" 调用标识：{call_id}"),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    if !front.request_excerpt.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(" 请求参数：{}", truncate_display(&front.request_excerpt, width.saturating_sub(12))),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    if let Some(current) = &app.current_request_text {
+        lines.push(Line::from(Span::styled(
+            format!(" 当前请求：{}", truncate_display(&current.replace('\n', " "), width.saturating_sub(12))),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    if !app.queue.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(" 当前请求完成后还有 {} 项排队请求等待自动执行", app.queue.len()),
+            Style::default().fg(p.accent).bg(p.panel),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    if app.confirm_mode == ConfirmMode::Menu {
+        let options: [(&str, &str); 3] = [
+            ("确认（允许本次操作）", "只允许这一次：模型继续执行当前工具调用"),
+            ("拒绝（不允许本次操作）", "模型收到拒绝，可能调整方案或结束本轮"),
+            ("补充要求后重试…", "拒绝当前操作，填写补充要求并置于队列最前；本轮结束后自动重试"),
+        ];
+        for (idx, (label, desc)) in options.iter().enumerate() {
+            let selected = idx == app.confirm_selected;
+            let bg = if selected { p.accent } else { p.panel_alt };
+            let fg = if selected { p.bg } else { p.text };
+            let desc_fg = if selected { p.bg } else { p.muted };
+            let mut spans = vec![
+                Span::styled(
+                    if selected { " ▸ " } else { "   " },
+                    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}. {}", idx + 1, label),
+                    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  ", Style::default().bg(bg)),
+                Span::styled(
+                    truncate_display(desc, width.saturating_sub(34)),
+                    Style::default().fg(desc_fg).bg(bg),
+                ),
+            ];
+            fill_row_bg(&mut spans, width, bg);
+            lines.push(Line::from(spans));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            " 补充要求（将拒绝当前操作，并在当前回合结束后优先重试）：",
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        let text = editor_with_cursor(&app.confirm_editor);
+        for raw in text.split('\n') {
+            for part in wrap_line(raw, width.saturating_sub(2)) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {part}"),
+                    Style::default().fg(p.text).bg(p.panel),
+                )));
+            }
+        }
+    }
+
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let wrapped = wrap_fit_lines(lines, width);
+    render_window(frame, content_rect, wrapped, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = if app.confirm_mode == ConfirmMode::Menu {
+        footer_keys(&[("↑↓", "选择"), ("Enter", "确认选择"), ("1/2/3", "快捷"), ("Esc", "拒绝并关闭")], p)
+    } else {
+        footer_keys(&[("Enter", "提交补充并重试"), ("Shift+Enter", "换行"), ("Esc", "返回菜单")], p)
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── 重命名 ─────────────────────────────
+
+pub(super) fn draw_rename(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 80, 11, "重命名当前会话", p.accent);
+    let inner = modal.inner;
+    if inner.height < 4 || inner.width < 24 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {}  ·  {}  ·  会话 {}",
+            app.backend_display_name(),
+            app.active_model_label(),
+            truncate_display(&app.active_session_label(), 24)
+        ),
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " 新名称（Enter 保存 · Esc 取消 · 最多 80 字）",
+        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+    )));
+    let text = editor_with_cursor(&app.rename_editor);
+    for part in wrap_line(&text, width.saturating_sub(2)) {
+        lines.push(Line::from(Span::styled(format!("  {part}"), Style::default().fg(p.text).bg(p.panel))));
+    }
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let wrapped = wrap_fit_lines(lines, width);
+    render_window(frame, content_rect, wrapped, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(Paragraph::new(footer_keys(&[("Enter", "保存"), ("Esc", "取消")], p)), footer_rect);
+}
+
+// ───────────────────────────── 保存聊天记录 ─────────────────────────────
+
+pub(super) fn draw_save(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let Some(state) = &app.save_state else {
+        return;
+    };
+    let modal = draw_modal(frame, p, 94, 19, "保存聊天记录到本地", p.accent);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let msg_count = app
+        .active_messages()
+        .iter()
+        .filter(|m| {
+            !m.pending && (!m.content.trim().is_empty() || m.reasoning.is_some() || !m.tool_calls.is_empty())
+        })
+        .count();
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {}  ·  {}  ·  {}  ·  {} 条可见消息",
+            app.backend_display_name(),
+            truncate_display(&app.active_title(), 26),
+            app.active_model_label(),
+            msg_count
+        ),
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    lines.push(Line::from(""));
+
+    let focus = state.focus.min(3);
+    let row_style = |idx: usize| {
+        let selected = idx == focus;
+        let bg = if selected { p.panel_alt } else { p.panel };
+        (
+            bg,
+            if selected { p.accent } else { p.accent2 },
+            Style::default().fg(if selected { p.text } else { p.green }).bg(bg).add_modifier(Modifier::BOLD),
+        )
+    };
+    // 0: 路径
+    {
+        let (bg, marker, value_style) = row_style(0);
+        let selected = focus == 0;
+        lines.push(Line::from(vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(marker).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "保存路径  ",
+                Style::default()
+                    .fg(if selected { p.accent } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if selected {
+                    editor_with_cursor(&state.path).replace(['\r', '\n'], "")
+                } else {
+                    truncate_display(&state.path.text.replace(['\r', '\n'], ""), width.saturating_sub(16))
+                },
+                value_style,
+            ),
+        ]));
+        if selected {
+            for part in wrap_line(
+                "提示：支持 ~、相对/绝对路径、已有目录或以 / 结尾（自动追加文件名）；无扩展名自动补 .md；支持 .md / .json / .txt。",
+                width,
+            ) {
+                lines.push(Line::from(Span::styled(
+                    format!("   {part}"),
+                    Style::default().fg(p.muted).bg(p.panel),
+                )));
+            }
+        }
+    }
+    // 1/2: 选项
+    for (idx, label, on) in
+        [(1usize, "包含思考过程", state.include_reasoning), (2usize, "包含工具调用摘要", state.include_tools)]
+    {
+        let (bg, marker, value_style) = row_style(idx);
+        let selected = focus == idx;
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(marker).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{label}  "),
+                Style::default()
+                    .fg(if selected { p.accent } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(if on { "[开]  包含" } else { "[关]  不包含" }, value_style),
+            Span::styled("    ←→/Space 切换", Style::default().fg(p.muted).bg(bg)),
+        ];
+        fill_row_bg(&mut spans, width, bg);
+        lines.push(Line::from(spans));
+    }
+    // 3: 保存按钮
+    {
+        let (bg, marker, value_style) = row_style(3);
+        let selected = focus == 3;
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(marker).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "执行保存  ",
+                Style::default()
+                    .fg(if selected { p.accent } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("Enter / Ctrl+S", value_style),
+        ];
+        fill_row_bg(&mut spans, width, bg);
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    for part in wrap_line(
+        "路径留空使用默认导出目录 ~/mt-exports；文件以 0600 权限原子写入。DSH 在线时会先从远端拉取最多 200 条消息后再导出。",
+        width,
+    ) {
+        lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+    }
+
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let wrapped = wrap_fit_lines(lines, width);
+    render_window(frame, content_rect, wrapped, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(footer_keys(
+            &[("↑↓/Tab", "选择"), ("Space", "切换"), ("Enter", "保存"), ("Esc", "取消")],
             p,
         )),
         footer_rect,

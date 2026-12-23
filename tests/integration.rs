@@ -708,6 +708,50 @@ async fn generic_provider_retries_without_stream_options() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn forwarded_event_result_uses_event_stream_cookie() {
+    let seen = Arc::new(Mutex::new(Vec::<Request>::new()));
+    let seen_h = seen.clone();
+    let server = MockServer::start(Arc::new(move |req| {
+        seen_h.lock().unwrap().push(req.clone());
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/$events/result") => rpc_ok(req, Value::Null),
+            _ => Response::empty(404, "Not Found", vec![]),
+        }
+    }))
+    .await;
+    let account = DshAccount {
+        url: server.base(),
+        username: String::new(),
+        password: String::new(),
+        token: "tok".into(),
+        saved_at: 0,
+    };
+    let client = DshClient::new(&account, 10).unwrap();
+    client
+        .resolve_forwarded_event(
+            "dsh-auth=event; Path=/",
+            "cid-1",
+            "ev-9",
+            json!({"kind":"result","value":"allowed-once"}),
+        )
+        .await
+        .unwrap();
+    {
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/api/$events/result");
+        assert_eq!(reqs[0].headers.get("cookie").map(String::as_str), Some("dsh-auth=event; Path=/"));
+        let body = reqs[0].json();
+        assert_eq!(body["method"], "$events/result");
+        assert_eq!(body["payload"]["args"]["clientId"], "cid-1");
+        assert_eq!(body["payload"]["args"]["eventId"], "ev-9");
+        assert_eq!(body["payload"]["args"]["outcome"]["kind"], "result");
+        assert_eq!(body["payload"]["args"]["outcome"]["value"], "allowed-once");
+    }
+    server.stop().await;
+}
+
 fn rpc_ok(req: &Request, value: Value) -> Response {
     let body = req.json();
     let rpc_id = body.get("rpcId").and_then(Value::as_str).unwrap_or("").to_string();

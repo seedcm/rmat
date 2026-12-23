@@ -51,6 +51,9 @@ impl App {
             AppEvent::HardwareDetected(info) => {
                 self.apply_hardware_info(info);
             }
+            AppEvent::HardwareUsage(metrics) => {
+                self.metrics = metrics;
+            }
             AppEvent::ProvidersDiscovered(discovery) => {
                 self.handle_providers_discovered(discovery);
                 if self.overlay == Some(OverlayKind::Backends) {
@@ -140,8 +143,17 @@ impl App {
                 }
                 self.local_session.touch();
                 self.save_local_session();
+                self.on_request_finished();
             }
-            AppEvent::DshConnected { seq, client, account, sessions, catalog, verify } => {
+            AppEvent::DshConnected {
+                seq,
+                client,
+                account,
+                sessions,
+                catalog,
+                verify,
+                permission_catalog,
+            } => {
                 if seq != self.dsh_connect_seq {
                     return;
                 }
@@ -154,6 +166,7 @@ impl App {
                 self.dsh_status = DshConnStatus::Connected;
                 self.dsh_sessions = sessions;
                 self.dsh_catalog = Some(catalog.clone());
+                self.dsh_permission_catalog = Some(permission_catalog);
                 self.dsh_account_info = DshAccountInfo::default();
                 self.dsh_account_loading = false;
                 if let Err(e) = save_account(&self.paths.credentials_file(), &account) {
@@ -194,6 +207,9 @@ impl App {
                 if self.overlay == Some(OverlayKind::Sessions) {
                     self.rebuild_history_entries();
                 }
+                // 启动 $events 转发事件流，用于接收审批请求并弹出确认菜单。
+                self.clear_pending_approvals();
+                self.spawn_dsh_event_stream();
                 self.toast(
                     ToastLevel::Success,
                     format!(
@@ -209,6 +225,12 @@ impl App {
                     return;
                 }
                 self.handle_dsh_connect_failed(seq, error);
+                if self.dsh_client.is_some()
+                    && matches!(self.dsh_status, DshConnStatus::Connected)
+                    && self.dsh_forward_task.is_none()
+                {
+                    self.spawn_dsh_event_stream();
+                }
             }
             AppEvent::DshSessionsRefreshed(result) => match result {
                 Ok(sessions) => {
@@ -248,6 +270,7 @@ impl App {
                     return;
                 }
                 self.dsh_loading_session = false;
+                self.clear_pending_approvals();
                 self.dsh_messages = loaded.messages;
                 self.dsh_run_state = loaded.state;
                 self.dsh_polling = false;
@@ -289,7 +312,7 @@ impl App {
                 if !had_pending && !self.dsh_run_state.pending_input.is_empty() {
                     self.toast(
                         ToastLevel::Warn,
-                        "DSH 正在等待审批/输入：请在 DSH Web 中处理，或按 Esc 取消本次回合",
+                        "DSH 正在等待审批/输入：将弹出确认菜单（或在 DSH Web 处理），也可按 Esc 取消本次回合",
                     );
                 }
                 if update.finished {
@@ -308,7 +331,7 @@ impl App {
                 }
                 self.dsh_polling = false;
                 self.dsh_task = None;
-                if let Err(error) = result {
+                if let Err(error) = &result {
                     self.dsh_messages.push(Message::system(format!("DSH 回合失败：{error}")));
                     self.toast(ToastLevel::Error, format!("DSH 回合失败：{error}"));
                 }
@@ -326,6 +349,7 @@ impl App {
                     self.spawn_refresh_dsh_sessions();
                 }
                 self.save_dsh_cache();
+                self.clear_pending_approvals();
                 if self.overlay == Some(OverlayKind::Sessions) {
                     let selected_key = self.history_entries.get(self.history_selected).map(|e| e.key.clone());
                     self.rebuild_history_entries();
@@ -338,6 +362,14 @@ impl App {
                 if self.overlay == Some(OverlayKind::Backends) {
                     self.rebuild_backend_entries();
                 }
+                if matches!(&result, Err(e) if e.contains("权限预设")) && !self.queue.is_empty() {
+                    self.queue_paused = true;
+                    self.toast(
+                        ToastLevel::Warn,
+                        "权限预设设置失败，排队请求已暂停；请按 F9 检查权限设置后按 F10 恢复",
+                    );
+                }
+                self.on_request_finished();
             }
             AppEvent::DshSelectModelDone { result } => match result {
                 Ok(sel) => self.toast(ToastLevel::Success, format!("DSH 会话模型已切换：{}", sel.display())),
@@ -347,6 +379,7 @@ impl App {
                 if self.dsh_active_session.as_deref() != Some(session_id.as_str()) {
                     return;
                 }
+                self.clear_pending_approvals();
                 match result {
                     Ok(loaded) => {
                         self.dsh_messages = loaded.messages;
@@ -370,6 +403,137 @@ impl App {
                 self.dsh_account_loading = false;
                 self.dsh_account_info = info;
             }
+            AppEvent::DshForward { seq, frame } => {
+                if seq != self.dsh_connect_seq {
+                    return;
+                }
+                match frame {
+                    DshForwardFrame::Ready { client_id, cookie, .. } => {
+                        self.dsh_forward_client_id = Some(client_id);
+                        self.dsh_forward_cookie = Some(cookie);
+                    }
+                    DshForwardFrame::Waterfall { client_id, event, event_id, agent_id, request } => {
+                        if event == "approval/request" {
+                            self.handle_approval_event(client_id, event_id, agent_id, request);
+                        } else if let (Some(client), Some(cookie)) =
+                            (self.dsh_client.clone(), self.dsh_forward_cookie.clone())
+                        {
+                            // 其他 waterfall（例如 ask-user 提问）交由其它已连接 answerer 处理，避免阻塞主机。
+                            tokio::spawn(async move {
+                                let _ = client
+                                    .resolve_forwarded_event(
+                                        &cookie,
+                                        &client_id,
+                                        &event_id,
+                                        serde_json::json!({ "kind": "next" }),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                    DshForwardFrame::Cancelled { event_id } => {
+                        self.cancel_pending_approval(&event_id);
+                    }
+                    DshForwardFrame::Disconnected { error } => {
+                        self.dsh_forward_client_id = None;
+                        self.dsh_forward_cookie = None;
+                        if let Some(err) = error {
+                            let cleared = self.clear_pending_approvals();
+                            if cleared {
+                                self.toast(
+                                    ToastLevel::Warn,
+                                    "DSH 审批事件流已断开，待确认请求已取消；正在重连…",
+                                );
+                            } else {
+                                self.toast(
+                                    ToastLevel::Warn,
+                                    format!("DSH 审批事件流断开：{}（正在重连）", truncate_display(&err, 56)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            AppEvent::DshPermissionApplied { seq, preset, result } => {
+                if seq != self.dsh_connect_seq {
+                    return;
+                }
+                self.dsh_permission_applying = false;
+                match result {
+                    Ok(()) => {
+                        self.toast(
+                            ToastLevel::Success,
+                            format!("当前 DSH 会话权限已设置为：{}", permissions::preset_label(&preset)),
+                        );
+                        self.spawn_refresh_dsh_sessions();
+                    }
+                    Err(e) => {
+                        self.toast(
+                            ToastLevel::Error,
+                            format!("设置当前 DSH 会话权限失败：{e}（新会话仍会按配置应用）"),
+                        );
+                    }
+                }
+            }
+            AppEvent::DshPermissionCatalogLoaded { seq, result } => {
+                if seq != self.dsh_connect_seq {
+                    return;
+                }
+                match result {
+                    Ok(catalog) => {
+                        self.dsh_permission_catalog = Some(catalog);
+                        if self.overlay == Some(OverlayKind::Permissions) {
+                            self.toast(ToastLevel::Info, "已刷新 DSH 权限目录");
+                        }
+                    }
+                    Err(e) => {
+                        self.toast(ToastLevel::Warn, format!("读取 DSH 权限目录失败：{e}"));
+                    }
+                }
+            }
+            AppEvent::ApprovalResolved { result, tool, allowed } => match result {
+                Ok(()) => {}
+                Err(e) => {
+                    self.toast(
+                        ToastLevel::Error,
+                        format!(
+                            "回应 DSH 审批失败（{} {}）：{e}",
+                            if allowed { "允许" } else { "拒绝" },
+                            tool
+                        ),
+                    );
+                }
+            },
+            AppEvent::DshRenameDone { result, title, previous } => match result {
+                Ok(()) => {
+                    self.toast(
+                        ToastLevel::Success,
+                        format!("DSH 会话已重命名：{}", truncate_display(&title, 36)),
+                    );
+                    self.spawn_refresh_dsh_sessions();
+                    if self.overlay == Some(OverlayKind::Sessions) {
+                        let selected_key =
+                            self.history_entries.get(self.history_selected).map(|e| e.key.clone());
+                        self.rebuild_history_entries();
+                        if let Some(key) = selected_key
+                            && let Some(pos) = self.history_entries.iter().position(|e| e.key == key)
+                        {
+                            self.history_selected = pos;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if self.dsh_title.as_deref() == Some(title.as_str()) {
+                        self.dsh_title = Some(previous);
+                    }
+                    self.save_dsh_cache();
+                    self.toast(ToastLevel::Error, format!("重命名 DSH 会话失败：{e}"));
+                }
+            },
+            AppEvent::Exported(result) => match result {
+                Ok(path) => self.toast(ToastLevel::Success, format!("聊天记录已保存：{}", path.display())),
+                Err(e) => self.toast(ToastLevel::Error, format!("保存聊天记录失败：{e}")),
+            },
         }
     }
 }

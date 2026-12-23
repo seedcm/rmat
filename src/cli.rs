@@ -313,6 +313,28 @@ async fn doctor_extras(config: &Config, http: &Client, strata_base_url: &str) {
     }
 
     println!();
+    println!("[权限控制]");
+    println!("  当前范围：{}", crate::permissions::summary(&config.permissions));
+    println!(
+        "  DSH 权限预设：{} · 审批策略：{} · 工作区范围：{}",
+        crate::permissions::preset_label(&config.permissions.dsh_preset),
+        config.permissions.approval_label(),
+        if config.permissions.workspace.trim().is_empty() {
+            "服务端默认".to_string()
+        } else {
+            config.permissions.workspace.trim().to_string()
+        }
+    );
+    println!(
+        "  允许的工具类别：写入/修改 {} · 执行命令 {} · 网络访问 {} · 其他 {}",
+        if config.permissions.allow_write { "允许" } else { "禁止" },
+        if config.permissions.allow_exec { "允许" } else { "禁止" },
+        if config.permissions.allow_network { "允许" } else { "禁止" },
+        if config.permissions.allow_other { "允许" } else { "禁止" }
+    );
+    println!("  说明：权限预设与审批在在线 DSH 会话生效；本地 Strata / 自定义提供方为纯对话，不执行工具。");
+
+    println!();
     println!("[模型提供方]");
     let discovery = providers::discover_all(&config.providers, http, &[strata_base_url.to_string()]).await;
     if discovery.states.is_empty() {
@@ -556,13 +578,16 @@ async fn ask_dsh(
         bail!("--model 需要 provider/model 形式，例如 strata-local/qwen4-35b-a3b-compact");
     }
     let configured = DshModelSelection::parse_config(&config.dsh.model);
+    let workspace = if !config.permissions.workspace.trim().is_empty() {
+        config.permissions.workspace.trim().to_string()
+    } else {
+        config.dsh.default_cwd.clone()
+    };
     let sid = match &session {
         Some(sid) => sid.clone(),
         None => {
-            let created = client
-                .create_session(Some(config.dsh.default_cwd.as_str()))
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
+            let created =
+                client.create_session(Some(workspace.as_str())).await.map_err(|e| anyhow!(e.to_string()))?;
             let selection = explicit_model.clone().or(configured);
             if let Some(sel) = selection {
                 client.select_model(&created.session_id, &sel).await.map_err(|e| anyhow!(e.to_string()))?;
@@ -570,6 +595,13 @@ async fn ask_dsh(
             created.session_id
         }
     };
+    let preset = config.permissions.dsh_preset.trim();
+    if !preset.is_empty() {
+        client
+            .set_permission_preset(&sid, preset)
+            .await
+            .map_err(|e| anyhow!("设置 DSH 权限预设失败：{e}"))?;
+    }
     if session.is_some()
         && let Some(sel) = explicit_model
     {

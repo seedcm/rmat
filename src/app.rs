@@ -4,8 +4,12 @@
 
 mod events;
 mod keys;
+pub(crate) mod perm;
+mod queue;
+mod session_ops;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,13 +19,17 @@ use tokio::task::JoinHandle;
 
 use crate::config::*;
 use crate::dsh::*;
+use crate::dsh_stream::DshForwardFrame;
+use crate::export::{self, ExportOptions};
 use crate::hardware::{self, HardwareInfo};
 use crate::input::InputEditor;
 use crate::model::*;
 use crate::openai::*;
+use crate::permissions::{self, ToolCategory};
 use crate::providers::{self, BalanceStatus, ProviderDiscovery, ProviderState};
 use crate::session::*;
 use crate::strata::*;
+use crate::sysmon::{self, SystemMetrics};
 use crate::theme::ThemeKind;
 use crate::util::{byte_index, human_tokens, plain_title, relative_time, truncate_display};
 
@@ -62,6 +70,11 @@ pub enum OverlayKind {
     Params,
     Usage,
     Backends,
+    Permissions,
+    Queue,
+    Confirm,
+    Rename,
+    Save,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +265,18 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "clear", usage: "/clear", desc: "清空当前会话内容" },
     CommandSpec { name: "reasoning", usage: "/reasoning", desc: "显示/隐藏右侧思考过程窗格" },
     CommandSpec { name: "usage", usage: "/usage", desc: "查看 token 消耗与在线余额" },
+    CommandSpec {
+        name: "permissions",
+        usage: "/permissions",
+        desc: "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围（F9）",
+    },
+    CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
+    CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
+    CommandSpec {
+        name: "save",
+        usage: "/save [路径]",
+        desc: "保存当前聊天记录到本地（可指定保存路径与格式）",
+    },
     CommandSpec { name: "sidebar", usage: "/sidebar", desc: "显示/隐藏侧栏" },
     CommandSpec { name: "theme", usage: "/theme", desc: "切换主题（极光 / 余烬 / 单色）" },
     CommandSpec { name: "quit", usage: "/quit", desc: "退出 MT" },
@@ -314,6 +339,49 @@ pub struct BackendEntry {
     pub current: bool,
 }
 
+/// 排队等待执行的用户需求。
+#[derive(Debug, Clone)]
+pub struct QueueItem {
+    pub id: u64,
+    pub text: String,
+    pub backend: BackendKind,
+    pub created_at: i64,
+}
+
+/// 需要用户在弹窗中确认的 DSH 工具审批请求。
+#[derive(Debug, Clone)]
+pub struct ApprovalPrompt {
+    pub client_id: String,
+    pub event_id: String,
+    pub agent_id: String,
+    pub tool_name: String,
+    pub call_id: Option<String>,
+    pub reason: Option<String>,
+    pub display_reason: Option<String>,
+    pub request_excerpt: String,
+    pub category: ToolCategory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmMode {
+    Menu,
+    Supplement,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueEditState {
+    pub index: usize,
+    pub editor: InputEditor,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveState {
+    pub path: InputEditor,
+    pub focus: usize,
+    pub include_reasoning: bool,
+    pub include_tools: bool,
+}
+
 #[derive(Debug)]
 pub enum AppEvent {
     StrataInit {
@@ -326,6 +394,7 @@ pub enum AppEvent {
         result: Result<String, String>,
     },
     HardwareDetected(HardwareInfo),
+    HardwareUsage(SystemMetrics),
     ProvidersDiscovered(ProviderDiscovery),
     ProviderBalance {
         provider_id: String,
@@ -350,6 +419,7 @@ pub enum AppEvent {
         sessions: Vec<DshSessionSummary>,
         catalog: DshModelCatalog,
         verify: DshVerifyInfo,
+        permission_catalog: DshPermissionCatalog,
     },
     DshConnectFailed {
         seq: u64,
@@ -387,6 +457,30 @@ pub enum AppEvent {
         seq: u64,
         info: DshAccountInfo,
     },
+    DshForward {
+        seq: u64,
+        frame: DshForwardFrame,
+    },
+    DshPermissionApplied {
+        seq: u64,
+        preset: String,
+        result: Result<(), String>,
+    },
+    DshPermissionCatalogLoaded {
+        seq: u64,
+        result: Result<DshPermissionCatalog, String>,
+    },
+    ApprovalResolved {
+        result: Result<(), String>,
+        tool: String,
+        allowed: bool,
+    },
+    DshRenameDone {
+        result: Result<(), String>,
+        title: String,
+        previous: String,
+    },
+    Exported(Result<PathBuf, String>),
 }
 
 pub const HARDWARE_SOURCE_GPU_FALLBACK: &str = "strata";
@@ -486,6 +580,34 @@ pub struct App {
 
     pub help_scroll: usize,
     pub last_ctrl_c: Option<Instant>,
+
+    // 实时硬件使用率
+    pub metrics: SystemMetrics,
+    pub monitor_task: Option<JoinHandle<()>>,
+
+    // 排队需求与 DSH 审批
+    pub queue: Vec<QueueItem>,
+    pub queue_selected: usize,
+    pub queue_paused: bool,
+    pub queue_next_id: u64,
+    pub queue_editor: Option<QueueEditState>,
+    pub approval_queue: VecDeque<ApprovalPrompt>,
+    pub confirm_selected: usize,
+    pub confirm_mode: ConfirmMode,
+    pub confirm_editor: InputEditor,
+    pub current_request_text: Option<String>,
+    pub dsh_forward_task: Option<JoinHandle<()>>,
+    pub dsh_forward_client_id: Option<String>,
+    /// 事件流专用 API Cookie：$events/result 必须由同一 Peer（同 Cookie）回传。
+    pub dsh_forward_cookie: Option<String>,
+    pub dsh_permission_catalog: Option<DshPermissionCatalog>,
+    pub dsh_permission_applying: bool,
+
+    // 权限、重命名与导出
+    pub permissions_selected: usize,
+    pub permissions_editor: Option<InputEditor>,
+    pub rename_editor: InputEditor,
+    pub save_state: Option<SaveState>,
 }
 
 impl App {
@@ -623,6 +745,27 @@ impl App {
             backend_scroll: 0,
             help_scroll: 0,
             last_ctrl_c: None,
+            metrics: SystemMetrics::default(),
+            monitor_task: None,
+            queue: Vec::new(),
+            queue_selected: 0,
+            queue_paused: false,
+            queue_next_id: 0,
+            queue_editor: None,
+            approval_queue: VecDeque::new(),
+            confirm_selected: 0,
+            confirm_mode: ConfirmMode::Menu,
+            confirm_editor: InputEditor::new(Vec::new()),
+            current_request_text: None,
+            dsh_forward_task: None,
+            dsh_forward_client_id: None,
+            dsh_forward_cookie: None,
+            dsh_permission_catalog: None,
+            dsh_permission_applying: false,
+            permissions_selected: 0,
+            permissions_editor: None,
+            rename_editor: InputEditor::new(Vec::new()),
+            save_state: None,
         }
     }
 
@@ -631,6 +774,23 @@ impl App {
     pub fn startup(&mut self) {
         self.spawn_strata_init();
         self.spawn_hardware_detect();
+        if let Some(task) = self.monitor_task.take() {
+            task.abort();
+        }
+        {
+            let (metric_tx, mut metric_rx) = tokio::sync::mpsc::unbounded_channel();
+            let app_tx = self.tx.clone();
+            let handle = tokio::spawn(async move {
+                let sampler = sysmon::spawn_monitor(metric_tx);
+                while let Some(metrics) = metric_rx.recv().await {
+                    if app_tx.send(AppEvent::HardwareUsage(metrics)).is_err() {
+                        break;
+                    }
+                }
+                sampler.abort();
+            });
+            self.monitor_task = Some(handle);
+        }
         if let Some(account) = self.dsh_account.clone() {
             self.spawn_dsh_connect(account, false);
         } else if self.backend == BackendKind::Dsh {
@@ -643,6 +803,12 @@ impl App {
             task.abort();
         }
         if let Some(task) = self.dsh_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.monitor_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.dsh_forward_task.take() {
             task.abort();
         }
         if self.local_generating {
@@ -1438,6 +1604,9 @@ impl App {
         if kind == self.backend {
             return true;
         }
+        if self.block_if_pipeline_busy("切换后端") {
+            return false;
+        }
         match kind {
             BackendKind::Dsh => {
                 if self.local_generating {
@@ -1523,14 +1692,15 @@ impl App {
 
     // ───────────────────────────── OpenAI 兼容对话 ─────────────────────────────
 
-    pub(crate) fn send_openai_like(&mut self, text: String) {
+    pub(crate) fn send_openai_like(&mut self, text: String) -> bool {
         if text.trim().is_empty() {
-            return;
+            return false;
         }
         if self.local_generating {
             self.toast(ToastLevel::Warn, "本地回复生成中：按 Esc 取消，或等待完成");
-            return;
+            return false;
         }
+        let request_text = text.trim().to_string();
         let (endpoint, prompt_budget) = match self.backend.clone() {
             BackendKind::Strata => {
                 let model = self.effective_local_model();
@@ -1549,20 +1719,20 @@ impl App {
             BackendKind::Provider(id) => {
                 let Some(provider) = self.find_provider(&id).cloned() else {
                     self.toast(ToastLevel::Error, format!("模型提供方 {id} 不存在，请按 F2 重新选择"));
-                    return;
+                    return false;
                 };
                 let Some(model) = self.effective_provider_model(&provider) else {
                     self.toast(
                         ToastLevel::Warn,
                         format!("提供方 {} 没有可用模型：请检查配置或按 F2 重新探测", provider.name()),
                     );
-                    return;
+                    return false;
                 };
                 let base_url = match normalize_v1_base(&provider.config.base_url) {
                     Ok(b) => b,
                     Err(e) => {
                         self.toast(ToastLevel::Error, format!("提供方 {} 的地址无效：{e}", provider.name()));
-                        return;
+                        return false;
                     }
                 };
                 let model_ctx = provider.models.iter().find(|m| m.id == model).and_then(|m| m.context_length);
@@ -1578,7 +1748,7 @@ impl App {
                 };
                 (endpoint, self.prompt_budget(ctx))
             }
-            BackendKind::Dsh => return,
+            BackendKind::Dsh => return false,
         };
 
         self.local_session.backend = self.backend.key();
@@ -1618,7 +1788,9 @@ impl App {
             .await;
             let _ = tx.send(AppEvent::LocalDone { seq, session_id: sid, assistant_id: aid, result });
         });
+        self.current_request_text = Some(request_text);
         self.local_task = Some(handle);
+        true
     }
 
     pub(crate) fn cancel_local(&mut self) {
@@ -1639,12 +1811,18 @@ impl App {
             });
         }
         self.save_local_session();
-        self.toast(ToastLevel::Info, "已取消本地生成");
+        self.current_request_text = None;
+        let paused = self.pause_queue_for_cancel();
+        if paused {
+            self.toast(ToastLevel::Info, "已取消本地生成；排队请求已暂停（按 F10 管理或恢复）");
+        } else {
+            self.toast(ToastLevel::Info, "已取消本地生成");
+        }
     }
 
     pub(crate) fn new_local_session(&mut self) -> bool {
-        if self.local_generating {
-            self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
+        if self.local_generating || !self.queue.is_empty() {
+            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
             return false;
         }
         if self.local_session.has_conversation() {
@@ -1660,8 +1838,8 @@ impl App {
     }
 
     pub(crate) fn clear_local(&mut self) {
-        if self.local_generating {
-            self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
+        if self.local_generating || !self.queue.is_empty() {
+            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
             return;
         }
         self.local_session.messages.clear();
@@ -1679,8 +1857,8 @@ impl App {
     }
 
     pub(crate) fn load_local_session(&mut self, id: &str) {
-        if self.local_generating {
-            self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
+        if self.local_generating || !self.queue.is_empty() {
+            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
             return;
         }
         match self.store.load(id) {
@@ -1751,6 +1929,12 @@ impl App {
         if let Some(task) = self.dsh_task.take() {
             task.abort();
         }
+        if let Some(task) = self.dsh_forward_task.take() {
+            task.abort();
+        }
+        self.clear_pending_approvals();
+        self.dsh_forward_client_id = None;
+        self.dsh_forward_cookie = None;
         self.dsh_polling = false;
         self.dsh_turn_seq += 1;
         self.spawn_dsh_connect(account, true);
@@ -1777,13 +1961,28 @@ impl App {
                 let verify = client.verify_login().await?;
                 let sessions = client.list_sessions().await?;
                 let catalog = client.model_catalog().await?;
-                Ok::<_, DshError>((verify, sessions, catalog))
+                let permission_catalog = match client.permission_catalog().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let mut fallback = DshPermissionCatalog::fallback();
+                        fallback.note = Some(format!("读取权限目录失败：{e}"));
+                        fallback
+                    }
+                };
+                Ok::<_, DshError>((verify, sessions, catalog, permission_catalog))
             }
             .await;
             match result {
-                Ok((verify, sessions, catalog)) => {
-                    let _ =
-                        tx.send(AppEvent::DshConnected { seq, client, account, sessions, catalog, verify });
+                Ok((verify, sessions, catalog, permission_catalog)) => {
+                    let _ = tx.send(AppEvent::DshConnected {
+                        seq,
+                        client,
+                        account,
+                        sessions,
+                        catalog,
+                        verify,
+                        permission_catalog,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::DshConnectFailed { seq, error: e.to_string() });
@@ -1811,9 +2010,20 @@ impl App {
     }
 
     pub fn logout_dsh(&mut self) {
+        if self.pipeline_busy() {
+            self.toast(
+                ToastLevel::Warn,
+                "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列后再退出登录",
+            );
+            return;
+        }
         if let Some(task) = self.dsh_task.take() {
             task.abort();
         }
+        if let Some(task) = self.dsh_forward_task.take() {
+            task.abort();
+        }
+        self.clear_pending_approvals();
         self.dsh_connect_seq += 1;
         self.dsh_turn_seq += 1;
         self.login_in_progress = false;
@@ -1835,8 +2045,15 @@ impl App {
         self.dsh_selected_model = DshModelSelection::parse_config(&self.config.dsh.model);
         self.dsh_account_info = DshAccountInfo::default();
         self.dsh_account_loading = false;
+        self.dsh_permission_catalog = None;
+        self.dsh_permission_applying = false;
+        self.dsh_forward_client_id = None;
+        self.dsh_forward_cookie = None;
         self.login_form = LoginForm::build(None, &self.config.dsh.url);
-        if matches!(self.overlay, Some(OverlayKind::Dsh) | Some(OverlayKind::Login)) {
+        if matches!(
+            self.overlay,
+            Some(OverlayKind::Dsh) | Some(OverlayKind::Login) | Some(OverlayKind::Confirm)
+        ) {
             self.overlay = None;
         }
         if self.backend == BackendKind::Dsh {
@@ -1897,7 +2114,9 @@ impl App {
         }
         self.dsh_turn_seq += 1;
         self.dsh_polling = false;
+        self.current_request_text = None;
         self.dsh_run_state.running = false;
+        self.clear_pending_approvals();
         self.dsh_messages.push(Message::system("已请求取消当前回合…"));
         if let Some(client) = self.dsh_client.clone() {
             let tx = self.tx.clone();
@@ -1913,27 +2132,38 @@ impl App {
                 }
             });
         }
-        self.toast(ToastLevel::Info, "已请求取消当前 DSH 回合");
+        let paused = self.pause_queue_for_cancel();
+        if paused {
+            self.toast(ToastLevel::Info, "已请求取消当前 DSH 回合；排队请求已暂停（按 F10 管理）");
+        } else {
+            self.toast(ToastLevel::Info, "已请求取消当前 DSH 回合");
+        }
     }
 
-    pub(crate) fn send_dsh(&mut self, text: String) {
+    pub(crate) fn send_dsh(&mut self, text: String) -> bool {
         if text.trim().is_empty() {
-            return;
+            return false;
         }
         if !matches!(self.dsh_status, DshConnStatus::Connected) || self.dsh_client.is_none() {
             self.open_login();
             self.toast(ToastLevel::Warn, "请先登录在线 DSH");
-            return;
+            return false;
         }
         if self.dsh_polling {
-            self.toast(ToastLevel::Warn, "DSH 正在运行中：按 Esc 取消或稍候");
-            return;
+            self.toast(ToastLevel::Warn, "DSH 正在运行中：可按 Esc 取消，或等待完成");
+            return false;
         }
-        let Some(client) = self.dsh_client.clone() else { return };
-        let cwd = {
-            let c = self.config.dsh.default_cwd.trim();
-            (!c.is_empty()).then(|| c.to_string())
+        let Some(client) = self.dsh_client.clone() else { return false };
+        let request_text = text.trim().to_string();
+        // 工作区范围：权限设置里的工作区优先，其次兼容旧的 dsh.default_cwd。
+        let workspace = if !self.config.permissions.workspace.trim().is_empty() {
+            self.config.permissions.workspace.trim().to_string()
+        } else {
+            self.config.dsh.default_cwd.trim().to_string()
         };
+        let cwd = (!workspace.is_empty()).then_some(workspace);
+        let permission_preset = self.config.permissions.dsh_preset.trim().to_string();
+        let existing_permission = self.current_dsh_permission();
         let selected_model = self.dsh_selected_model.clone();
         let catalog_default = self.dsh_catalog.as_ref().and_then(|c| c.default_selection());
         let existing = self.dsh_active_session.clone();
@@ -1950,8 +2180,14 @@ impl App {
 
         let tx = self.tx.clone();
         let handle = tokio::spawn(async move {
+            let mut needs_preset = !permission_preset.is_empty();
             let sid = match existing {
-                Some(sid) => sid,
+                Some(sid) => {
+                    if existing_permission.as_deref() == Some(permission_preset.as_str()) {
+                        needs_preset = false;
+                    }
+                    sid
+                }
                 None => match client.create_session(cwd.as_deref()).await {
                     Ok(created) => {
                         let sid = created.session_id.clone();
@@ -1985,6 +2221,16 @@ impl App {
                     }
                 },
             };
+            // 权限范围在每次执行前按用户配置强制应用，避免旧会话沿用更宽的权限。
+            if needs_preset && let Err(e) = client.set_permission_preset(&sid, &permission_preset).await {
+                let _ = tx.send(AppEvent::DshTurnFinished {
+                    turn_seq,
+                    session_id: sid,
+                    result: Err(format!("设置 DSH 权限预设失败：{e}")),
+                    sessions: None,
+                });
+                return;
+            }
             let update_tx = tx.clone();
             let update_sid = sid.clone();
             let result = client
@@ -2004,12 +2250,14 @@ impl App {
                 sessions: Some(sessions),
             });
         });
+        self.current_request_text = Some(request_text);
         self.dsh_task = Some(handle);
+        true
     }
 
     pub(crate) fn new_dsh_session(&mut self) -> bool {
-        if self.dsh_polling {
-            self.toast(ToastLevel::Warn, "DSH 正在运行中：请先按 Esc 取消");
+        if self.dsh_polling || !self.queue.is_empty() {
+            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
             return false;
         }
         if !matches!(self.dsh_status, DshConnStatus::Connected) {
@@ -2204,6 +2452,9 @@ impl App {
     }
 
     pub(crate) fn apply_history_selection(&mut self) {
+        if self.block_if_pipeline_busy("打开历史会话") {
+            return;
+        }
         let Some(entry) = self.history_entries.get(self.history_selected).cloned() else { return };
         if entry.is_new {
             self.new_session();
@@ -2603,6 +2854,17 @@ impl App {
             "clear" => self.clear_current(),
             "reasoning" => self.toggle_reasoning(),
             "usage" => self.open_usage_overlay(),
+            "permissions" | "perm" => self.open_permissions_overlay(),
+            "queue" => self.open_queue_overlay(),
+            "rename" => {
+                let arg = args.trim();
+                if arg.is_empty() {
+                    self.open_rename_overlay();
+                } else {
+                    self.rename_with_title(arg);
+                }
+            }
+            "save" => self.execute_save_command(args),
             "sidebar" => self.toggle_sidebar(),
             "theme" => {
                 self.theme = self.theme.next();
@@ -2644,6 +2906,19 @@ impl App {
             self.providers.iter().filter(|p| p.config.kind == ProviderKind::Local).count(),
             self.config.params.summary(),
             if self.config.params.auto { "自动" } else { "手动" }
+        ));
+        lines.push(format!(
+            "• 权限范围：{}；当前 DSH 会话权限：{}（F9 调整）",
+            permissions::summary(&self.config.permissions),
+            self.current_dsh_permission()
+                .map(|p| permissions::preset_label(&p))
+                .unwrap_or_else(|| "—".to_string())
+        ));
+        lines.push(format!(
+            "• 排队请求：{} 项（{}）；待确认审批：{} 项",
+            self.queue.len(),
+            if self.queue_paused { "已暂停" } else { "自动执行" },
+            self.approval_queue.len()
         ));
         let totals = self.session_token_totals();
         lines.push(format!(
@@ -2852,5 +3127,184 @@ mod tests {
         let t = collapse_ws("a\n b   c");
         assert_eq!(t, "a b c");
         assert_eq!(take_chars("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn queue_management_edit_reorder_delete_and_pause_dispatch() {
+        let (mut app, root) = test_app();
+        app.local_generating = true;
+        app.enqueue_request("一".into());
+        app.enqueue_request("二".into());
+        app.enqueue_request("三".into());
+        assert_eq!(app.queue.len(), 3);
+        assert_eq!(app.queue_selected, 0);
+        app.queue_select_delta(1);
+        assert_eq!(app.queue_selected, 1);
+        app.queue_move_selected(-1);
+        assert_eq!(app.queue[0].text, "二");
+        assert_eq!(app.queue[1].text, "一");
+        assert_eq!(app.queue_selected, 0);
+        app.queue_start_edit_selected();
+        app.queue_editor.as_mut().unwrap().editor.set_text("二（修改）".to_string());
+        app.queue_save_edit();
+        assert_eq!(app.queue[0].text, "二（修改）");
+        app.queue_toggle_pause();
+        assert!(app.queue_paused);
+        app.queue_delete_selected();
+        assert_eq!(app.queue.len(), 2);
+        app.queue_toggle_pause();
+        assert!(!app.queue_paused);
+        app.enqueue_request("四".into());
+        assert_eq!(app.queue.last().unwrap().text, "四");
+        assert_eq!(app.queue.len(), 3);
+
+        // 切到未连接的 DSH 后恢复队列：无法发送时保留队列并自动暂停
+        app.local_generating = false;
+        app.backend = BackendKind::Dsh;
+        app.dsh_status = DshConnStatus::Disconnected;
+        app.dsh_client = None;
+        app.dsh_polling = false;
+        app.queue_toggle_pause();
+        assert!(app.queue_paused);
+        assert_eq!(app.queue.len(), 3);
+        app.on_request_finished();
+        assert_eq!(app.queue.len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approval_popup_supplement_and_policy_auto_decisions() {
+        let (mut app, root) = test_app();
+        app.backend = BackendKind::Dsh;
+        app.config.permissions.approval = "ask".into();
+        app.config.permissions.allow_write = true;
+        app.current_request_text = Some("原任务".into());
+        let ev = || serde_json::json!({"toolName":"write","callId":"c1","reason":"写入文件"});
+        app.handle_approval_event("cid".into(), "ev1".into(), "agent".into(), ev());
+        assert_eq!(app.approval_queue.len(), 1);
+        assert_eq!(app.overlay, Some(OverlayKind::Confirm));
+        app.handle_approval_event("cid".into(), "ev2".into(), "agent".into(), ev());
+        assert_eq!(app.approval_queue.len(), 2);
+        app.cancel_pending_approval("ev2");
+        assert_eq!(app.approval_queue.len(), 1);
+        app.confirm_editor.set_text("请改用只读方式".to_string());
+        app.submit_approval_supplement();
+        assert!(app.approval_queue.is_empty());
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.queue.len(), 1);
+        assert!(app.queue[0].text.contains("原任务"));
+        assert!(app.queue[0].text.contains("补充要求"));
+        assert!(app.queue[0].text.contains("请改用只读方式"));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 工具类别禁止 → 自动拒绝，不弹窗
+        let (mut app2, root2) = test_app();
+        app2.backend = BackendKind::Dsh;
+        app2.config.permissions.allow_write = false;
+        app2.handle_approval_event("c".into(), "e1".into(), "a".into(), ev());
+        assert!(app2.approval_queue.is_empty());
+        assert_eq!(app2.overlay, None);
+        assert!(app2.toast.as_ref().is_some_and(|t| t.text.contains("已按权限范围拒绝")));
+
+        // 策略 auto_deny
+        app2.config.permissions.allow_write = true;
+        app2.config.permissions.approval = "auto_deny".into();
+        app2.handle_approval_event("c".into(), "e2".into(), "a".into(), ev());
+        assert!(app2.approval_queue.is_empty());
+        assert!(app2.toast.as_ref().is_some_and(|t| t.text.contains("自动拒绝")));
+
+        // 策略 auto_allow
+        app2.config.permissions.approval = "auto_allow".into();
+        app2.handle_approval_event("c".into(), "e3".into(), "a".into(), ev());
+        assert!(app2.approval_queue.is_empty());
+        assert!(app2.toast.as_ref().is_some_and(|t| t.text.contains("自动批准")));
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn permissions_overlay_cycles_presets_and_persists() {
+        let (mut app, root) = test_app();
+        app.open_permissions_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Permissions));
+        let before = app.config.permissions.dsh_preset.clone();
+        app.adjust_permission_row(0, 1);
+        assert_ne!(app.config.permissions.dsh_preset, before);
+        app.adjust_permission_row(0, -1);
+        assert_eq!(app.config.permissions.dsh_preset, before);
+        app.adjust_permission_row(1, 1);
+        assert_eq!(app.config.permissions.approval, "auto_allow");
+        assert!(app.config.permissions.allow_write);
+        app.adjust_permission_row(2, 1);
+        assert!(!app.config.permissions.allow_write);
+        app.adjust_permission_row(3, 1);
+        assert!(!app.config.permissions.allow_exec);
+        app.adjust_permission_row(4, 1);
+        assert!(!app.config.permissions.allow_network);
+        app.adjust_permission_row(5, 1);
+        assert!(!app.config.permissions.allow_other);
+        app.start_permission_workspace_edit();
+        app.permissions_editor.as_mut().unwrap().set_text(" /tmp/mt-ws/ ".to_string());
+        app.save_permission_workspace_edit();
+        assert_eq!(app.config.permissions.workspace, "/tmp/mt-ws");
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert_eq!(saved.permissions.dsh_preset, before);
+        assert_eq!(saved.permissions.approval, "auto_allow");
+        assert!(!saved.permissions.allow_write);
+        assert_eq!(saved.permissions.workspace, "/tmp/mt-ws");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_local_session_updates_header_store_and_overlay() {
+        let (mut app, root) = test_app();
+        app.local_session.messages.push(Message::user("hi"));
+        app.local_session.messages.push(Message::assistant("yo"));
+        app.local_session.touch();
+        app.save_local_session();
+        app.rename_with_title("  新标题  ");
+        assert_eq!(app.local_session.title, "新标题");
+        let loaded = app.store.load(&app.local_session.id).unwrap().unwrap();
+        assert_eq!(loaded.title, "新标题");
+        app.open_rename_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Rename));
+        assert_eq!(app.rename_editor.text, "新标题");
+        app.rename_editor.set_text("   ".to_string());
+        app.submit_rename();
+        assert_eq!(app.local_session.title, "新标题");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn save_command_exports_local_session_to_user_path() {
+        let root = std::env::temp_dir().join(format!("mt-app-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        app.local_session.title = "保存测试".into();
+        app.local_session.messages.push(Message::user("保存测试问题"));
+        let mut answer = Message::assistant("保存测试回答");
+        answer.reasoning = Some("内部思考".into());
+        app.local_session.messages.push(answer);
+        let path = root.join("out").join("chat.md");
+        app.execute_save_command(path.to_str().unwrap());
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap().unwrap();
+        match event {
+            AppEvent::Exported(Ok(saved)) => assert_eq!(saved, path),
+            other => panic!("unexpected export event: {other:?}"),
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# 保存测试"));
+        assert!(text.contains("保存测试回答"));
+        assert!(text.contains("内部思考"));
+        let json_path = root.join("out").join("chat.json");
+        app.execute_save_command(json_path.to_str().unwrap());
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, AppEvent::Exported(Ok(_))));
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(value["title"], "保存测试");
+        assert_eq!(value["messages"][1]["reasoning"], "内部思考");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

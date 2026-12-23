@@ -14,6 +14,7 @@ use crate::app::{App, DshConnStatus, OverlayKind, ToastLevel};
 use crate::config::{BackendKind, format_clock};
 use crate::model::{Message, MessageStats, Role};
 use crate::strata::StrataLifecycle;
+use crate::sysmon;
 use crate::theme::Palette;
 use crate::util::{human_tokens, plain_title, spinner_frame, truncate_display, wrap_line};
 
@@ -39,15 +40,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let status_h: u16 = 1;
 
     let main = Rect::new(main_x, area.y, main_w, area.height);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(header_h),
-            Constraint::Min(3),
-            Constraint::Length(input_h),
-            Constraint::Length(status_h),
-        ])
-        .split(main);
+    let queue_h = queue_panel_height(app);
+    let mut constraints = vec![Constraint::Length(header_h), Constraint::Min(3)];
+    if queue_h > 0 {
+        constraints.push(Constraint::Length(queue_h));
+    }
+    constraints.push(Constraint::Length(input_h));
+    constraints.push(Constraint::Length(status_h));
+    let chunks = Layout::default().direction(Direction::Vertical).constraints(constraints).split(main);
 
     if show_sidebar {
         let side = Rect::new(area.x, area.y, sidebar_w, area.height);
@@ -56,11 +56,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let header_area = chunks[0];
     let transcript_area = chunks[1];
-    let input_area = chunks[2];
-    let status_area = chunks[3];
+    let queue_idx = usize::from(queue_h > 0);
+    let queue_area = (queue_h > 0).then(|| chunks[2]);
+    let input_area = chunks[2 + queue_idx];
+    let status_area = chunks[3 + queue_idx];
 
     draw_header(frame, header_area, app, &p);
     draw_transcript(frame, transcript_area, app, &p);
+    if let Some(area) = queue_area {
+        draw_queue_panel(frame, area, app, &p);
+    }
     draw_input(frame, input_area, app, &p, &input_layout);
     draw_status_bar(frame, status_area, app, &p);
 
@@ -78,6 +83,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(OverlayKind::Params) => overlays::draw_params(frame, app, &p),
         Some(OverlayKind::Usage) => overlays::draw_usage(frame, app, &p),
         Some(OverlayKind::Backends) => overlays::draw_backends(frame, app, &p),
+        Some(OverlayKind::Permissions) => overlays::draw_permissions(frame, app, &p),
+        Some(OverlayKind::Queue) => overlays::draw_queue(frame, app, &p),
+        Some(OverlayKind::Confirm) => overlays::draw_confirm(frame, app, &p),
+        Some(OverlayKind::Rename) => overlays::draw_rename(frame, app, &p),
+        Some(OverlayKind::Save) => overlays::draw_save(frame, app, &p),
         None => {}
     }
 }
@@ -124,7 +134,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     // 品牌区
-    if area.height >= 26 {
+    if area.height >= 40 {
         for raw in [
             "███╗   ███╗ ████████╗",
             "████╗ ████║ ╚══██╔══╝",
@@ -149,6 +159,14 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     }
     lines.push(Line::from(""));
 
+    // 实时系统硬件监视（Logo 下方）
+    lines.push(Line::from(Span::styled(
+        "系统监控 · 实时",
+        Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+    )));
+    lines.extend(monitor_lines(app, p, w));
+    lines.push(Line::from(""));
+
     // 后端卡片
     lines.push(Line::from(Span::styled(
         "后端 · F2 切换",
@@ -164,8 +182,8 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
     )));
     let used = lines.len();
-    // 底部：1 行空行 + 1 行分隔线 + 4 行快捷键
-    let footer_height = 5usize;
+    // 底部：1 行空行 + 1 行分隔线 + 5 行快捷键
+    let footer_height = 6usize;
     let footer_top = area.y + area.height.saturating_sub(footer_height as u16);
     let avail_sessions =
         (inner.height as usize).saturating_sub(used).saturating_sub(footer_height + 1).max(1);
@@ -187,18 +205,22 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             Span::styled(" 模型", Style::default().fg(p.muted)),
         ]),
         Line::from(vec![
+            key_span("F3", p),
+            Span::styled(" 历史  ", Style::default().fg(p.muted)),
             key_span("F7", p),
-            Span::styled(" 参数  ", Style::default().fg(p.muted)),
-            key_span("F8", p),
-            Span::styled(" 用量", Style::default().fg(p.muted)),
+            Span::styled(" 参数", Style::default().fg(p.muted)),
         ]),
         Line::from(vec![
             key_span("F6", p),
             Span::styled(" DSH ", Style::default().fg(p.muted)),
-            key_span("/", p),
-            Span::styled(" 命令 ", Style::default().fg(p.muted)),
-            key_span("?", p),
-            Span::styled(" 帮助", Style::default().fg(p.muted)),
+            key_span("F8", p),
+            Span::styled(" 用量", Style::default().fg(p.muted)),
+        ]),
+        Line::from(vec![
+            key_span("F9", p),
+            Span::styled(" 权限  ", Style::default().fg(p.muted)),
+            key_span("F10", p),
+            Span::styled(" 队列", Style::default().fg(p.muted)),
         ]),
     ];
     for (offset, line) in lines.into_iter().enumerate() {
@@ -598,6 +620,12 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             Some(provider) => right.push(dot(&format!("{} · 不可达", provider.config.kind.label()), p.red)),
             None => right.push(dot("提供方未找到", p.red)),
         },
+    }
+    if !app.queue.is_empty() {
+        right.push(Span::styled(
+            format!("  排队 {} 项{}", app.queue.len(), if app.queue_paused { "（暂停）" } else { "" }),
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        ));
     }
     let totals = app.session_token_totals();
     if totals.total_tokens > 0 {
@@ -1328,25 +1356,44 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         format!("   {}", truncate_display(&app.config.params.summary(), width.saturating_sub(4))),
         Style::default().fg(p.text),
     )));
+    lines.push(Line::from(vec![
+        Span::styled(" 权限控制 ", Style::default().fg(p.panel).bg(p.purple).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  {}  · F9 调整", crate::permissions::summary(&app.config.permissions)),
+            Style::default().fg(p.muted),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        "   在线 DSH 工具审批会弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；权限预设与工具类别按 F9 设置。",
+        Style::default().fg(p.muted),
+    )));
     lines.push(Line::from(""));
 
     lines.push(Line::from(vec![
         Span::styled(" 快速开始 ", Style::default().fg(p.panel).bg(p.accent2).add_modifier(Modifier::BOLD)),
         Span::styled(
-            "  Enter 发送 · Ctrl+N 新会话 · Shift+Enter / Ctrl+J 换行 · 输入 / 打开命令菜单",
+            "  Enter 发送 / 生成中自动排队 · Ctrl+N 新会话 · Shift+Enter / Ctrl+J 换行 · 输入 / 打开命令菜单",
             Style::default().fg(p.text),
         ),
     ]));
     lines.push(Line::from(Span::styled(
-        "   F2 后端与提供方  ·  F3 历史记录  ·  F4 Strata  ·  F5 模型  ·  F7 参数  ·  F8 用量与余额  ·  ? 全部快捷键",
+        "   F2 后端与提供方 · F3 历史 · F4 Strata · F5 模型 · F7 参数 · F8 用量 · F9 权限 · F10 队列 · ? 全部快捷键",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
-        "   左右分栏：左侧显示执行过程与结果，右侧显示思考过程；PgUp/PgDn 滚动左侧，Ctrl+PgUp/PgDn 滚动右侧。",
+        "   左右分栏：左侧执行过程与结果，右侧思考过程；PgUp/PgDn 滚动左侧，Ctrl+PgUp/PgDn 滚动右侧。",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
-        "   隐私：本地 Strata / 本地模型模式下推理只在本机进行；在线 DSH 与在线模型仅在你主动选择后才会连接。",
+        "   排队：输入框上方固定显示带编号的排队需求；Alt+↑↓ 选择，Alt+Shift+↑↓ 排序，Alt+E 编辑，Alt+D 删除，F10 管理。",
+        Style::default().fg(p.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        "   会话：/rename [新名称] 重命名；/save [路径] 导出聊天记录（.md/.json/.txt，可指定保存路径）。",
+        Style::default().fg(p.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        "   隐私：本地 Strata / 本地模型推理只在本机进行；在线 DSH 与在线模型仅在你主动选择后才会连接。",
         Style::default().fg(p.muted),
     )));
 
@@ -1429,7 +1476,15 @@ pub(super) fn layout_input(text: &str, cursor: usize, width: usize, max_rows: us
 fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &InputLayout) {
     let border = if app.active_generating() { p.border } else { p.accent };
     let title = if app.editor.is_empty() {
-        " 输入 ".to_string()
+        if app.active_generating() {
+            " 输入 · 生成中提交将自动排队 ".to_string()
+        } else if !app.queue.is_empty() {
+            " 输入 · Enter 追加到队列 ".to_string()
+        } else {
+            " 输入 ".to_string()
+        }
+    } else if app.active_generating() || !app.queue.is_empty() {
+        format!(" 输入 · {} 字 · Enter 加入排队 ", app.editor.char_count())
     } else {
         format!(" 输入 · {} 字 ", app.editor.char_count())
     };
@@ -1446,7 +1501,11 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
     }
     let text_rect = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
     if app.editor.is_empty() {
-        let placeholder = "给 MT 发消息…  输入 / 打开命令 · ? 查看帮助";
+        let placeholder = if app.active_generating() || !app.queue.is_empty() {
+            "给 MT 发消息…  回车加入排队；F10 管理队列 · F9 权限 · ? 帮助"
+        } else {
+            "给 MT 发消息…  输入 / 打开命令 · ? 查看帮助"
+        };
         let ph = truncate_display(placeholder, text_rect.width as usize);
         frame.render_widget(
             Paragraph::new(Span::styled(ph, Style::default().fg(p.muted).bg(p.panel))),
@@ -1487,7 +1546,14 @@ fn status_hints(app: &App, popup_open: bool) -> Vec<Span<'static>> {
         return vec![
             Span::raw(" "),
             Span::styled("Esc 取消生成", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" · 仍可输入，完成后发送 · /help "),
+            Span::raw(" · 输入后 Enter 加入排队 · F10 队列 · F9 权限 · /help "),
+        ];
+    }
+    if !app.queue.is_empty() {
+        return vec![
+            Span::raw(" "),
+            Span::styled("Enter 追加排队", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" · Alt+↑↓ 选择 · F10 管理队列 · F9 权限 · ? 帮助 "),
         ];
     }
     vec![Span::raw(" Enter 发送 · Shift+Enter 换行 · Esc 清空/取消 · / 命令 · ? 帮助 ")]
@@ -1629,4 +1695,159 @@ fn draw_command_popup(frame: &mut Frame, transcript: Rect, input: Rect, app: &mu
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), inner);
+}
+
+// ───────────────────────────── 排队请求固定区域与系统监控 ─────────────────────────────
+
+fn queue_panel_height(app: &App) -> u16 {
+    if app.queue.is_empty() { 0 } else { app.queue.len().min(4) as u16 + 2 }
+}
+
+fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
+    if app.queue.is_empty() || area.height < 3 || area.width < 12 {
+        return;
+    }
+    let paused = app.queue_paused;
+    let border = if paused {
+        p.accent2
+    } else if app.any_generating() {
+        p.accent
+    } else {
+        p.green
+    };
+    let state = if paused {
+        "已暂停，按 F10 恢复"
+    } else if app.any_generating() {
+        "当前完成后自动执行"
+    } else {
+        "即将执行"
+    };
+    let title =
+        format!(" 排队请求 · {} 项 · {} · Alt+↑↓ 选择 · Alt+E 编辑 · F10 管理 ", app.queue.len(), state);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(p.panel_alt))
+        .title(Span::styled(title, Style::default().fg(border).bg(p.panel_alt).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 8 {
+        return;
+    }
+    let width = inner.width as usize;
+    let visible = inner.height as usize;
+    let len = app.queue.len();
+    let selected = app.queue_selected.min(len - 1);
+    let start = if selected >= visible { selected + 1 - visible } else { 0 };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (offset, item) in app.queue.iter().skip(start).take(visible).enumerate() {
+        let idx = start + offset;
+        let is_sel = idx == selected;
+        let bg = if is_sel { p.accent } else { p.panel_alt };
+        let fg = if is_sel { p.bg } else { p.text };
+        let marker = if is_sel { " ▸ " } else { "   " };
+        let number = format!("{:>2}. ", idx + 1);
+        let prefix_w = UnicodeWidthStr::width(marker) + UnicodeWidthStr::width(number.as_str());
+        let text_w = width.saturating_sub(prefix_w + 1);
+        let text = item.text.replace(['\r', '\n'], " ");
+        let mut spans = vec![
+            Span::styled(
+                marker.to_string(),
+                Style::default().fg(if is_sel { p.bg } else { p.accent }).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                number,
+                Style::default()
+                    .fg(if is_sel { p.bg } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(truncate_display(&text, text_w), Style::default().fg(fg).bg(bg)),
+        ];
+        let used: usize = spans.iter().map(span_width).sum();
+        if used < width {
+            spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(bg)));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel_alt)), inner);
+}
+
+fn monitor_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
+    let m = &app.metrics;
+    let mut out = Vec::new();
+    let cpu_val = match m.cpu_usage_pct {
+        Some(pct) => format!("{:.0}% {}核", pct, m.cpu_cores.max(1)),
+        None => format!("… {}核", m.cpu_cores.max(1)),
+    };
+    out.push(metric_row("CPU", m.cpu_usage_pct, &cpu_val, w, p));
+
+    let gpu_val = match (m.gpu_util_pct, m.gpu_temp_c) {
+        (Some(u), Some(t)) => format!("{:.0}% {:.0}°", u, t),
+        (Some(u), None) => format!("{:.0}%", u),
+        _ => "未检测".to_string(),
+    };
+    out.push(metric_row("GPU", m.gpu_util_pct, &gpu_val, w, p));
+
+    let vram_total = m.vram_total_mib.or(app.hardware.vram_total_mib);
+    if let Some(total) = vram_total
+        && total > 0
+    {
+        let used = m.vram_used_mib;
+        let pct = used.map(|u| (u as f32 / total as f32 * 100.0).clamp(0.0, 100.0));
+        let val = match used {
+            Some(u) => format!("{:.1}/{:.1}G", u as f64 / 1024.0, total as f64 / 1024.0),
+            None => format!("—/{:.1}G", total as f64 / 1024.0),
+        };
+        out.push(metric_row("显存", pct, &val, w, p));
+    }
+
+    let ram_val = if m.ram_total_gib > 0.0 {
+        format!("{:.0}% {:.0}G/{:.0}G", m.ram_usage_pct.unwrap_or(0.0), m.ram_used_gib, m.ram_total_gib)
+    } else {
+        "…".to_string()
+    };
+    out.push(metric_row("内存", m.ram_usage_pct, &ram_val, w, p));
+
+    let disk_val = if m.disk_total_gib > 0.0 {
+        format!("{}/{}", sysmon::format_gib(m.disk_used_gib), sysmon::format_gib(m.disk_total_gib))
+    } else {
+        "…".to_string()
+    };
+    out.push(metric_row("磁盘", m.disk_usage_pct, &disk_val, w, p));
+    out
+}
+
+fn metric_row(label: &str, pct: Option<f32>, value: &str, w: usize, p: &Palette) -> Line<'static> {
+    let label_w = 4usize;
+    let value_budget = 11usize;
+    let bar_w = w.saturating_sub(label_w + 2 + value_budget).clamp(4, 8);
+    let value_w = w.saturating_sub(label_w + 2 + bar_w);
+    let label_shown = truncate_display(label, label_w);
+    let label_pad = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
+    let ratio = pct.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let filled = ((ratio * bar_w as f32).round() as usize).min(bar_w);
+    let color = match pct {
+        Some(v) if v >= 85.0 => p.red,
+        Some(v) if v >= 60.0 => p.accent2,
+        Some(_) => p.green,
+        None => p.muted,
+    };
+    let bar_color = if pct.is_some() { color } else { p.border };
+    let spans = vec![
+        Span::styled(
+            format!("{label_shown}{}", " ".repeat(label_pad)),
+            Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled("█".repeat(filled), Style::default().fg(bar_color)),
+        Span::styled("░".repeat(bar_w - filled), Style::default().fg(p.border)),
+        Span::raw(" "),
+        Span::styled(
+            truncate_display(value, value_w),
+            Style::default().fg(if pct.is_some() { p.text } else { p.muted }),
+        ),
+    ];
+    Line::from(spans)
 }
