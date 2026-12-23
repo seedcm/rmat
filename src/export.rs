@@ -220,6 +220,12 @@ pub fn render_markdown(
                     elapsed
                 ));
                 out.push_str(msg.content.trim());
+                if !msg.attachments.is_empty() {
+                    out.push('\n');
+                    for att in &msg.attachments {
+                        out.push_str(&format!("- 附件：{}\n", att.summary()));
+                    }
+                }
                 out.push_str("\n\n");
             }
             Role::Assistant => {
@@ -304,6 +310,9 @@ pub fn render_plain(
                     elapsed,
                     msg.content.trim()
                 ));
+                for att in &msg.attachments {
+                    out.push_str(&format!("[附件] {}\n", att.summary()));
+                }
             }
             Role::Assistant => {
                 out.push_str("\n[MT]");

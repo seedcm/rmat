@@ -352,6 +352,18 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
+    help_section(&mut lines, "附件上传、上下文用量与压缩", p);
+    for text in [
+        "• 附件上传：/attach <文件路径>（相对当前项目真实目录或绝对/~ 路径）添加待发送附件；支持图片 png/jpg/jpeg/gif/webp/bmp、音频 mp3/wav/ogg/flac/m4a/aac、文本/代码文件（内联为文本）及其他二进制文件；单文件上限 12 MiB、最多 8 个。输入框标题显示待发送附件数量，用户消息下方显示附件摘要；/attach 查看列表、/attach remove <序号> 移除、/attach clear 清空。附件随下一条消息上传（忙碌时随排队请求一起排队）。",
+        "• 多模态协议：图片以 image_url（data URL）、mp3/wav 音频以 input_audio、文本文件以文本片段、其他二进制以 file data URL 发送给本地 Strata / OpenAI 兼容模型。在线 DSH 文本接口仅发送文本附件内容与二进制附件说明（不发送原始图片/音频字节）。会话 JSON 会保存附件数据以便恢复后继续发送；导出 Markdown/纯文本只列出附件摘要，JSON 保留附件字段。",
+        "• 上下文用量：顶部状态栏实时显示 ctx 已用/设定 (百分比)（超过 70% 黄色、90% 红色）；已用量按当前系统提示、工具定义、会话消息、思考/工具调用、附件估算，随流式生成与工具执行实时更新。/context（别名 /ctx）在会话中输出已用、设定（[params].context_budget 与 max_tokens）、使用率、剩余、消息数与附件统计。",
+        "• 上下文压缩：/compact（别名 /compress）把较早消息压缩为「【上下文压缩摘要】」并保留最近 6 条消息，摘要包含较早的用户需求、助手结论与工具调用摘要，并在压缩后保证摘要 token 小于被压缩消息；摘要会作为 system 消息继续发送给本地模型。仅在当前请求/队列空闲时可执行；消息不超过 6 条时提示无需压缩。DSH 后端压缩本地显示/缓存历史（服务端上下文由远端管理）。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
     help_section(&mut lines, "中文输入法、粘贴与鼠标支持", p);
     for text in [
         "• 中文输入：已禁用 Kitty 键盘增强协议，保留传统 UTF-8 输入通道，避免 foot 等终端在输入法模式下把中文提交编码成扩展键序列而丢失；中文/日文/韩文等非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也会作为普通文本插入当前输入框或系统命令行。终端粘贴使用 bracketed paste，多行粘贴到命令行会转为空格。",

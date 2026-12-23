@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::config::now_millis;
 use crate::hardware::estimate_tokens;
@@ -140,6 +140,135 @@ impl TokenTotals {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    File,
+}
+
+impl AttachmentKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Image => "图片",
+            Self::Audio => "音频",
+            Self::File => "文件",
+        }
+    }
+}
+
+/// 随用户消息上传给模型的附件（图片/音频/文本或二进制文件）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub kind: AttachmentKind,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 原始字节的 base64（图片/音频/二进制文件用于 data URL / input_audio / file_data）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data_base64: String,
+    /// 文本类文件的内联文本内容（超长会截断并注明）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl Attachment {
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.data_base64)
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{} {}（{}，{} 字节）", self.kind.label(), self.name, self.mime, self.size_bytes)
+    }
+
+    /// 估算附件占用上下文的 token（用于实时上下文用量与压缩预算）。
+    pub fn estimated_tokens(&self) -> usize {
+        match self.kind {
+            AttachmentKind::Image => 512,
+            AttachmentKind::Audio => 512,
+            AttachmentKind::File => {
+                if let Some(text) = &self.text {
+                    estimate_tokens(text)
+                } else {
+                    128
+                }
+            }
+        }
+    }
+
+    /// 转换为 OpenAI Chat Completions 多模态 content part。
+    /// 返回 None 表示仅作为文本元数据说明（不附加二进制）。
+    pub fn content_parts(&self) -> Vec<Value> {
+        let mut parts = Vec::new();
+        match self.kind {
+            AttachmentKind::Image => {
+                if !self.data_base64.is_empty() {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {"url": self.data_url()}
+                    }));
+                } else {
+                    parts.push(json!({"type": "text", "text": format!("[图片附件 {} 无数据]", self.name)}));
+                }
+            }
+            AttachmentKind::Audio => {
+                let ext = self.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+                let format = match self.mime.as_str() {
+                    "audio/mpeg" | "audio/mp3" => "mp3",
+                    "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+                    "audio/ogg" => "ogg",
+                    "audio/flac" | "audio/x-flac" => "flac",
+                    "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+                    "audio/aac" => "aac",
+                    _ => match ext.as_str() {
+                        "mp3" => "mp3",
+                        "wav" => "wav",
+                        "ogg" | "oga" => "ogg",
+                        "flac" => "flac",
+                        "m4a" | "mp4" => "m4a",
+                        "aac" => "aac",
+                        _ => "",
+                    },
+                };
+                if matches!(format, "mp3" | "wav") && !self.data_base64.is_empty() {
+                    parts.push(json!({
+                        "type": "input_audio",
+                        "input_audio": {"data": self.data_base64, "format": format}
+                    }));
+                } else if !self.data_base64.is_empty() {
+                    parts.push(json!({
+                        "type": "file",
+                        "file": {"filename": self.name, "file_data": self.data_url()}
+                    }));
+                } else {
+                    parts.push(json!({"type": "text", "text": format!("[音频附件 {} 无数据]", self.name)}));
+                }
+            }
+            AttachmentKind::File => {
+                if let Some(text) = &self.text {
+                    parts.push(json!({
+                        "type": "text",
+                        "text": format!("[附件文件 {}]
+                    {}", self.name, text)
+                    }));
+                } else if !self.data_base64.is_empty() {
+                    parts.push(json!({
+                        "type": "file",
+                        "file": {"filename": self.name, "file_data": self.data_url()}
+                    }));
+                } else {
+                    parts.push(json!({"type": "text", "text": format!("[文件附件 {} 无数据]", self.name)}));
+                }
+            }
+        }
+        parts
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -149,6 +278,8 @@ pub struct Message {
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +307,7 @@ impl Message {
             content: content.into(),
             reasoning: None,
             tool_calls: Vec::new(),
+            attachments: Vec::new(),
             pending: false,
             error: None,
             model: None,
@@ -192,6 +324,7 @@ impl Message {
             content: String::new(),
             reasoning: None,
             tool_calls: Vec::new(),
+            attachments: Vec::new(),
             pending: true,
             error: None,
             model: Some(model.into()),
@@ -218,6 +351,7 @@ impl Message {
             content: content.into(),
             reasoning: None,
             tool_calls: Vec::new(),
+            attachments: Vec::new(),
             pending: false,
             error: None,
             model: None,
@@ -231,6 +365,7 @@ impl Message {
         !self.content.trim().is_empty()
             || self.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty())
             || !self.tool_calls.is_empty()
+            || !self.attachments.is_empty()
             || self.error.is_some()
     }
 }
@@ -534,6 +669,7 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                     content: text,
                     reasoning: (!reasoning.is_empty()).then_some(reasoning),
                     tool_calls: tools,
+                    attachments: Vec::new(),
                     pending: false,
                     error: None,
                     model: message

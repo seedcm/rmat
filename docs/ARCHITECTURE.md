@@ -25,6 +25,7 @@ src/
 │   ├── project.rs      会话项目地址、项目分组与按项目筛选会话
 │   ├── mouse.rs        鼠标点击聚焦、滚轮滚动窗格与弹层
 │   ├── agent.rs        Agent 模式、编程助手命令与 MCP 状态/命令
+│   ├── context.rs      附件上传、上下文用量估算与上下文压缩
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
 │   ├── restore.rs      启动自动恢复与退出状态持久化
 │   ├── terminal.rs     系统命令行状态与 shell 执行
@@ -229,6 +230,15 @@ src/
 - 工具注入与执行：`local_tools_with_mcp` 把 Ready 服务器的工具以 `mcp__<sanitized server>__<sanitized tool>`（≤64 字符）追加到本地工具列表；系统提示列出可用 MCP 工具；`find_mcp_tool` 按全名反查配置与原工具名；`local_tool_category` 用原工具名调用 `permissions::classify_tool`；本地工具循环对 MCP 工具按类别/审批策略处理（Read 自动允许，其他按 `ask/auto_allow/auto_deny`），批准后 `spawn_local_mcp_call` 异步执行并通过 `AppEvent::LocalToolDone` 回填工具面板与下一轮模型对话。
 - MCP 管理命令：`/mcp`（状态/工具列表写入会话）、`refresh`、`call <server> <tool> [JSON]`（保留 JSON 原文，结果经 `AppEvent::McpCallDone` 写入系统消息）、`add`（解析 stdio/http 并写配置）、`remove/enable/disable`、`help`；`handle_mcp_discovered` / `handle_mcp_call_done` 在 `events.rs` 中分发；`/status` 输出 Agent 模式、计划步数与 MCP 状态。
 
+### 5.22 附件上传、上下文用量与压缩
+
+- 数据模型：`model.rs` 新增 `AttachmentKind { Image, Audio, File }` 与 `Attachment { id, kind, name, mime, size_bytes, path, data_base64, text }`；`Message.attachments: Vec<Attachment>`（serde default，旧会话兼容）。图片/音频/二进制以 base64 存储，文本类文件存储内联 `text`（上限 20 万字符），单文件上限 12 MiB、待发送最多 8 个。
+- 附件命令与队列：`/attach <path>|list|clear|remove <N>`（别名 `/upload`）由 `app/context.rs` 实现；相对路径基于当前项目真实目录；`pending_attachments` 在 `send_openai_like`/`send_dsh` 创建用户消息时取出并写入 `Message.attachments`；队列 `QueueItem.attachments` 保证忙碌时附件随排队请求派发/失败回滚；UI 输入框标题显示附件数量，用户消息下方显示 `📎` 摘要。
+- 多模态请求：`Attachment::content_parts` 生成 `image_url`（data URL）、`input_audio`（mp3/wav base64+format）、`file`（filename+file_data data URL）或文本片段；`App::build_local_api_messages` 取代原 `history_to_turns_budget` 构造本地 API 消息，用户消息带附件时输出 content 数组（含附件元数据文本 part），保留最近消息预算、压缩摘要 system 消息与工具循环上下文；DSH 仍走文本接口（文本附件拼接正文，二进制仅拼附件说明）。
+- 上下文用量：`App::context_usage() -> ContextUsage { used, configured }` 实时估算；`configured` 按本地 `effective_context_budget(model/server ctx)` 或 DSH `params.context_budget`；`used` = 系统提示 + 工具 schema（含 MCP） + 活跃消息内容/压缩摘要/工具调用/附件估算（图片/音频各 512）；`draw_header` 显示 `ctx 已用/设定 (百分比)`（70% 黄/90% 红）；`/context`（/ctx）输出详细用量；`/status` 同步输出。
+- 上下文压缩：`/compact`（/compress）仅在空闲时执行，保留最近 6 条消息，把更早消息压缩为 `【上下文压缩摘要】` 系统消息（用户需求、助手结论、工具调用状态/摘要/参数/输出短摘要、旧摘要合并）；摘要构建循环丢弃更早摘要条目直到 `estimate_tokens(summary) < older_tokens`；新消息序列写入本地会话或 DSH 本地缓存并保存；本地 `build_local_api_messages` 仅把以该前缀开头的 System 消息作为 `system` 送入模型，普通提示不入模型上下文。
+- 导出：Markdown/纯文本在用户消息后列出附件摘要；JSON 导出保留完整附件字段。
+
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 主体左右两列 + 状态栏 1 行：左列 = 执行过程与结果（Min 3）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致，聚焦时扩展占满右列）。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
@@ -251,6 +261,6 @@ src/
 
 ## 8. 测试策略
 
-- **101 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **103 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

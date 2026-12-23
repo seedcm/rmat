@@ -33,7 +33,7 @@ fn split_first_word(input: &str) -> (&str, &str) {
     }
 }
 
-fn shell_words(input: &str) -> Vec<String> {
+pub(crate) fn shell_words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;

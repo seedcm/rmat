@@ -444,7 +444,8 @@ impl App {
             let raw = self.editor.take();
             self.push_history(&raw);
             self.menu_selected = 0;
-            self.enqueue_request(raw.trim().to_string());
+            let attachments = std::mem::take(&mut self.pending_attachments);
+            self.enqueue_request_with_attachments(raw.trim().to_string(), attachments);
             return;
         }
         let raw = self.editor.take();

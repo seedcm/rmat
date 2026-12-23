@@ -3,6 +3,7 @@
 //! 本文件定义状态与核心任务派发；键盘处理位于 `app/keys.rs`，事件处理位于 `app/events.rs`。
 
 mod agent;
+mod context;
 mod events;
 mod keys;
 mod mouse;
@@ -426,6 +427,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/mcp [list|refresh|call|add|remove|enable|disable]",
         desc: "MCP 外部工具：挂载 stdio/HTTP 服务器、列出并执行外部工具",
     },
+    CommandSpec {
+        name: "attach",
+        usage: "/attach <文件路径>|list|clear|remove <N>",
+        desc: "上传图片/音频/文本或二进制文件，随下一条消息发送给模型",
+    },
+    CommandSpec {
+        name: "context", usage: "/context", desc: "显示当前设定与已使用的上下文大小（实时估算）"
+    },
+    CommandSpec {
+        name: "compact", usage: "/compact", desc: "压缩上下文：较早消息生成摘要，保留最近消息"
+    },
     CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
     CommandSpec {
@@ -443,7 +455,13 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
-    COMMANDS.iter().find(|c| c.name == name)
+    let canonical = match name {
+        "upload" | "file" => "attach",
+        "compress" => "compact",
+        "ctx" => "context",
+        other => other,
+    };
+    COMMANDS.iter().find(|c| c.name == canonical)
 }
 
 /// 斜杠命令菜单匹配：仅当输入以 `/` 开头且尚无空白时返回候选。
@@ -529,6 +547,7 @@ pub struct QueueItem {
     pub text: String,
     pub backend: BackendKind,
     pub created_at: i64,
+    pub attachments: Vec<Attachment>,
 }
 
 /// 需要用户在弹窗中确认的 DSH 工具审批请求。
@@ -891,6 +910,9 @@ pub struct App {
     pub mcp_call_seq: u64,
     pub agent_mode: bool,
     pub agent_plan: Vec<String>,
+
+    // 待随下一条消息发送的附件（/attach 添加；发送后清空）
+    pub pending_attachments: Vec<Attachment>,
 }
 
 impl App {
@@ -1076,6 +1098,7 @@ impl App {
             mcp_call_seq: 0,
             agent_mode: false,
             agent_plan: Vec::new(),
+            pending_attachments: Vec::new(),
         }
     }
 
@@ -2116,7 +2139,9 @@ impl App {
         if self.local_session.messages.is_empty() && self.local_session.model.trim().is_empty() {
             self.local_session.model = endpoint.model.clone();
         }
-        let user_msg = self.next_user_message(text);
+        let attachments = std::mem::take(&mut self.pending_attachments);
+        let mut user_msg = self.next_user_message(text);
+        user_msg.attachments = attachments;
         self.local_session.messages.push(user_msg);
         self.local_session.model = endpoint.model.clone();
         self.local_session.refresh_title();
@@ -2135,12 +2160,7 @@ impl App {
                 mcp_names.join("、")
             ));
         }
-        let turns = history_to_turns_budget(&self.local_session.messages, prompt_budget);
-        let mut api_messages = Vec::with_capacity(turns.len() + 1);
-        api_messages.push(serde_json::json!({"role": "system", "content": system_prompt}));
-        for turn in turns {
-            api_messages.push(serde_json::json!({"role": turn.role, "content": turn.content}));
-        }
+        let api_messages = self.build_local_api_messages(prompt_budget, &system_prompt);
         let tools = self.local_tools_with_mcp();
 
         self.tool_scroll = 0;
@@ -2576,7 +2596,26 @@ impl App {
         let turn_seq = self.dsh_turn_seq;
         self.dsh_polling = true;
         self.dsh_run_state = DshRunState { running: true, ..Default::default() };
-        let user_msg = self.next_user_message(text.clone());
+        let attachments = std::mem::take(&mut self.pending_attachments);
+        let mut prompt_text = text.clone();
+        for att in &attachments {
+            if let Some(content) = &att.text {
+                prompt_text.push_str(&format!(
+                    "\n\n[附件文件 {}（{}，{} 字节）]\n{}",
+                    att.name, att.mime, att.size_bytes, content
+                ));
+            } else {
+                prompt_text.push_str(&format!(
+                    "\n\n[附件 {} {}（{}，{} 字节）已附加；在线 DSH 文本接口不发送原始二进制，请根据附件名称/说明处理]",
+                    att.kind.label(),
+                    att.name,
+                    att.mime,
+                    att.size_bytes
+                ));
+            }
+        }
+        let mut user_msg = self.next_user_message(text.clone());
+        user_msg.attachments = attachments;
         self.dsh_messages.push(user_msg);
         self.scroll = 0;
         self.think_scroll = 0;
@@ -2637,7 +2676,7 @@ impl App {
             let update_tx = tx.clone();
             let update_sid = sid.clone();
             let result = client
-                .run_prompt_turn(&sid, &text, poll_interval, wait_timeout, move |update| {
+                .run_prompt_turn(&sid, &prompt_text, poll_interval, wait_timeout, move |update| {
                     let _ = update_tx.send(AppEvent::DshTurnUpdate {
                         turn_seq,
                         session_id: update_sid.clone(),
@@ -3338,6 +3377,9 @@ impl App {
             "agent" => self.execute_agent_command(args),
             "code" | "explain" | "review" | "fix" | "test" => self.execute_coding_command(name, args),
             "mcp" => self.execute_mcp_command(args),
+            "attach" | "upload" | "file" => self.execute_attach_command(args),
+            "context" | "ctx" => self.execute_context_command(),
+            "compact" | "compress" => self.compact_context(),
             "queue" => self.open_queue_overlay(),
             "rename" => {
                 let arg = args.trim();
@@ -3408,6 +3450,14 @@ impl App {
             self.agent_plan.len()
         ));
         lines.push(self.mcp_status_report());
+        let usage = self.context_usage();
+        lines.push(format!(
+            "• 上下文：已用 {} / 设定 {}（{}%）；待发送附件 {} 个（/attach 上传；/context 查看详情；/compact 压缩）",
+            human_tokens(usage.used as u64),
+            human_tokens(usage.configured as u64),
+            usage.percent(),
+            self.pending_attachments.len()
+        ));
         lines.push(format!(
             "• 排队请求：{} 项（{}）；待确认审批：{} 项",
             self.queue.len(),

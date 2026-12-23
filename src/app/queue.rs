@@ -33,8 +33,13 @@ impl App {
     // ───────────────────────────── 排队 ─────────────────────────────
 
     pub(crate) fn enqueue_request(&mut self, text: String) {
+        self.enqueue_request_with_attachments(text, Vec::new());
+    }
+
+    pub(crate) fn enqueue_request_with_attachments(&mut self, text: String, attachments: Vec<Attachment>) {
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
+            self.pending_attachments.splice(0..0, attachments);
             return;
         }
         self.queue_next_id = self.queue_next_id.saturating_add(1);
@@ -44,6 +49,7 @@ impl App {
             text: trimmed,
             backend: self.backend.clone(),
             created_at: now_millis(),
+            attachments,
         });
         if self.queue.len() == 1 {
             self.queue_selected = 0;
@@ -88,9 +94,10 @@ impl App {
             }
             BackendKind::Strata => {}
         }
-        let item = self.queue.remove(0);
+        let mut item = self.queue.remove(0);
         self.adjust_queue_selection_after_remove(0);
         self.current_request_text = Some(item.text.clone());
+        self.pending_attachments = std::mem::take(&mut item.attachments);
         self.scroll = 0;
         self.think_scroll = 0;
         self.pending_submission_at = Some(item.created_at);
@@ -99,6 +106,7 @@ impl App {
             BackendKind::Strata | BackendKind::Provider(_) => self.send_openai_like(item.text.clone()),
         };
         if !sent {
+            item.attachments = std::mem::take(&mut self.pending_attachments);
             self.pending_submission_at = None;
             self.current_request_text = None;
             self.queue.insert(0, item);
@@ -528,7 +536,13 @@ impl App {
         let id = self.queue_next_id;
         self.queue.insert(
             0,
-            QueueItem { id, text: combined, backend: self.backend.clone(), created_at: now_millis() },
+            QueueItem {
+                id,
+                text: combined,
+                backend: self.backend.clone(),
+                created_at: now_millis(),
+                attachments: Vec::new(),
+            },
         );
         self.queue_selected = 0;
         self.queue_paused = false;

@@ -857,21 +857,15 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     }
     match &app.backend {
         BackendKind::Strata => {
-            let (status_span, ctx) = match app.strata_lifecycle {
-                StrataLifecycle::Running => (dot("已连接", p.green), app.strata_status.context_length),
-                StrataLifecycle::Starting => (Span::styled("◌ 启动中…", Style::default().fg(p.accent)), None),
-                StrataLifecycle::Stopping => (Span::styled("◌ 停止中…", Style::default().fg(p.accent)), None),
-                StrataLifecycle::Verifying => {
-                    (Span::styled("◌ 校验中…", Style::default().fg(p.accent)), None)
-                }
-                StrataLifecycle::Unknown => (Span::styled("◌ 检测中…", Style::default().fg(p.muted)), None),
-                StrataLifecycle::Stopped => (dot("未运行", p.accent2), None),
+            let status_span = match app.strata_lifecycle {
+                StrataLifecycle::Running => dot("已连接", p.green),
+                StrataLifecycle::Starting => Span::styled("◌ 启动中…", Style::default().fg(p.accent)),
+                StrataLifecycle::Stopping => Span::styled("◌ 停止中…", Style::default().fg(p.accent)),
+                StrataLifecycle::Verifying => Span::styled("◌ 校验中…", Style::default().fg(p.accent)),
+                StrataLifecycle::Unknown => Span::styled("◌ 检测中…", Style::default().fg(p.muted)),
+                StrataLifecycle::Stopped => dot("未运行", p.accent2),
             };
             right.push(status_span);
-            if let Some(ctx) = ctx {
-                right
-                    .push(Span::styled(format!("  ctx {}", human_tokens(ctx)), Style::default().fg(p.muted)));
-            }
             if let Some(tps) = app.last_tps {
                 right.push(Span::styled(format!("  {:.1} tok/s", tps), Style::default().fg(p.muted)));
             }
@@ -901,6 +895,24 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             None => right.push(dot("提供方未找到", p.red)),
         },
     }
+    let usage = app.context_usage();
+    let pct = usage.percent();
+    let ctx_color = if pct >= 90 {
+        p.red
+    } else if pct >= 70 {
+        p.accent2
+    } else {
+        p.muted
+    };
+    right.push(Span::styled(
+        format!(
+            "  ctx {}/{} ({}%)",
+            human_tokens(usage.used as u64),
+            human_tokens(usage.configured as u64),
+            pct
+        ),
+        Style::default().fg(ctx_color),
+    ));
     if !app.queue.is_empty() {
         right.push(Span::styled(
             format!("  排队 {} 项{}", app.queue.len(), if app.queue_paused { "（暂停）" } else { "" }),
@@ -1773,6 +1785,11 @@ fn build_user_message(
     if !msg.content.is_empty() {
         push_markdown(out, &msg.content, width, prefix, prefix_style, base, p);
     }
+    for att in &msg.attachments {
+        for part in wrap_line(&format!("📎 {}", att.summary()), width.saturating_sub(2)) {
+            out.push(Line::from(Span::styled(format!("  {part}"), Style::default().fg(p.accent2).bg(p.bg))));
+        }
+    }
 }
 
 fn build_assistant_message(
@@ -2381,6 +2398,11 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
         format!("{}{}", title.trim_end(), suffix)
     } else {
         title
+    };
+    let title = if app.pending_attachments.is_empty() {
+        title
+    } else {
+        format!("{} · 附件 {} ", title.trim_end(), app.pending_attachments.len())
     };
     let title = if focused { format!("▶{title}") } else { title };
     let block = Block::default()
