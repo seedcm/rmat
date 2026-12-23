@@ -1,24 +1,29 @@
 //! 应用状态机：输入、命令、弹层、后台任务与事件处理。
 //!
-//! 该模块不直接绘制界面；它暴露状态与按键处理，由 `ui` 模块渲染，由 `tui` 模块驱动事件循环。
+//! 本文件定义状态与核心任务派发；键盘处理位于 `app/keys.rs`，事件处理位于 `app/events.rs`。
 
+mod events;
+mod keys;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use reqwest::Client;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::config::*;
 use crate::dsh::*;
+use crate::hardware::{self, HardwareInfo};
 use crate::input::InputEditor;
 use crate::model::*;
 use crate::openai::*;
+use crate::providers::{self, BalanceStatus, ProviderDiscovery, ProviderState};
 use crate::session::*;
 use crate::strata::*;
 use crate::theme::ThemeKind;
-use crate::util::{byte_index, relative_time, truncate_display};
+use crate::util::{byte_index, human_tokens, plain_title, relative_time, truncate_display};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
@@ -54,6 +59,9 @@ pub enum OverlayKind {
     Sessions,
     Models,
     Dsh,
+    Params,
+    Usage,
+    Backends,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -227,13 +235,23 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "verify", usage: "/verify", desc: "校验 Strata API 与一次生成" },
     CommandSpec { name: "status", usage: "/status", desc: "把连接与运行状态写入当前会话" },
     CommandSpec {
-        name: "mode", usage: "/mode [strata|dsh]", desc: "切换后端：本地 Strata / 在线 DSH"
+        name: "mode",
+        usage: "/mode [strata|dsh|provider:id]",
+        desc: "选择后端 / 模型提供方（F2）",
     },
-    CommandSpec { name: "model", usage: "/model", desc: "选择当前后端的模型" },
-    CommandSpec { name: "new", usage: "/new", desc: "新建会话" },
-    CommandSpec { name: "sessions", usage: "/sessions", desc: "打开会话列表" },
+    CommandSpec {
+        name: "providers", usage: "/providers", desc: "查看与切换在线/本地模型提供方"
+    },
+    CommandSpec {
+        name: "model", usage: "/model", desc: "选择当前后端的模型（DSH 可用 ←→ 选思考档位）"
+    },
+    CommandSpec { name: "params", usage: "/params", desc: "模型参数设置（自动/手动）" },
+    CommandSpec { name: "new", usage: "/new", desc: "新建会话（Ctrl+N）" },
+    CommandSpec { name: "sessions", usage: "/sessions", desc: "历史聊天记录（带预览）" },
+    CommandSpec { name: "history", usage: "/history", desc: "历史聊天记录（同 /sessions）" },
     CommandSpec { name: "clear", usage: "/clear", desc: "清空当前会话内容" },
-    CommandSpec { name: "reasoning", usage: "/reasoning", desc: "显示/隐藏模型思考过程" },
+    CommandSpec { name: "reasoning", usage: "/reasoning", desc: "显示/隐藏右侧思考过程窗格" },
+    CommandSpec { name: "usage", usage: "/usage", desc: "查看 token 消耗与在线余额" },
     CommandSpec { name: "sidebar", usage: "/sidebar", desc: "显示/隐藏侧栏" },
     CommandSpec { name: "theme", usage: "/theme", desc: "切换主题（极光 / 余烬 / 单色）" },
     CommandSpec { name: "quit", usage: "/quit", desc: "退出 MT" },
@@ -257,6 +275,7 @@ pub fn command_matches(input: &str) -> Vec<&'static CommandSpec> {
 pub enum PickerSelection {
     Local { model: String },
     Dsh { selection: DshModelSelection },
+    Provider { provider_id: String, model: String },
 }
 
 #[derive(Debug, Clone)]
@@ -264,14 +283,32 @@ pub struct PickerEntry {
     pub header: bool,
     pub title: String,
     pub detail: String,
+    /// 详情前缀（不含思考档位），用于在 DSH 切换档位时刷新详情。
+    pub base_detail: String,
     pub selection: Option<PickerSelection>,
     pub current: bool,
+    /// DSH 模型可用的思考档位；空表示不支持。
+    pub efforts: Vec<String>,
+    pub effort_index: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
-pub struct SessionEntry {
+pub struct HistoryEntry {
     pub is_new: bool,
+    pub backend: BackendKind,
     pub key: String,
+    pub title: String,
+    pub detail: String,
+    pub preview: String,
+    pub messages: Vec<Message>,
+    pub current: bool,
+    pub remote_only: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendEntry {
+    pub kind: BackendKind,
     pub title: String,
     pub detail: String,
     pub current: bool,
@@ -287,6 +324,12 @@ pub enum AppEvent {
     StrataOpDone {
         op: StrataOp,
         result: Result<String, String>,
+    },
+    HardwareDetected(HardwareInfo),
+    ProvidersDiscovered(ProviderDiscovery),
+    ProviderBalance {
+        provider_id: String,
+        status: BalanceStatus,
     },
     LocalStream {
         seq: u64,
@@ -340,7 +383,13 @@ pub enum AppEvent {
         session_id: String,
         result: Result<DshLoadedSession, String>,
     },
+    DshAccountLoaded {
+        seq: u64,
+        info: DshAccountInfo,
+    },
 }
+
+pub const HARDWARE_SOURCE_GPU_FALLBACK: &str = "strata";
 
 pub struct App {
     pub http: Client,
@@ -355,12 +404,28 @@ pub struct App {
     pub tx: UnboundedSender<AppEvent>,
     pub editor: InputEditor,
     pub menu_selected: usize,
+    /// 左侧“执行过程与结果”窗格距底部行数（单栏模式即整体滚动）。
     pub scroll: usize,
+    /// 右侧“思考过程”窗格距底部行数。
+    pub think_scroll: usize,
     pub toast: Option<Toast>,
     pub show_sidebar: bool,
     pub show_reasoning: bool,
 
-    // 本地 Strata 会话
+    // 硬件与模型参数
+    pub hardware: HardwareInfo,
+    pub hardware_ready: bool,
+    pub params_selected: usize,
+
+    // 自定义模型提供方
+    pub providers: Vec<ProviderState>,
+    pub providers_probing: bool,
+    pub providers_loaded: bool,
+    pub provider_balances: HashMap<String, BalanceStatus>,
+    pub provider_choices: HashMap<String, String>,
+    pending_initial_provider: Option<String>,
+
+    // 本地/自定义提供方会话（OpenAI 兼容后端共享 local_session）
     pub store: SessionStore,
     pub local_session: Session,
     pub local_sessions: Vec<SessionMeta>,
@@ -380,6 +445,7 @@ pub struct App {
     pub strata_last_probe: Option<Instant>,
     pub strata_op_msg: Option<(String, bool)>,
     pub auto_start_attempted: bool,
+    strata_gpu_merged: bool,
 
     // 在线 DSH
     pub dsh_account: Option<DshAccount>,
@@ -399,14 +465,25 @@ pub struct App {
     pub dsh_turn_seq: u64,
     pub login_in_progress: bool,
     pub login_form: LoginForm,
+    pub dsh_account_info: DshAccountInfo,
+    pub dsh_account_loading: bool,
 
-    // 弹层状态
+    // 模型选择弹层
     pub picker_entries: Vec<PickerEntry>,
     pub picker_selected: usize,
     pub picker_scroll: usize,
-    pub session_entries: Vec<SessionEntry>,
-    pub session_selected: usize,
-    pub session_scroll: usize,
+
+    // 历史聊天记录弹层
+    pub history_entries: Vec<HistoryEntry>,
+    pub history_selected: usize,
+    pub history_scroll: usize,
+    pub history_preview_scroll: usize,
+
+    // 后端 / 提供方选择弹层
+    pub backend_entries: Vec<BackendEntry>,
+    pub backend_selected: usize,
+    pub backend_scroll: usize,
+
     pub help_scroll: usize,
     pub last_ctrl_c: Option<Instant>,
 }
@@ -420,7 +497,12 @@ impl App {
             .unwrap_or_else(|_| Client::new());
 
         let theme = ThemeKind::parse(&config.ui.theme);
-        let backend = config.general.default_backend;
+        let pending_initial_provider = config.general.default_backend.provider_id().map(ToString::to_string);
+        let backend = if pending_initial_provider.is_some() {
+            BackendKind::Strata
+        } else {
+            config.general.default_backend.clone()
+        };
 
         let account_res = load_account(&paths.credentials_file());
         let mut toast = None;
@@ -437,9 +519,9 @@ impl App {
 
         let store = SessionStore::new(paths.sessions_dir());
         let local_sessions = store.list();
-        let restored = store.most_recent();
+        let restored = store.most_recent_for_backend("strata");
         let had_restore = restored.is_some();
-        let mut local_session = restored.unwrap_or_else(|| Session::new(String::new()));
+        let mut local_session = restored.unwrap_or_else(|| Session::new("strata", ""));
 
         let mut selected_local_model = None;
         let mut local_model_override = false;
@@ -479,9 +561,19 @@ impl App {
             editor,
             menu_selected: 0,
             scroll: 0,
+            think_scroll: 0,
             toast,
             show_sidebar,
             show_reasoning,
+            hardware: HardwareInfo::default(),
+            hardware_ready: false,
+            params_selected: 0,
+            providers: Vec::new(),
+            providers_probing: false,
+            providers_loaded: false,
+            provider_balances: HashMap::new(),
+            provider_choices: HashMap::new(),
+            pending_initial_provider,
             store,
             local_session,
             local_sessions,
@@ -499,6 +591,7 @@ impl App {
             strata_last_probe: None,
             strata_op_msg: None,
             auto_start_attempted: false,
+            strata_gpu_merged: false,
             dsh_account,
             dsh_status,
             dsh_client: None,
@@ -516,12 +609,18 @@ impl App {
             dsh_turn_seq: 0,
             login_in_progress: false,
             login_form,
+            dsh_account_info: DshAccountInfo::default(),
+            dsh_account_loading: false,
             picker_entries: Vec::new(),
             picker_selected: 0,
             picker_scroll: 0,
-            session_entries: Vec::new(),
-            session_selected: 0,
-            session_scroll: 0,
+            history_entries: Vec::new(),
+            history_selected: 0,
+            history_scroll: 0,
+            history_preview_scroll: 0,
+            backend_entries: Vec::new(),
+            backend_selected: 0,
+            backend_scroll: 0,
             help_scroll: 0,
             last_ctrl_c: None,
         }
@@ -531,6 +630,7 @@ impl App {
 
     pub fn startup(&mut self) {
         self.spawn_strata_init();
+        self.spawn_hardware_detect();
         if let Some(account) = self.dsh_account.clone() {
             self.spawn_dsh_connect(account, false);
         } else if self.backend == BackendKind::Dsh {
@@ -555,6 +655,10 @@ impl App {
             self.local_session.touch();
             let _ = self.store.save(&self.local_session);
         }
+        if self.backend != BackendKind::Dsh && self.local_session.has_conversation() {
+            self.local_session.touch();
+            let _ = self.store.save(&self.local_session);
+        }
         let _ = save_history(&self.paths.history_file(), &self.editor.history);
     }
 
@@ -575,17 +679,84 @@ impl App {
         }
     }
 
+    // ───────────────────────────── 通用查询 ─────────────────────────────
+
+    pub fn active_backend_key(&self) -> String {
+        self.backend.key()
+    }
+
+    pub fn find_provider(&self, id: &str) -> Option<&ProviderState> {
+        self.providers.iter().find(|p| p.id() == id)
+    }
+
+    pub fn backend_display_name(&self) -> String {
+        match &self.backend {
+            BackendKind::Strata => "本地 Strata".to_string(),
+            BackendKind::Dsh => "在线 DSH".to_string(),
+            BackendKind::Provider(id) => {
+                self.find_provider(id).map(|p| p.name()).unwrap_or_else(|| format!("提供方 {id}"))
+            }
+        }
+    }
+
+    pub fn backend_short_label(&self) -> String {
+        match &self.backend {
+            BackendKind::Strata => "Strata".to_string(),
+            BackendKind::Dsh => "DSH".to_string(),
+            BackendKind::Provider(id) => {
+                self.find_provider(id).map(|p| p.name()).unwrap_or_else(|| id.clone())
+            }
+        }
+    }
+
+    pub fn backend_is_local(&self) -> Option<bool> {
+        match &self.backend {
+            BackendKind::Strata => Some(true),
+            BackendKind::Dsh => Some(false),
+            BackendKind::Provider(id) => self.find_provider(id).map(|p| p.config.kind == ProviderKind::Local),
+        }
+    }
+
+    pub fn is_dsh(&self) -> bool {
+        self.backend == BackendKind::Dsh
+    }
+
     pub fn active_generating(&self) -> bool {
-        match self.backend {
-            BackendKind::Strata => self.local_generating,
+        match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => self.local_generating,
             BackendKind::Dsh => self.dsh_polling,
         }
     }
 
     pub fn active_messages(&self) -> &[Message] {
-        match self.backend {
-            BackendKind::Strata => &self.local_session.messages,
+        match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => &self.local_session.messages,
             BackendKind::Dsh => &self.dsh_messages,
+        }
+    }
+
+    pub fn active_title(&self) -> String {
+        match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => {
+                if self.local_session.has_conversation() {
+                    self.local_session.title.clone()
+                } else {
+                    "新会话".to_string()
+                }
+            }
+            BackendKind::Dsh => self
+                .dsh_title
+                .as_deref()
+                .map(plain_title)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "新会话".to_string()),
+        }
+    }
+
+    pub fn active_session_label(&self) -> String {
+        match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => self.local_session.id.clone(),
+            BackendKind::Dsh => self.dsh_active_session.clone().unwrap_or_else(|| "尚未创建".to_string()),
         }
     }
 
@@ -609,6 +780,26 @@ impl App {
             return m.trim().to_string();
         }
         "local".to_string()
+    }
+
+    pub fn effective_provider_model(&self, provider: &ProviderState) -> Option<String> {
+        let chosen = self.provider_choices.get(provider.id()).map(String::as_str);
+        provider.effective_model(chosen)
+    }
+
+    pub fn active_model_label(&self) -> String {
+        match &self.backend {
+            BackendKind::Strata => self.effective_local_model(),
+            BackendKind::Dsh => self
+                .dsh_selected_model
+                .as_ref()
+                .map(|m| m.display())
+                .unwrap_or_else(|| "默认模型".to_string()),
+            BackendKind::Provider(id) => match self.find_provider(id) {
+                Some(p) => self.effective_provider_model(p).unwrap_or_else(|| "未选择模型".to_string()),
+                None => format!("未知提供方 {id}"),
+            },
+        }
     }
 
     pub fn local_model_options(&self) -> Vec<String> {
@@ -646,47 +837,65 @@ impl App {
         })
     }
 
-    pub fn active_title(&self) -> String {
-        match self.backend {
-            BackendKind::Strata => {
-                if self.local_session.has_conversation() {
-                    self.local_session.title.clone()
-                } else {
-                    "新会话".to_string()
-                }
+    /// 当前会话的 token 消耗统计。
+    pub fn session_token_totals(&self) -> TokenTotals {
+        match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => {
+                TokenTotals::from_messages(&self.local_session.messages)
             }
-            BackendKind::Dsh => self.dsh_title.clone().unwrap_or_else(|| "新会话".to_string()),
+            BackendKind::Dsh => {
+                if let Some(active) = &self.dsh_active_session
+                    && let Some(summary) = self.dsh_sessions.iter().find(|s| &s.id == active)
+                    && let Some(u) = &summary.token_usage
+                {
+                    return TokenTotals {
+                        prompt_tokens: u.input_total(),
+                        completion_tokens: u.output,
+                        total_tokens: u.total(),
+                        cache_read_tokens: u.cache_read,
+                        cache_write_tokens: u.cache_write,
+                    };
+                }
+                TokenTotals::from_messages(&self.dsh_messages)
+            }
         }
     }
 
-    pub fn active_model_label(&self) -> String {
-        match self.backend {
-            BackendKind::Strata => self.effective_local_model(),
-            BackendKind::Dsh => self
-                .dsh_selected_model
-                .as_ref()
-                .map(|m| m.display())
-                .unwrap_or_else(|| "默认模型".to_string()),
+    /// 当后端为 DSH 时，远端会话列表可见的累计 token 用量。
+    pub fn dsh_remote_token_totals(&self) -> Option<TokenTotals> {
+        let mut totals = TokenTotals::default();
+        let mut any = false;
+        for s in &self.dsh_sessions {
+            if let Some(u) = &s.token_usage {
+                any = true;
+                totals.add_totals(&TokenTotals {
+                    prompt_tokens: u.input_total(),
+                    completion_tokens: u.output,
+                    total_tokens: u.total(),
+                    cache_read_tokens: u.cache_read,
+                    cache_write_tokens: u.cache_write,
+                });
+            }
         }
+        any.then_some(totals)
     }
 
-    pub fn active_session_label(&self) -> String {
-        match self.backend {
-            BackendKind::Strata => self.local_session.id.clone(),
-            BackendKind::Dsh => self.dsh_active_session.clone().unwrap_or_else(|| "尚未创建".to_string()),
+    /// 本地缓存中某一后端的累计 token 用量（按消息统计求和）。
+    pub fn cached_backend_token_totals(&self, backend_key: &str) -> TokenTotals {
+        let mut totals = TokenTotals::default();
+        for session in self.store.list_for_backend(backend_key) {
+            totals.add_totals(&TokenTotals::from_messages(&session.messages));
         }
+        totals
     }
 
     pub fn backdrop_summary(&self) -> String {
-        match self.backend {
-            BackendKind::Strata => {
-                format!(
-                    "{} · {} · {}",
-                    BackendKind::Strata.label(),
-                    if self.strata_status.reachable { "已连接" } else { self.strata_lifecycle.label() },
-                    truncate_display(&self.effective_local_model(), 30)
-                )
-            }
+        match &self.backend {
+            BackendKind::Strata => format!(
+                "本地 Strata · {} · {}",
+                if self.strata_status.reachable { "已连接" } else { self.strata_lifecycle.label() },
+                truncate_display(&self.effective_local_model(), 30)
+            ),
             BackendKind::Dsh => {
                 let status = match &self.dsh_status {
                     DshConnStatus::Connected => "已连接",
@@ -694,28 +903,35 @@ impl App {
                     DshConnStatus::Disconnected => "未登录",
                     DshConnStatus::Error(_) => "连接失败",
                 };
-                format!(
-                    "{} · {status} · {}",
-                    BackendKind::Dsh.label(),
-                    truncate_display(&self.active_model_label(), 34)
-                )
+                format!("在线 DSH · {status} · {}", truncate_display(&self.active_model_label(), 34))
             }
+            BackendKind::Provider(id) => match self.find_provider(id) {
+                Some(p) => format!(
+                    "{} · {} · {}",
+                    p.name(),
+                    if p.reachable { "可用" } else { "不可达" },
+                    truncate_display(&self.active_model_label(), 30)
+                ),
+                None => format!("提供方 {id} · 未找到"),
+            },
         }
     }
 
-    fn refresh_local_sessions(&mut self) {
+    // ───────────────────────────── 持久化辅助 ─────────────────────────────
+
+    pub(crate) fn refresh_local_sessions(&mut self) {
         self.local_sessions = self.store.list();
     }
 
-    fn save_local_session(&mut self) {
+    pub(crate) fn save_local_session(&mut self) {
         self.local_session.touch();
         if let Err(e) = self.store.save(&self.local_session) {
-            self.toast(ToastLevel::Error, format!("保存本地会话失败：{e}"));
+            self.toast(ToastLevel::Error, format!("保存会话失败：{e}"));
         }
         self.refresh_local_sessions();
     }
 
-    fn persist_config(&mut self) {
+    pub(crate) fn persist_config(&mut self) {
         self.config.ui.theme = self.theme.config_name().to_string();
         self.config.ui.show_reasoning = self.show_reasoning;
         self.config.ui.show_sidebar = self.show_sidebar;
@@ -724,9 +940,367 @@ impl App {
         }
     }
 
-    // ───────────────────────────── Strata ─────────────────────────────
+    pub(crate) fn save_dsh_cache(&mut self) {
+        let Some(active) = self.dsh_active_session.clone() else { return };
+        if self.dsh_messages.is_empty() {
+            return;
+        }
+        let has_content = self.dsh_messages.iter().any(|m| matches!(m.role, Role::User | Role::Assistant));
+        if !has_content {
+            return;
+        }
+        let title = self
+            .dsh_title
+            .as_deref()
+            .map(plain_title)
+            .filter(|t| !t.trim().is_empty() && t != "未命名会话")
+            .unwrap_or_else(|| title_for_messages(&self.dsh_messages));
+        let model = self.dsh_selected_model.as_ref().map(|m| m.to_config_string()).unwrap_or_default();
+        let existing = self.store.load(&active).ok().flatten();
+        let session =
+            Session::dsh_cache(&active, &title, &model, self.dsh_messages.clone(), existing.as_ref());
+        if let Err(e) = self.store.save(&session) {
+            self.toast(ToastLevel::Warn, format!("保存 DSH 历史缓存失败：{e}"));
+        }
+        self.refresh_local_sessions();
+    }
 
-    fn spawn_strata_init(&mut self) {
+    pub(crate) fn push_history(&mut self, text: &str) {
+        self.editor.push_history(text);
+        let _ = save_history(&self.paths.history_file(), &self.editor.history);
+    }
+
+    // ───────────────────────────── 硬件与参数 ─────────────────────────────
+
+    pub(crate) fn spawn_hardware_detect(&mut self) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let info = hardware::detect().await;
+            let _ = tx.send(AppEvent::HardwareDetected(info));
+        });
+    }
+
+    pub(crate) fn apply_hardware_info(&mut self, info: HardwareInfo) {
+        self.hardware = info;
+        self.hardware_ready = true;
+        self.merge_strata_gpu_if_needed();
+        if self.config.params.auto {
+            self.apply_auto_params(true);
+        }
+    }
+
+    pub(crate) fn merge_strata_gpu_if_needed(&mut self) {
+        if self.hardware_ready && !self.hardware.has_gpu() && self.strata_status.reachable {
+            let merged = hardware::merge_strata_gpu(
+                &self.hardware,
+                self.strata_status.gpu.as_deref(),
+                self.strata_status.vram_total_mib,
+                self.strata_status.vram_used_mib,
+            );
+            if merged.gpu_name.is_some() && !self.strata_gpu_merged {
+                self.strata_gpu_merged = true;
+                self.hardware = merged;
+                if self.config.params.auto {
+                    self.apply_auto_params(true);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_auto_params(&mut self, announce: bool) {
+        let rec = if self.hardware_ready {
+            hardware::recommended_params(&self.hardware)
+        } else {
+            let mut p = ModelParams::default();
+            p.clamp();
+            p
+        };
+        self.config.params = rec;
+        self.persist_config();
+        if announce {
+            let reason = if self.hardware_ready {
+                hardware::recommendation_reason(&self.hardware)
+            } else {
+                "默认档位".to_string()
+            };
+            self.toast(ToastLevel::Success, format!("已按硬件自动设置模型参数：{reason}"));
+        }
+    }
+
+    pub fn request_params_strata(&self) -> RequestParams {
+        let p = &self.config.params;
+        RequestParams {
+            temperature: Some(p.temperature),
+            top_p: Some(p.top_p),
+            top_k: (p.top_k > 0).then_some(p.top_k),
+            max_tokens: Some(p.max_tokens),
+            reasoning_effort: p.effective_reasoning_effort().map(ToString::to_string),
+            reasoning_budget_tokens: (p.reasoning_budget > 0).then_some(p.reasoning_budget),
+        }
+    }
+
+    pub fn request_params_generic(&self) -> RequestParams {
+        let p = &self.config.params;
+        RequestParams {
+            temperature: Some(p.temperature),
+            top_p: Some(p.top_p),
+            top_k: None,
+            max_tokens: Some(p.max_tokens),
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
+        }
+    }
+
+    /// 有效上下文预算：配置预算与（可选）服务端/模型上下文上限取较小值。
+    pub fn effective_context_budget(&self, server_or_model_context: Option<u64>) -> usize {
+        let configured = self.config.params.context_budget as u64;
+        let capped = match server_or_model_context {
+            Some(ctx) if ctx > 0 => configured.min(ctx),
+            _ => configured,
+        };
+        capped.max(1024) as usize
+    }
+
+    pub fn prompt_budget(&self, context_budget: usize) -> usize {
+        context_budget.saturating_sub(self.config.params.max_tokens as usize).max(512)
+    }
+
+    pub(crate) fn open_params_overlay(&mut self) {
+        self.params_selected = 0;
+        self.overlay = Some(OverlayKind::Params);
+    }
+
+    pub(crate) fn adjust_param_row(&mut self, row: usize, delta: i32, big: bool) {
+        let mut p = self.config.params.clone();
+        match row {
+            0 => {
+                let step = if big { 0.5 } else { 0.1 };
+                p.temperature = ((p.temperature + delta as f32 * step) * 100.0).round() / 100.0;
+                p.auto = false;
+            }
+            1 => {
+                let step = if big { 0.2 } else { 0.05 };
+                p.top_p = ((p.top_p + delta as f32 * step) * 100.0).round() / 100.0;
+                p.auto = false;
+            }
+            2 => {
+                let step = if big { 8 } else { 1 };
+                p.top_k = (p.top_k as i32 + delta * step).clamp(0, 64) as u32;
+                p.auto = false;
+            }
+            3 => {
+                let step = if big { 1024 } else { 128 };
+                p.max_tokens = (p.max_tokens as i64 + delta as i64 * step).clamp(64, 65_536) as u32;
+                p.auto = false;
+            }
+            4 => {
+                let step = if big { 8192 } else { 1024 };
+                p.context_budget =
+                    (p.context_budget as i64 + delta as i64 * step).clamp(1024, 524_288) as u32;
+                p.auto = false;
+            }
+            5 => {
+                let efforts = ModelParams::EFFORTS;
+                let idx = efforts.iter().position(|e| *e == p.reasoning_effort).unwrap_or(0) as i32;
+                let next = (idx + delta).rem_euclid(efforts.len() as i32) as usize;
+                p.reasoning_effort = efforts[next].to_string();
+                p.auto = false;
+            }
+            6 => {
+                let step = if big { 2048 } else { 256 };
+                p.reasoning_budget =
+                    (p.reasoning_budget as i64 + delta as i64 * step).clamp(0, 65_536) as u32;
+                p.auto = false;
+            }
+            _ => {}
+        }
+        p.clamp();
+        self.config.params = p;
+        self.persist_config();
+    }
+
+    // ───────────────────────────── 提供方 ─────────────────────────────
+
+    pub(crate) fn spawn_providers_discover(&mut self) {
+        if self.providers_probing {
+            return;
+        }
+        self.providers_probing = true;
+        let configured = self.config.providers.clone();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let mut exclude = vec![self.strata.effective_base_url.clone()];
+        if !self.config.strata.base_url.trim().is_empty()
+            && let Ok(b) = normalize_v1_base(&self.config.strata.base_url)
+        {
+            exclude.push(b);
+        }
+        tokio::spawn(async move {
+            let discovery = providers::discover_all(&configured, &http, &exclude).await;
+            let _ = tx.send(AppEvent::ProvidersDiscovered(discovery));
+        });
+    }
+
+    pub(crate) fn handle_providers_discovered(&mut self, discovery: ProviderDiscovery) {
+        self.providers_probing = false;
+        self.providers_loaded = true;
+        self.providers = discovery.states;
+        if let Some(note) = discovery.notes.first() {
+            self.toast(ToastLevel::Warn, format!("提供方配置提示：{note}"));
+        }
+        // 若配置的默认后端是自定义提供方，待探测完成后自动切换。
+        if let Some(id) = self.pending_initial_provider.take() {
+            if self.find_provider(&id).is_some() {
+                self.switch_backend(BackendKind::Provider(id));
+            } else {
+                self.toast(ToastLevel::Warn, format!("未发现默认模型提供方 `{id}`，已使用本地 Strata"));
+            }
+        }
+        // 如果当前激活的提供方已从列表消失（被禁用/移除），回退到本地 Strata。
+        if let BackendKind::Provider(id) = self.backend.clone()
+            && self.find_provider(&id).is_none()
+            && !self.local_generating
+        {
+            self.toast(ToastLevel::Warn, format!("提供方 `{id}` 已不可用，已回退到本地 Strata"));
+            let _ = self.switch_backend_internal(BackendKind::Strata);
+        }
+    }
+
+    pub(crate) fn refresh_provider_balance(&mut self, provider_id: &str) {
+        let Some(provider) = self.find_provider(provider_id).cloned() else { return };
+        if provider.config.kind == ProviderKind::Local {
+            self.provider_balances.insert(
+                provider_id.to_string(),
+                BalanceStatus::Unsupported("本地模型不产生在线余额".to_string()),
+            );
+            return;
+        }
+        if !self.config.params.auto && !provider.config.has_balance_source() {
+            // 仍然尝试，fetch_balance 会返回 Unsupported 说明。
+        }
+        self.provider_balances.insert(provider_id.to_string(), BalanceStatus::Loading);
+        let cfg = provider.config.clone();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let id = provider_id.to_string();
+        tokio::spawn(async move {
+            let status = providers::fetch_balance(&cfg, &http).await;
+            let _ = tx.send(AppEvent::ProviderBalance { provider_id: id, status });
+        });
+    }
+
+    pub(crate) fn spawn_dsh_account_refresh(&mut self) {
+        let Some(client) = self.dsh_client.clone() else {
+            self.dsh_account_info = DshAccountInfo::default();
+            return;
+        };
+        if self.dsh_account_loading {
+            return;
+        }
+        self.dsh_account_loading = true;
+        let seq = self.dsh_connect_seq;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let info = client.account_info().await;
+            let _ = tx.send(AppEvent::DshAccountLoaded { seq, info });
+        });
+    }
+
+    pub(crate) fn open_usage_overlay(&mut self) {
+        self.overlay = Some(OverlayKind::Usage);
+        self.refresh_usage_data();
+    }
+
+    pub(crate) fn refresh_usage_data(&mut self) {
+        match self.backend.clone() {
+            BackendKind::Dsh => {
+                if self.dsh_client.is_some() {
+                    self.spawn_dsh_account_refresh();
+                }
+            }
+            BackendKind::Provider(id) => {
+                if let Some(p) = self.find_provider(&id).cloned() {
+                    if p.config.kind == ProviderKind::Online {
+                        self.refresh_provider_balance(&id);
+                    } else {
+                        self.provider_balances
+                            .insert(id, BalanceStatus::Unsupported("本地模型不产生在线余额".to_string()));
+                    }
+                }
+            }
+            BackendKind::Strata => {}
+        }
+    }
+
+    pub(crate) fn open_backend_overlay(&mut self) {
+        self.rebuild_backend_entries();
+        self.backend_selected = self.backend_entries.iter().position(|e| e.current).unwrap_or(0);
+        self.backend_scroll = 0;
+        self.overlay = Some(OverlayKind::Backends);
+    }
+
+    pub(crate) fn rebuild_backend_entries(&mut self) {
+        let mut entries = Vec::new();
+        let strata_status = if self.strata_status.reachable {
+            format!("运行中 · {}", truncate_display(&self.effective_local_model(), 28))
+        } else {
+            format!(
+                "{} · {}",
+                self.strata_lifecycle.label(),
+                truncate_display(&self.effective_local_model(), 28)
+            )
+        };
+        entries.push(BackendEntry {
+            kind: BackendKind::Strata,
+            title: "本地 Strata".to_string(),
+            detail: format!("内置本地推理 · {strata_status} · 地址 {}", self.strata.effective_base_url),
+            current: self.backend == BackendKind::Strata,
+        });
+        let dsh_detail = match (&self.dsh_account, &self.dsh_status) {
+            (Some(a), DshConnStatus::Connected) => format!(
+                "DeepSeek Harness · 已连接 · {} · {} 个会话",
+                truncate_display(&a.display_url(), 34),
+                self.dsh_sessions.len()
+            ),
+            (Some(a), status) => {
+                format!("DeepSeek Harness · {} · {}", status.label(), truncate_display(&a.display_url(), 34))
+            }
+            (None, _) => "DeepSeek Harness · 未登录（Enter 后登录）".to_string(),
+        };
+        entries.push(BackendEntry {
+            kind: BackendKind::Dsh,
+            title: "在线 DSH".to_string(),
+            detail: dsh_detail,
+            current: self.backend == BackendKind::Dsh,
+        });
+        for p in &self.providers {
+            let key = BackendKind::Provider(p.id().to_string());
+            let model = self.effective_provider_model(p).unwrap_or_else(|| "未选择".to_string());
+            let mut detail = format!(
+                "{} · {} · 模型 {}",
+                p.config.kind.label(),
+                p.status_line(),
+                truncate_display(&model, 24)
+            );
+            if p.config.kind == ProviderKind::Online {
+                detail.push_str(&format!(" · key {}", p.config.masked_api_key()));
+            }
+            entries.push(BackendEntry {
+                kind: key.clone(),
+                title: p.name(),
+                detail: format!("{} · {}", detail, p.config.base_url),
+                current: self.backend == key,
+            });
+        }
+        self.backend_entries = entries;
+        if self.backend_selected >= self.backend_entries.len() {
+            self.backend_selected = self.backend_entries.len().saturating_sub(1);
+        }
+    }
+
+    // ───────────────────────────── Strata 控制面 ─────────────────────────────
+
+    pub(crate) fn spawn_strata_init(&mut self) {
         self.strata_probing = true;
         let cfg = self.config.strata.clone();
         let key = self.config.strata_api_key();
@@ -790,8 +1364,7 @@ impl App {
         });
     }
 
-    fn apply_strata_status(&mut self, status: StrataStatus, from_probe: bool) {
-        let _ = from_probe;
+    pub(crate) fn apply_strata_status(&mut self, status: StrataStatus) {
         self.strata_status = status;
         self.strata_probing = false;
         self.strata_last_probe = Some(Instant::now());
@@ -808,15 +1381,149 @@ impl App {
             && self.selected_local_model.as_deref() != Some(active.as_str())
         {
             self.selected_local_model = Some(active.clone());
-            if !self.local_session.has_conversation() {
+            if !self.local_session.has_conversation() && self.local_session.backend == "strata" {
                 self.local_session.model = active;
+            }
+        }
+        self.merge_strata_gpu_if_needed();
+    }
+
+    // ───────────────────────────── 会话与模型辅助 ─────────────────────────────
+
+    pub(crate) fn default_model_for_backend(&self, kind: &BackendKind) -> String {
+        match kind {
+            BackendKind::Strata => self.effective_local_model(),
+            BackendKind::Provider(id) => {
+                self.find_provider(id).and_then(|p| self.effective_provider_model(p)).unwrap_or_default()
+            }
+            BackendKind::Dsh => {
+                self.dsh_selected_model.as_ref().map(|m| m.to_config_string()).unwrap_or_default()
             }
         }
     }
 
-    // ───────────────────────────── 本地会话 ─────────────────────────────
+    pub(crate) fn apply_session_model(&mut self, kind: &BackendKind, model: &str) {
+        match kind {
+            BackendKind::Strata => {
+                if !model.trim().is_empty() {
+                    self.selected_local_model = Some(model.trim().to_string());
+                    self.local_model_override = true;
+                } else {
+                    self.local_session.model = self.effective_local_model();
+                }
+            }
+            BackendKind::Provider(id) => {
+                if !model.trim().is_empty() {
+                    self.provider_choices.insert(id.clone(), model.trim().to_string());
+                } else {
+                    self.local_session.model = self.default_model_for_backend(kind);
+                }
+            }
+            BackendKind::Dsh => {}
+        }
+    }
 
-    fn send_local(&mut self, text: String) {
+    pub fn backend_name_for_key(&self, backend: &BackendKind) -> String {
+        match backend {
+            BackendKind::Strata => "本地 Strata".to_string(),
+            BackendKind::Dsh => "在线 DSH".to_string(),
+            BackendKind::Provider(id) => {
+                self.find_provider(id).map(|p| p.name()).unwrap_or_else(|| format!("提供方 {id}"))
+            }
+        }
+    }
+
+    /// 切换到目标后端的内部实现；返回是否已切换到该后端。
+    pub(crate) fn switch_backend_internal(&mut self, kind: BackendKind) -> bool {
+        if kind == self.backend {
+            return true;
+        }
+        match kind {
+            BackendKind::Dsh => {
+                if self.local_generating {
+                    self.toast(ToastLevel::Warn, "正在生成本地回复：请先按 Esc 取消或等待完成");
+                    return false;
+                }
+                if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
+                    self.backend = BackendKind::Dsh;
+                    self.scroll = 0;
+                    self.think_scroll = 0;
+                    self.spawn_refresh_dsh_sessions();
+                    self.toast(ToastLevel::Info, "已切换到在线 DSH");
+                    true
+                } else if let Some(account) = self.dsh_account.clone() {
+                    self.backend = BackendKind::Dsh;
+                    self.scroll = 0;
+                    self.think_scroll = 0;
+                    self.toast(ToastLevel::Info, "正在连接在线 DSH…");
+                    self.spawn_dsh_connect(account, false);
+                    true
+                } else {
+                    self.open_login();
+                    self.toast(ToastLevel::Info, "请先登录在线 DSH");
+                    false
+                }
+            }
+            BackendKind::Strata | BackendKind::Provider(_) => {
+                if self.local_generating {
+                    self.toast(ToastLevel::Warn, "正在生成本地回复：请先按 Esc 取消或等待完成");
+                    return false;
+                }
+                if let BackendKind::Provider(id) = &kind
+                    && self.find_provider(id).is_none()
+                {
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("模型提供方 {id} 不存在或未启用（可在 /providers 查看）"),
+                    );
+                    return false;
+                }
+                // 保存当前非 DSH 会话，再为目标的 OpenAI 兼容后端准备会话。
+                if self.backend != BackendKind::Dsh
+                    && self.local_session.backend == self.backend.key()
+                    && self.local_session.has_conversation()
+                {
+                    self.local_session.touch();
+                    if let Err(e) = self.store.save(&self.local_session) {
+                        self.toast(ToastLevel::Warn, format!("保存当前会话失败：{e}"));
+                    }
+                }
+                if self.local_session.backend == kind.key() {
+                    if self.local_session.model.trim().is_empty() {
+                        self.local_session.model = self.default_model_for_backend(&kind);
+                    }
+                } else {
+                    let latest = self.store.most_recent_for_backend(&kind.key());
+                    match latest {
+                        Some(session) => {
+                            self.local_session = session;
+                            let model = self.local_session.model.clone();
+                            self.apply_session_model(&kind, &model);
+                        }
+                        None => {
+                            let model = self.default_model_for_backend(&kind);
+                            self.local_session = Session::new(kind.key(), model);
+                        }
+                    }
+                }
+                self.backend = kind.clone();
+                self.scroll = 0;
+                self.think_scroll = 0;
+                self.overlay = None;
+                self.refresh_local_sessions();
+                self.toast(ToastLevel::Info, format!("已切换到{}", self.backend_display_name()));
+                true
+            }
+        }
+    }
+
+    pub fn switch_backend(&mut self, kind: BackendKind) {
+        let _ = self.switch_backend_internal(kind);
+    }
+
+    // ───────────────────────────── OpenAI 兼容对话 ─────────────────────────────
+
+    pub(crate) fn send_openai_like(&mut self, text: String) {
         if text.trim().is_empty() {
             return;
         }
@@ -824,22 +1531,68 @@ impl App {
             self.toast(ToastLevel::Warn, "本地回复生成中：按 Esc 取消，或等待完成");
             return;
         }
-        let model = self.effective_local_model();
-        let endpoint = OpenAiEndpoint {
-            base_url: self.strata.effective_base_url.clone(),
-            api_key: self.config.strata_api_key(),
-            model: model.clone(),
-            timeout_secs: self.config.strata.request_timeout_secs,
+        let (endpoint, prompt_budget) = match self.backend.clone() {
+            BackendKind::Strata => {
+                let model = self.effective_local_model();
+                let ctx = self.effective_context_budget(self.strata_status.context_length);
+                let endpoint = OpenAiEndpoint {
+                    base_url: self.strata.effective_base_url.clone(),
+                    api_key: self.config.strata_api_key(),
+                    model,
+                    timeout_secs: self.config.strata.request_timeout_secs,
+                    label: "本地 Strata".to_string(),
+                    flavor: EndpointFlavor::Strata,
+                    params: self.request_params_strata(),
+                };
+                (endpoint, self.prompt_budget(ctx))
+            }
+            BackendKind::Provider(id) => {
+                let Some(provider) = self.find_provider(&id).cloned() else {
+                    self.toast(ToastLevel::Error, format!("模型提供方 {id} 不存在，请按 F2 重新选择"));
+                    return;
+                };
+                let Some(model) = self.effective_provider_model(&provider) else {
+                    self.toast(
+                        ToastLevel::Warn,
+                        format!("提供方 {} 没有可用模型：请检查配置或按 F2 重新探测", provider.name()),
+                    );
+                    return;
+                };
+                let base_url = match normalize_v1_base(&provider.config.base_url) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.toast(ToastLevel::Error, format!("提供方 {} 的地址无效：{e}", provider.name()));
+                        return;
+                    }
+                };
+                let model_ctx = provider.models.iter().find(|m| m.id == model).and_then(|m| m.context_length);
+                let ctx = self.effective_context_budget(model_ctx);
+                let endpoint = OpenAiEndpoint {
+                    base_url,
+                    api_key: provider.api_key(),
+                    model,
+                    timeout_secs: self.config.strata.request_timeout_secs,
+                    label: provider.name(),
+                    flavor: EndpointFlavor::OpenAiCompatible,
+                    params: self.request_params_generic(),
+                };
+                (endpoint, self.prompt_budget(ctx))
+            }
+            BackendKind::Dsh => return,
         };
-        let session_id = self.local_session.id.clone();
+
+        self.local_session.backend = self.backend.key();
+        if self.local_session.messages.is_empty() && self.local_session.model.trim().is_empty() {
+            self.local_session.model = endpoint.model.clone();
+        }
         self.local_session.messages.push(Message::user(text));
-        self.local_session.model = model.clone();
+        self.local_session.model = endpoint.model.clone();
         self.local_session.refresh_title();
-        let assistant = Message::assistant_pending(model);
+        let assistant = Message::assistant_pending(endpoint.model.clone());
         let assistant_id = assistant.id.clone();
         self.local_session.messages.push(assistant);
         self.save_local_session();
-        let turns = history_to_turns(&self.local_session.messages);
+        let turns = history_to_turns_budget(&self.local_session.messages, prompt_budget);
 
         self.local_seq += 1;
         let seq = self.local_seq;
@@ -848,7 +1601,7 @@ impl App {
 
         let tx = self.tx.clone();
         let http = self.http.clone();
-        let sid = session_id.clone();
+        let sid = self.local_session.id.clone();
         let aid = assistant_id.clone();
         let handle = tokio::spawn(async move {
             let stream_tx = tx.clone();
@@ -868,7 +1621,7 @@ impl App {
         self.local_task = Some(handle);
     }
 
-    fn cancel_local(&mut self) {
+    pub(crate) fn cancel_local(&mut self) {
         if !self.local_generating {
             return;
         }
@@ -889,7 +1642,7 @@ impl App {
         self.toast(ToastLevel::Info, "已取消本地生成");
     }
 
-    fn new_local_session(&mut self) -> bool {
+    pub(crate) fn new_local_session(&mut self) -> bool {
         if self.local_generating {
             self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
             return false;
@@ -897,14 +1650,16 @@ impl App {
         if self.local_session.has_conversation() {
             self.save_local_session();
         }
-        let model = self.effective_local_model();
-        self.local_session = Session::new(model);
+        let kind = self.backend.clone();
+        let model = self.default_model_for_backend(&kind);
+        self.local_session = Session::new(kind.key(), model);
         self.scroll = 0;
+        self.think_scroll = 0;
         self.refresh_local_sessions();
         true
     }
 
-    fn clear_local(&mut self) {
+    pub(crate) fn clear_local(&mut self) {
         if self.local_generating {
             self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
             return;
@@ -918,28 +1673,38 @@ impl App {
             let _ = self.store.delete(&self.local_session.id);
         }
         self.scroll = 0;
+        self.think_scroll = 0;
         self.refresh_local_sessions();
-        self.toast(ToastLevel::Success, "已清空当前本地会话");
+        self.toast(ToastLevel::Success, "已清空当前会话");
     }
 
-    fn load_local_session(&mut self, id: &str) {
+    pub(crate) fn load_local_session(&mut self, id: &str) {
         if self.local_generating {
             self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
             return;
         }
         match self.store.load(id) {
             Ok(Some(session)) => {
+                if session.backend != self.backend.key() {
+                    self.toast(ToastLevel::Warn, "该历史会话属于其它后端，请从历史记录（F3）打开");
+                    return;
+                }
                 self.local_session = session;
-                if !self.local_session.model.trim().is_empty() {
-                    self.selected_local_model = Some(self.local_session.model.clone());
-                    self.local_model_override = true;
+                let kind = self.backend.clone();
+                let model = self.local_session.model.clone();
+                self.apply_session_model(&kind, &model);
+                if let BackendKind::Provider(pid) = &self.backend
+                    && !self.local_session.model.trim().is_empty()
+                {
+                    self.provider_choices.insert(pid.clone(), self.local_session.model.clone());
                 }
                 self.scroll = 0;
+                self.think_scroll = 0;
                 self.overlay = None;
                 self.refresh_local_sessions();
                 self.toast(
                     ToastLevel::Info,
-                    format!("已载入本地会话：{}", truncate_display(&self.local_session.title, 32)),
+                    format!("已载入历史会话：{}", truncate_display(&self.local_session.title, 32)),
                 );
             }
             Ok(None) => self.toast(ToastLevel::Warn, "会话不存在或已被删除"),
@@ -949,13 +1714,13 @@ impl App {
 
     // ───────────────────────────── 在线 DSH ─────────────────────────────
 
-    fn open_login(&mut self) {
+    pub(crate) fn open_login(&mut self) {
         self.login_form = LoginForm::build(self.dsh_account.as_ref(), &self.config.dsh.url);
         self.login_in_progress = false;
         self.overlay = Some(OverlayKind::Login);
     }
 
-    fn submit_login(&mut self) {
+    pub(crate) fn submit_login(&mut self) {
         if self.login_form.submitting {
             return;
         }
@@ -973,7 +1738,8 @@ impl App {
         };
         if token.trim().is_empty() {
             self.login_form.error = Some(
-                "请填写 API 令牌（DSH Web Token）：dsh web 启动日志里 ?token= 后的值，或部署环境变量 DSH_WEB_TOKEN".to_string(),
+                "请填写 API 令牌（DSH Web Token）：dsh web 启动日志里 ?token= 后的值，或部署环境变量 DSH_WEB_TOKEN"
+                    .to_string(),
             );
             return;
         }
@@ -982,7 +1748,6 @@ impl App {
         self.login_form.submitting = true;
         self.login_form.error = None;
         self.login_in_progress = true;
-        // 切换账号时中止旧的 DSH 轮询与连接
         if let Some(task) = self.dsh_task.take() {
             task.abort();
         }
@@ -991,12 +1756,13 @@ impl App {
         self.spawn_dsh_connect(account, true);
     }
 
-    fn spawn_dsh_connect(&mut self, account: DshAccount, from_login: bool) {
+    pub(crate) fn spawn_dsh_connect(&mut self, account: DshAccount, from_login: bool) {
         self.dsh_connect_seq += 1;
         let seq = self.dsh_connect_seq;
         if !from_login {
             self.dsh_status = DshConnStatus::Connecting;
         }
+        self.dsh_account_loading = false;
         let client = match DshClient::new(&account, self.config.dsh.request_timeout_secs) {
             Ok(c) => c,
             Err(e) => {
@@ -1026,13 +1792,12 @@ impl App {
         });
     }
 
-    fn handle_dsh_connect_failed(&mut self, seq: u64, error: String) {
+    pub(crate) fn handle_dsh_connect_failed(&mut self, seq: u64, error: String) {
         if seq != self.dsh_connect_seq {
             return;
         }
         self.login_in_progress = false;
         self.login_form.submitting = false;
-        // 若已有可用连接（例如已登录后再次打开 /login 尝试切换账号但失败），保留旧连接。
         if self.dsh_client.is_some() && self.dsh_account.is_some() {
             self.dsh_status = DshConnStatus::Connected;
         } else {
@@ -1068,18 +1833,19 @@ impl App {
         self.dsh_run_state = DshRunState::default();
         self.dsh_loading_session = false;
         self.dsh_selected_model = DshModelSelection::parse_config(&self.config.dsh.model);
+        self.dsh_account_info = DshAccountInfo::default();
+        self.dsh_account_loading = false;
         self.login_form = LoginForm::build(None, &self.config.dsh.url);
         if matches!(self.overlay, Some(OverlayKind::Dsh) | Some(OverlayKind::Login)) {
             self.overlay = None;
         }
         if self.backend == BackendKind::Dsh {
-            self.backend = BackendKind::Strata;
-            self.scroll = 0;
+            let _ = self.switch_backend_internal(BackendKind::Strata);
         }
         self.toast(ToastLevel::Success, "已退出在线 DSH，并清除本机保存的凭据");
     }
 
-    fn spawn_refresh_dsh_sessions(&mut self) {
+    pub(crate) fn spawn_refresh_dsh_sessions(&mut self) {
         let Some(client) = self.dsh_client.clone() else { return };
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -1088,22 +1854,24 @@ impl App {
         });
     }
 
-    fn spawn_load_dsh_session(&mut self, session_id: String) {
+    pub(crate) fn spawn_load_dsh_session(&mut self, session_id: String) {
         let Some(client) = self.dsh_client.clone() else {
             self.toast(ToastLevel::Warn, "尚未连接在线 DSH");
             return;
         };
         self.dsh_active_session = Some(session_id.clone());
-        self.dsh_title = self.dsh_sessions.iter().find(|s| s.id == session_id).map(|s| s.title.clone());
+        let summary = self.dsh_sessions.iter().find(|s| s.id == session_id).cloned();
+        let title = summary.as_ref().map(|s| s.title.clone()).or_else(|| {
+            self.store.load(&session_id).ok().flatten().filter(|s| s.has_conversation()).map(|s| s.title)
+        });
+        let model = summary.as_ref().and_then(|s| s.model.clone());
+        self.dsh_title = title.clone();
         self.dsh_loading_session = true;
         self.dsh_messages = vec![Message::system("正在载入 DSH 会话…")];
         self.dsh_run_state = DshRunState::default();
-        self.dsh_loading_session = true;
-        let title = self.dsh_title.clone();
-        let model = self.dsh_sessions.iter().find(|s| s.id == session_id).and_then(|s| s.model.clone());
+        self.scroll = 0;
+        self.think_scroll = 0;
         let tx = self.tx.clone();
-        let summary = self.dsh_sessions.iter().find(|s| s.id == session_id).cloned();
-        let _ = summary;
         tokio::spawn(async move {
             match client.load_session(&session_id, 40).await {
                 Ok(loaded) => {
@@ -1116,7 +1884,7 @@ impl App {
         });
     }
 
-    fn cancel_dsh(&mut self) {
+    pub(crate) fn cancel_dsh(&mut self) {
         if !self.dsh_polling {
             return;
         }
@@ -1148,7 +1916,7 @@ impl App {
         self.toast(ToastLevel::Info, "已请求取消当前 DSH 回合");
     }
 
-    fn send_dsh(&mut self, text: String) {
+    pub(crate) fn send_dsh(&mut self, text: String) {
         if text.trim().is_empty() {
             return;
         }
@@ -1178,6 +1946,7 @@ impl App {
         self.dsh_run_state = DshRunState { running: true, ..Default::default() };
         self.dsh_messages.push(Message::user(text.clone()));
         self.scroll = 0;
+        self.think_scroll = 0;
 
         let tx = self.tx.clone();
         let handle = tokio::spawn(async move {
@@ -1238,7 +2007,7 @@ impl App {
         self.dsh_task = Some(handle);
     }
 
-    fn new_dsh_session(&mut self) -> bool {
+    pub(crate) fn new_dsh_session(&mut self) -> bool {
         if self.dsh_polling {
             self.toast(ToastLevel::Warn, "DSH 正在运行中：请先按 Esc 取消");
             return false;
@@ -1253,10 +2022,11 @@ impl App {
         self.dsh_run_state = DshRunState::default();
         self.dsh_loading_session = false;
         self.scroll = 0;
+        self.think_scroll = 0;
         true
     }
 
-    fn spawn_select_dsh_model(&mut self, selection: DshModelSelection) {
+    pub(crate) fn spawn_select_dsh_model(&mut self, selection: DshModelSelection) {
         let (Some(client), Some(sid)) = (self.dsh_client.clone(), self.dsh_active_session.clone()) else {
             return;
         };
@@ -1267,9 +2037,7 @@ impl App {
         });
     }
 
-    // ───────────────────────────── 弹层与切换 ─────────────────────────────
-
-    fn open_help(&mut self) {
+    pub(crate) fn open_help(&mut self) {
         self.help_scroll = 0;
         self.overlay = Some(OverlayKind::Help);
     }
@@ -1278,7 +2046,7 @@ impl App {
         self.overlay = Some(OverlayKind::Strata);
     }
 
-    fn open_dsh_overlay_or_login(&mut self) {
+    pub(crate) fn open_dsh_overlay_or_login(&mut self) {
         if self.dsh_client.is_none() && self.dsh_account.is_none() {
             self.open_login();
         } else {
@@ -1289,143 +2057,228 @@ impl App {
         }
     }
 
-    pub fn toggle_backend(&mut self) {
-        self.switch_backend(self.backend.other());
-    }
+    // ───────────────────────────── 历史聊天记录 ─────────────────────────────
 
-    pub fn switch_backend(&mut self, kind: BackendKind) {
-        if kind == self.backend {
-            return;
-        }
-        match kind {
-            BackendKind::Strata => {
-                self.backend = BackendKind::Strata;
-                self.scroll = 0;
-                self.refresh_local_sessions();
-                self.toast(ToastLevel::Info, "已切换到本地 Strata");
-            }
-            BackendKind::Dsh => {
-                if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
-                    self.backend = BackendKind::Dsh;
-                    self.scroll = 0;
-                    self.spawn_refresh_dsh_sessions();
-                    self.toast(ToastLevel::Info, "已切换到在线 DSH");
-                } else if let Some(account) = self.dsh_account.clone() {
-                    self.backend = BackendKind::Dsh;
-                    self.scroll = 0;
-                    self.toast(ToastLevel::Info, "正在连接在线 DSH…");
-                    self.spawn_dsh_connect(account, false);
-                } else {
-                    self.open_login();
-                    self.toast(ToastLevel::Info, "请先登录在线 DSH");
-                }
-            }
-        }
-    }
-
-    fn open_sessions_overlay(&mut self) {
-        if self.backend == BackendKind::Dsh && matches!(self.dsh_status, DshConnStatus::Connected) {
+    pub(crate) fn open_history_overlay(&mut self) {
+        if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
             self.spawn_refresh_dsh_sessions();
         }
-        self.rebuild_session_entries();
-        let preferred = self
-            .session_entries
+        self.rebuild_history_entries();
+        self.history_selected = self
+            .history_entries
             .iter()
             .position(|e| e.current)
-            .or_else(|| self.session_entries.iter().position(|e| e.is_new))
+            .or_else(|| self.history_entries.iter().position(|e| e.is_new))
             .unwrap_or(0);
-        self.session_selected = preferred;
-        self.session_scroll = 0;
+        self.history_scroll = 0;
+        self.history_preview_scroll = 0;
         self.overlay = Some(OverlayKind::Sessions);
     }
 
-    fn rebuild_session_entries(&mut self) {
-        let mut entries = Vec::new();
-        match self.backend {
-            BackendKind::Strata => {
-                let note = if self.local_generating {
-                    "当前有回复在生成"
-                } else {
-                    "开始一段新的本地对话"
-                };
-                entries.push(SessionEntry {
-                    is_new: true,
-                    key: String::new(),
-                    title: "＋ 新建本地会话".to_string(),
-                    detail: note.to_string(),
-                    current: false,
-                });
-                self.refresh_local_sessions();
-                for meta in &self.local_sessions {
-                    let mut detail = format!(
-                        "{} · {} 条消息 · {}",
-                        if meta.model.trim().is_empty() { "未记录模型" } else { meta.model.trim() },
-                        meta.message_count,
-                        relative_time(meta.updated_at)
-                    );
-                    if !meta.preview.is_empty() && meta.preview != meta.title {
-                        detail.push_str(" · ");
-                        detail.push_str(&truncate_display(&meta.preview, 36));
+    pub(crate) fn rebuild_history_entries(&mut self) {
+        let mut entries: Vec<HistoryEntry> = Vec::new();
+        let new_entry = HistoryEntry {
+            is_new: true,
+            backend: self.backend.clone(),
+            key: String::new(),
+            title: format!("＋ 新建会话 · {}", self.backend_display_name()),
+            detail: if self.active_generating() {
+                "当前有回复在生成，完成或取消后可新建".to_string()
+            } else {
+                "在当前后端开始一段新的对话".to_string()
+            },
+            preview: String::new(),
+            messages: Vec::new(),
+            current: false,
+            remote_only: false,
+            updated_at: i64::MAX,
+        };
+        let cached = self.store.list_sessions();
+        for session in cached {
+            let backend = BackendKind::parse(&session.backend).unwrap_or(BackendKind::Strata);
+            let is_current = match &backend {
+                BackendKind::Dsh => self.dsh_active_session.as_deref() == Some(session.id.as_str()),
+                _ => {
+                    self.backend == backend
+                        && self.local_session.id == session.id
+                        && self.local_session.has_conversation()
+                }
+            };
+            let backend_name = self.backend_name_for_key(&backend);
+            let cached_title = plain_title(&session.title);
+            let model =
+                if session.model.trim().is_empty() { "未记录模型" } else { session.model.trim() };
+            let detail = format!(
+                "{} · {} · {} 条消息 · {}",
+                backend_name,
+                truncate_display(model, 30),
+                session.messages.len(),
+                relative_time(session.updated_at)
+            );
+            let preview = session.preview();
+            entries.push(HistoryEntry {
+                is_new: false,
+                backend,
+                key: session.id,
+                title: cached_title,
+                detail,
+                preview,
+                messages: session.messages,
+                current: is_current,
+                remote_only: false,
+                updated_at: session.updated_at,
+            });
+        }
+        let connected = self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected);
+        if connected {
+            for remote in self.dsh_sessions.clone() {
+                if let Some(existing) = entries
+                    .iter_mut()
+                    .find(|e| !e.is_new && e.backend == BackendKind::Dsh && e.key == remote.id)
+                {
+                    if (!remote.title.trim().is_empty() && remote.title != "未命名会话")
+                        || existing.title.is_empty()
+                    {
+                        existing.title = remote.title.clone();
                     }
-                    entries.push(SessionEntry {
+                    existing.updated_at = existing.updated_at.max(remote.updated_at);
+                    existing.current = self.dsh_active_session.as_deref() == Some(remote.id.as_str());
+                    let mut detail = format!(
+                        "在线 DSH · {} 条缓存消息 · {}",
+                        existing.messages.len(),
+                        relative_time(remote.updated_at)
+                    );
+                    if let Some(m) = &remote.model {
+                        detail.push_str(&format!(" · {}", truncate_display(&m.display(), 30)));
+                    }
+                    if let Some(u) = &remote.token_usage {
+                        detail.push_str(&format!(" · {} tok", human_tokens(u.total())));
+                    }
+                    existing.detail = detail;
+                } else {
+                    let mut detail = format!("在线 DSH（远端未缓存） · {}", relative_time(remote.updated_at));
+                    if let Some(m) = &remote.model {
+                        detail.push_str(&format!(" · {}", truncate_display(&m.display(), 30)));
+                    }
+                    if let Some(u) = &remote.token_usage {
+                        detail.push_str(&format!(" · {} tok", human_tokens(u.total())));
+                    }
+                    if let Some(cwd) = &remote.cwd {
+                        detail.push_str(&format!(" · {}", truncate_display(cwd, 28)));
+                    }
+                    entries.push(HistoryEntry {
                         is_new: false,
-                        key: meta.id.clone(),
-                        title: meta.title.clone(),
+                        backend: BackendKind::Dsh,
+                        key: remote.id.clone(),
+                        title: remote.title.clone(),
                         detail,
-                        current: meta.id == self.local_session.id,
+                        preview: String::new(),
+                        messages: Vec::new(),
+                        current: self.dsh_active_session.as_deref() == Some(remote.id.as_str()),
+                        remote_only: true,
+                        updated_at: remote.updated_at,
                     });
                 }
             }
-            BackendKind::Dsh => {
-                if matches!(self.dsh_status, DshConnStatus::Connected) {
-                    entries.push(SessionEntry {
-                        is_new: true,
-                        key: String::new(),
-                        title: "＋ 新建 DSH 会话".to_string(),
-                        detail: "发送第一条消息时在服务端创建".to_string(),
-                        current: self.dsh_active_session.is_none(),
-                    });
-                    for s in &self.dsh_sessions {
-                        let mut detail = String::new();
-                        if let Some(cwd) = &s.cwd {
-                            detail.push_str(&truncate_display(cwd, 28));
-                            detail.push_str(" · ");
-                        }
-                        detail.push_str(&relative_time(s.updated_at));
-                        if s.running {
-                            detail.push_str(" · 运行中");
-                        }
-                        if let Some(m) = &s.model {
-                            detail.push_str(" · ");
-                            detail.push_str(&truncate_display(&m.display(), 32));
-                        }
-                        entries.push(SessionEntry {
-                            is_new: false,
-                            key: s.id.clone(),
-                            title: s.title.clone(),
-                            detail,
-                            current: self.dsh_active_session.as_deref() == Some(s.id.as_str()),
-                        });
-                    }
+            for e in entries.iter_mut().filter(|e| e.backend == BackendKind::Dsh && !e.remote_only) {
+                if !self.dsh_sessions.iter().any(|s| s.id == e.key) {
+                    e.detail =
+                        format!("在线 DSH（仅本地缓存） · {}", e.detail.trim_start_matches("在线 DSH · "));
                 }
+            }
+        } else {
+            for e in entries.iter_mut().filter(|e| e.backend == BackendKind::Dsh) {
+                e.detail = format!(
+                    "在线 DSH（本地缓存，离线可查看） · {}",
+                    e.detail.trim_start_matches("在线 DSH · ")
+                );
             }
         }
-        self.session_entries = entries;
-        if self.session_entries.is_empty() {
-            self.session_selected = 0;
-        } else if self.session_selected >= self.session_entries.len() {
-            self.session_selected = self.session_entries.len() - 1;
+        entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+        let mut all = vec![new_entry];
+        all.extend(entries);
+        self.history_entries = all;
+        if self.history_selected >= self.history_entries.len() {
+            self.history_selected = self.history_entries.len().saturating_sub(1);
         }
     }
 
-    fn open_model_picker(&mut self) {
+    pub(crate) fn apply_history_selection(&mut self) {
+        let Some(entry) = self.history_entries.get(self.history_selected).cloned() else { return };
+        if entry.is_new {
+            self.new_session();
+            return;
+        }
+        match entry.backend.clone() {
+            BackendKind::Strata | BackendKind::Provider(_) => {
+                if let BackendKind::Provider(id) = &entry.backend
+                    && self.find_provider(id).is_none()
+                {
+                    self.toast(ToastLevel::Error, format!("模型提供方 {id} 不存在或未启用"));
+                    return;
+                }
+                if self.local_generating {
+                    self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
+                    return;
+                }
+                if self.backend != entry.backend && !self.switch_backend_internal(entry.backend.clone()) {
+                    return;
+                }
+                self.overlay = None;
+                self.load_local_session(&entry.key);
+            }
+            BackendKind::Dsh => {
+                let connected =
+                    self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected);
+                if connected {
+                    if self.backend != BackendKind::Dsh && !self.switch_backend_internal(BackendKind::Dsh) {
+                        return;
+                    }
+                    self.overlay = None;
+                    self.spawn_load_dsh_session(entry.key);
+                } else {
+                    if entry.remote_only || entry.messages.is_empty() {
+                        self.toast(ToastLevel::Warn, "该 DSH 会话尚未缓存到本地：请先登录在线 DSH，再打开");
+                        return;
+                    }
+                    if self.local_generating {
+                        self.toast(ToastLevel::Warn, "本地回复生成中：请先按 Esc 取消");
+                        return;
+                    }
+                    if self.backend != BackendKind::Dsh
+                        && self.local_session.backend == self.backend.key()
+                        && self.local_session.has_conversation()
+                    {
+                        self.local_session.touch();
+                        let _ = self.store.save(&self.local_session);
+                    }
+                    self.backend = BackendKind::Dsh;
+                    self.dsh_active_session = Some(entry.key.clone());
+                    self.dsh_title = Some(entry.title.clone());
+                    self.dsh_messages = entry.messages.clone();
+                    self.dsh_run_state = DshRunState::default();
+                    self.dsh_polling = false;
+                    self.dsh_loading_session = false;
+                    self.scroll = 0;
+                    self.think_scroll = 0;
+                    self.overlay = None;
+                    self.toast(ToastLevel::Info, "已打开本地缓存的 DSH 会话（离线只读；登录后可继续）");
+                }
+            }
+        }
+    }
+
+    // ───────────────────────────── 模型选择器 ─────────────────────────────
+
+    pub(crate) fn open_model_picker(&mut self) {
         self.picker_entries = self.build_picker_entries();
         if !self.picker_entries.iter().any(|e| !e.header) {
             self.toast(
                 ToastLevel::Warn,
-                match self.backend {
+                match &self.backend {
                     BackendKind::Strata => "没有可用的本地模型：请先启动 Strata 服务（F4），再按 P 刷新",
                     BackendKind::Dsh => "没有可用的 DSH 模型：请先登录并连接在线 DSH",
+                    BackendKind::Provider(_) => "该提供方没有可用模型：请检查配置、API key 或按 F2 重新探测",
                 },
             );
             return;
@@ -1441,30 +2294,36 @@ impl App {
         self.overlay = Some(OverlayKind::Models);
     }
 
-    fn build_picker_entries(&self) -> Vec<PickerEntry> {
+    pub(crate) fn build_picker_entries(&self) -> Vec<PickerEntry> {
         let mut entries = Vec::new();
-        match self.backend {
+        let header = |title: String| PickerEntry {
+            header: true,
+            title,
+            detail: String::new(),
+            base_detail: String::new(),
+            selection: None,
+            current: false,
+            efforts: Vec::new(),
+            effort_index: None,
+        };
+        match &self.backend {
             BackendKind::Strata => {
-                entries.push(PickerEntry {
-                    header: true,
-                    title: "本地 Strata 模型".to_string(),
-                    detail: String::new(),
-                    selection: None,
-                    current: false,
-                });
+                entries.push(header("本地 Strata 模型".to_string()));
                 let current = self.effective_local_model();
                 for id in self.local_model_options() {
                     let detail = match self.local_model_context(&id) {
                         Some(ctx) => format!("上下文 {ctx} tokens · 本地推理"),
                         None => "本地模型（服务未运行时可先选择）".to_string(),
                     };
-                    let is_current = id == current;
                     entries.push(PickerEntry {
                         header: false,
                         title: id.clone(),
+                        base_detail: detail.clone(),
                         detail,
+                        current: id == current,
                         selection: Some(PickerSelection::Local { model: id }),
-                        current: is_current,
+                        efforts: Vec::new(),
+                        effort_index: None,
                     });
                 }
             }
@@ -1476,26 +2335,38 @@ impl App {
                         } else {
                             format!("{}  ·  {}", group.name, group.id)
                         };
-                        entries.push(PickerEntry {
-                            header: true,
-                            title: header_title,
-                            detail: String::new(),
-                            selection: None,
-                            current: false,
-                        });
+                        entries.push(header(header_title));
                         for m in &group.models {
-                            let mut detail = m.id.clone();
+                            let mut base_detail = m.id.clone();
                             if let Some(desc) = &m.description {
-                                detail.push_str(" · ");
-                                detail.push_str(&truncate_display(desc, 54));
+                                base_detail.push_str(" · ");
+                                base_detail.push_str(&truncate_display(desc, 48));
                             }
-                            if !m.efforts.is_empty() {
-                                detail.push_str(&format!(" · 思考档位: {}", m.efforts.join("/")));
+                            let effort_index = if m.efforts.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    m.default_effort
+                                        .as_ref()
+                                        .and_then(|d| m.efforts.iter().position(|e| e == d))
+                                        .unwrap_or(0),
+                                )
+                            };
+                            let chosen_effort = effort_index
+                                .map(|i| m.efforts[i].clone())
+                                .or_else(|| m.default_effort.clone());
+                            let mut detail = base_detail.clone();
+                            if let Some(idx) = effort_index {
+                                detail.push_str(&format!(
+                                    " · 思考档位: {}（当前 {}）",
+                                    m.efforts.join("/"),
+                                    m.efforts[idx]
+                                ));
                             }
                             let selection = DshModelSelection {
                                 provider: group.id.clone(),
                                 model: m.id.clone(),
-                                reasoning_effort: m.default_effort.clone(),
+                                reasoning_effort: chosen_effort,
                             };
                             let is_current = self
                                 .dsh_selected_model
@@ -1505,10 +2376,45 @@ impl App {
                                 header: false,
                                 title: format!("{}  [{}]", m.name, m.id),
                                 detail,
+                                base_detail,
                                 selection: Some(PickerSelection::Dsh { selection }),
                                 current: is_current,
+                                efforts: m.efforts.clone(),
+                                effort_index,
                             });
                         }
+                    }
+                }
+            }
+            BackendKind::Provider(id) => {
+                if let Some(p) = self.find_provider(id) {
+                    entries.push(header(format!(
+                        "{}  ·  {}  ·  {}",
+                        p.name(),
+                        p.config.kind.label(),
+                        p.config.base_url
+                    )));
+                    let current = self.effective_provider_model(p);
+                    for m in &p.models {
+                        let detail = match m.context_length {
+                            Some(ctx) => {
+                                format!("{} · 上下文 {ctx} tokens · {}", m.id, p.config.kind.label())
+                            }
+                            None => format!("{} · {}", m.id, p.config.kind.label()),
+                        };
+                        entries.push(PickerEntry {
+                            header: false,
+                            title: m.id.clone(),
+                            base_detail: detail.clone(),
+                            detail,
+                            current: current.as_deref() == Some(m.id.as_str()),
+                            selection: Some(PickerSelection::Provider {
+                                provider_id: id.clone(),
+                                model: m.id.clone(),
+                            }),
+                            efforts: Vec::new(),
+                            effort_index: None,
+                        });
                     }
                 }
             }
@@ -1516,7 +2422,7 @@ impl App {
         entries
     }
 
-    fn picker_move(&mut self, delta: isize) {
+    pub(crate) fn picker_move(&mut self, delta: isize) {
         let len = self.picker_entries.len();
         if len == 0 {
             return;
@@ -1545,7 +2451,27 @@ impl App {
         self.picker_selected = idx as usize;
     }
 
-    fn apply_picker_selection(&mut self) {
+    pub(crate) fn picker_cycle_effort(&mut self, delta: isize) {
+        let Some(entry) = self.picker_entries.get_mut(self.picker_selected) else { return };
+        if entry.header || entry.efforts.is_empty() {
+            return;
+        }
+        let len = entry.efforts.len() as isize;
+        let cur = entry.effort_index.unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        let efforts_len = entry.efforts.len();
+        let efforts_join = entry.efforts.join("/");
+        let chosen = entry.efforts[next].clone();
+        let base_detail = entry.base_detail.clone();
+        entry.effort_index = Some(next);
+        if let Some(PickerSelection::Dsh { selection }) = entry.selection.as_mut() {
+            selection.reasoning_effort = Some(chosen.clone());
+        }
+        let _ = (efforts_len, chosen);
+        entry.detail = format!("{} · 思考档位: {efforts_join}（当前 {}）", base_detail, entry.efforts[next]);
+    }
+
+    pub(crate) fn apply_picker_selection(&mut self) {
         let Some(entry) = self.picker_entries.get(self.picker_selected).cloned() else { return };
         let Some(selection) = entry.selection else { return };
         self.overlay = None;
@@ -1554,7 +2480,7 @@ impl App {
                 self.selected_local_model = Some(model.clone());
                 self.local_model_override = true;
                 self.config.strata.model = model.clone();
-                if !self.local_session.has_conversation() {
+                if self.backend == BackendKind::Strata {
                     self.local_session.model = model.clone();
                 }
                 self.persist_config();
@@ -1577,35 +2503,51 @@ impl App {
                     );
                 }
             }
+            PickerSelection::Provider { provider_id, model } => {
+                self.provider_choices.insert(provider_id.clone(), model.clone());
+                if let Some(p) = self.config.providers.iter_mut().find(|p| p.id == provider_id) {
+                    p.default_model = model.clone();
+                }
+                if self.backend == BackendKind::Provider(provider_id.clone()) {
+                    self.local_session.model = model.clone();
+                }
+                self.persist_config();
+                self.toast(ToastLevel::Success, format!("模型提供方 {provider_id} 已切换模型：{model}"));
+            }
         }
     }
 
-    fn toggle_sidebar(&mut self) {
+    // ───────────────────────────── 新建 / 清空 / 侧栏 / 帮助 ─────────────────────────────
+
+    pub(crate) fn toggle_sidebar(&mut self) {
         self.show_sidebar = !self.show_sidebar;
         self.persist_config();
         self.toast(ToastLevel::Info, if self.show_sidebar { "侧栏已显示" } else { "侧栏已隐藏" });
     }
 
-    fn toggle_reasoning(&mut self) {
+    pub(crate) fn toggle_reasoning(&mut self) {
         self.show_reasoning = !self.show_reasoning;
         self.persist_config();
-        self.toast(ToastLevel::Info, if self.show_reasoning { "已显示思考过程" } else { "已隐藏思考过程" });
+        self.toast(
+            ToastLevel::Info,
+            if self.show_reasoning { "已显示思考过程窗格" } else { "已隐藏思考过程窗格" },
+        );
     }
 
-    fn new_session(&mut self) {
-        let ok = match self.backend {
-            BackendKind::Strata => self.new_local_session(),
+    pub(crate) fn new_session(&mut self) {
+        let ok = match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => self.new_local_session(),
             BackendKind::Dsh => self.new_dsh_session(),
         };
         if ok {
             self.overlay = None;
-            self.toast(ToastLevel::Info, "已新建会话");
+            self.toast(ToastLevel::Info, format!("已新建{}会话", self.backend_display_name()));
         }
     }
 
-    fn clear_current(&mut self) {
-        match self.backend {
-            BackendKind::Strata => self.clear_local(),
+    pub(crate) fn clear_current(&mut self) {
+        match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => self.clear_local(),
             BackendKind::Dsh => {
                 if self.new_dsh_session() {
                     self.toast(ToastLevel::Success, "已开始新的 DSH 会话（服务端历史仍保留在 DSH Web 中）");
@@ -1614,9 +2556,9 @@ impl App {
         }
     }
 
-    // ───────────────────────────── 命令执行 ─────────────────────────────
+    // ───────────────────────────── 命令 ─────────────────────────────
 
-    fn execute_command(&mut self, name: &str, args: &str) {
+    pub(crate) fn execute_command(&mut self, name: &str, args: &str) {
         match name {
             "help" => self.open_help(),
             "login" => self.open_login(),
@@ -1643,18 +2585,24 @@ impl App {
             "mode" => {
                 let arg = args.trim();
                 if arg.is_empty() {
-                    self.toggle_backend();
+                    self.open_backend_overlay();
                 } else if let Some(kind) = BackendKind::parse(arg) {
                     self.switch_backend(kind);
                 } else {
-                    self.toast(ToastLevel::Warn, "用法：/mode [strata|dsh]");
+                    self.toast(
+                        ToastLevel::Warn,
+                        "用法：/mode [strata|dsh|provider:<id>]；不带参数打开后端选择",
+                    );
                 }
             }
+            "providers" => self.open_backend_overlay(),
             "model" => self.open_model_picker(),
+            "params" => self.open_params_overlay(),
             "new" => self.new_session(),
-            "sessions" => self.open_sessions_overlay(),
+            "sessions" | "history" => self.open_history_overlay(),
             "clear" => self.clear_current(),
             "reasoning" => self.toggle_reasoning(),
+            "usage" => self.open_usage_overlay(),
             "sidebar" => self.toggle_sidebar(),
             "theme" => {
                 self.theme = self.theme.next();
@@ -1666,10 +2614,10 @@ impl App {
         }
     }
 
-    fn report_status(&mut self) {
+    pub(crate) fn report_status(&mut self) {
         let mut lines = Vec::new();
         lines.push("MT 状态".to_string());
-        lines.push(format!("• 当前后端：{}", self.backend.label()));
+        lines.push(format!("• 当前后端：{}（{}）", self.backend_display_name(), self.active_model_label()));
         lines.push(format!(
             "• 本地 Strata：CLI {}；服务 {}；地址 {}；模型 {}",
             if self.strata.cli_installed { "已安装" } else { "未找到" },
@@ -1684,829 +2632,55 @@ impl App {
                 self.dsh_status.label(),
                 if acct.username.is_empty() { "(无 Basic Auth)" } else { acct.username.as_str() },
                 self.dsh_sessions.len(),
-                self.active_model_label_dsh()
+                self.dsh_selected_model.as_ref().map(|m| m.display()).unwrap_or_else(|| "默认".to_string())
             ));
         } else {
             lines.push("• 在线 DSH：未登录（/login）".to_string());
         }
         lines.push(format!(
-            "• 当前会话：{}（{}）",
-            self.active_title(),
-            match self.backend {
-                BackendKind::Strata => format!("{} 条消息", self.local_session.messages.len()),
-                BackendKind::Dsh =>
-                    format!("{} 条消息（远端会话 {}）", self.dsh_messages.len(), self.active_session_label()),
-            }
+            "• 模型提供方：{} 个（在线 {} / 本地 {}）；当前模型参数：{}（{}）",
+            self.providers.len(),
+            self.providers.iter().filter(|p| p.config.kind == ProviderKind::Online).count(),
+            self.providers.iter().filter(|p| p.config.kind == ProviderKind::Local).count(),
+            self.config.params.summary(),
+            if self.config.params.auto { "自动" } else { "手动" }
+        ));
+        let totals = self.session_token_totals();
+        lines.push(format!(
+            "• 本会话 token：总计 {}（输入 {} / 输出 {}，缓存读 {}）；历史记录 {} 条",
+            totals.total_tokens,
+            totals.prompt_tokens,
+            totals.completion_tokens,
+            totals.cache_read_tokens,
+            self.store.list().len()
         ));
         let text = lines.join("\n");
-        match self.backend {
-            BackendKind::Strata => self.local_session.messages.push(Message::system(text)),
+        match &self.backend {
+            BackendKind::Strata | BackendKind::Provider(_) => {
+                self.local_session.messages.push(Message::system(text))
+            }
             BackendKind::Dsh => self.dsh_messages.push(Message::system(text)),
         }
         self.scroll = 0;
         self.toast(ToastLevel::Info, "状态已写入当前会话");
-    }
-
-    fn active_model_label_dsh(&self) -> String {
-        self.dsh_selected_model.as_ref().map(|m| m.display()).unwrap_or_else(|| "默认".to_string())
-    }
-
-    // ───────────────────────────── 键盘处理 ─────────────────────────────
-
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.kind == KeyEventKind::Release {
-            return;
-        }
-        if let Some(overlay) = self.overlay {
-            match overlay {
-                OverlayKind::Help => self.handle_help_key(key),
-                OverlayKind::Login => self.handle_login_key(key),
-                OverlayKind::Strata => self.handle_strata_overlay_key(key),
-                OverlayKind::Sessions => self.handle_sessions_key(key),
-                OverlayKind::Models => self.handle_models_key(key),
-                OverlayKind::Dsh => self.handle_dsh_overlay_key(key),
-            }
-            return;
-        }
-        match key.code {
-            KeyCode::F(1) => {
-                self.open_help();
-                return;
-            }
-            KeyCode::F(2) => {
-                self.toggle_backend();
-                return;
-            }
-            KeyCode::F(3) => {
-                self.open_sessions_overlay();
-                return;
-            }
-            KeyCode::F(4) => {
-                self.open_strata_overlay();
-                return;
-            }
-            KeyCode::F(5) => {
-                self.open_model_picker();
-                return;
-            }
-            KeyCode::F(6) => {
-                self.open_dsh_overlay_or_login();
-                return;
-            }
-            _ => {}
-        }
-        self.handle_editor_key(key);
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        if let Some(OverlayKind::Login) = self.overlay {
-            if !self.login_form.submitting
-                && let Some(field) = self.login_form.fields.get_mut(self.login_form.focus)
-            {
-                field.insert_str(text);
-            }
-            return;
-        }
-        if self.overlay.is_some() {
-            return;
-        }
-        self.editor.insert_str(text);
-        self.menu_selected = 0;
-    }
-
-    fn handle_editor_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Enter => {
-                if shift || alt {
-                    self.editor.insert_newline();
-                    self.menu_selected = 0;
-                } else {
-                    self.handle_enter();
-                }
-            }
-            KeyCode::Char('j') if ctrl => {
-                self.editor.insert_newline();
-                self.menu_selected = 0;
-            }
-            KeyCode::Char('c') if ctrl => self.handle_ctrl_c(),
-            KeyCode::Char('q') if ctrl => self.should_quit = true,
-            KeyCode::Char('d') if ctrl => {
-                if self.editor.is_empty() && !self.active_generating() {
-                    self.should_quit = true;
-                } else if self.editor.delete() {
-                    self.menu_selected = 0;
-                }
-            }
-            KeyCode::Char('u') if ctrl => {
-                self.editor.kill_to_start();
-                self.menu_selected = 0;
-            }
-            KeyCode::Char('k') if ctrl => {
-                self.editor.kill_to_end();
-                self.menu_selected = 0;
-            }
-            KeyCode::Char('w') if ctrl => {
-                self.editor.delete_word_back();
-                self.menu_selected = 0;
-            }
-            KeyCode::Char('a') if ctrl => self.editor.home(),
-            KeyCode::Char('e') if ctrl => self.editor.end(),
-            KeyCode::Char('l') if ctrl => self.needs_clear = true,
-            KeyCode::Char('b') if ctrl => self.toggle_sidebar(),
-            KeyCode::Char('o') if ctrl => self.toggle_reasoning(),
-            KeyCode::Char('p') if ctrl => {
-                self.editor.set_text("/");
-                self.menu_selected = 0;
-            }
-            KeyCode::Char('h') if ctrl => {
-                self.editor.backspace();
-                self.menu_selected = 0;
-            }
-            KeyCode::Char(_) if ctrl || alt => {}
-            KeyCode::Char(c) => {
-                if c == '?' && self.editor.is_empty() {
-                    self.open_help();
-                } else {
-                    self.editor.insert_char(c);
-                    self.menu_selected = 0;
-                }
-            }
-            KeyCode::Tab => self.handle_tab(),
-            KeyCode::Backspace => {
-                self.editor.backspace();
-                self.menu_selected = 0;
-            }
-            KeyCode::Delete => {
-                self.editor.delete();
-                self.menu_selected = 0;
-            }
-            KeyCode::Left => {
-                if ctrl {
-                    self.editor.move_word_left();
-                } else {
-                    self.editor.move_left();
-                }
-            }
-            KeyCode::Right => {
-                if ctrl {
-                    self.editor.move_word_right();
-                } else {
-                    self.editor.move_right();
-                }
-            }
-            KeyCode::Home => {
-                if ctrl {
-                    self.scroll = 1_000_000;
-                } else {
-                    self.editor.home();
-                }
-            }
-            KeyCode::End => {
-                if ctrl {
-                    self.scroll = 0;
-                } else {
-                    self.editor.end();
-                }
-            }
-            KeyCode::Up => self.handle_editor_up(),
-            KeyCode::Down => self.handle_editor_down(),
-            KeyCode::PageUp => self.scroll_up(10),
-            KeyCode::PageDown => self.scroll_down(10),
-            KeyCode::Esc => self.handle_escape(),
-            _ => {}
-        }
-    }
-
-    fn handle_enter(&mut self) {
-        let matches = command_matches(&self.editor.text);
-        if !matches.is_empty() && self.editor.text.starts_with('/') {
-            let idx = self.menu_selected.min(matches.len() - 1);
-            let name = matches[idx].name.to_string();
-            let raw = self.editor.take();
-            self.push_history(&raw);
-            self.menu_selected = 0;
-            self.execute_command(&name, "");
-            return;
-        }
-        let raw = self.editor.text.trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        if let Some(rest) = raw.strip_prefix('/') {
-            let (name, args) = match rest.split_once(char::is_whitespace) {
-                Some((n, a)) => (n, a.trim()),
-                None => (rest, ""),
-            };
-            if find_command(name).is_some() {
-                let raw = self.editor.take();
-                self.push_history(&raw);
-                self.menu_selected = 0;
-                self.execute_command(name, args);
-                return;
-            }
-        }
-        if self.active_generating() {
-            self.toast(ToastLevel::Warn, "正在生成中：按 Esc 取消，或等待完成后再发送");
-            return;
-        }
-        let raw = self.editor.take();
-        self.push_history(&raw);
-        self.menu_selected = 0;
-        self.scroll = 0;
-        let text = raw.trim().to_string();
-        match self.backend {
-            BackendKind::Strata => self.send_local(text),
-            BackendKind::Dsh => self.send_dsh(text),
-        }
-    }
-
-    fn push_history(&mut self, text: &str) {
-        self.editor.push_history(text);
-        let _ = save_history(&self.paths.history_file(), &self.editor.history);
-    }
-
-    fn handle_tab(&mut self) {
-        let matches = command_matches(&self.editor.text);
-        if matches.is_empty() {
-            return;
-        }
-        let idx = self.menu_selected.min(matches.len() - 1);
-        let name = matches[idx].name;
-        self.editor.set_text(format!("/{name} "));
-        self.menu_selected = 0;
-    }
-
-    fn handle_editor_up(&mut self) {
-        let matches = command_matches(&self.editor.text);
-        if !matches.is_empty() {
-            self.menu_selected = self.menu_selected.saturating_sub(1);
-        } else if !self.editor.text.contains('\n') || self.editor.hist_pos.is_some() {
-            self.editor.history_prev();
-        }
-    }
-
-    fn handle_editor_down(&mut self) {
-        let matches = command_matches(&self.editor.text);
-        if !matches.is_empty() {
-            let max = matches.len().saturating_sub(1);
-            self.menu_selected = (self.menu_selected + 1).min(max);
-        } else if !self.editor.text.contains('\n') || self.editor.hist_pos.is_some() {
-            self.editor.history_next();
-        }
-    }
-
-    pub fn menu_matches(&self) -> Vec<&'static CommandSpec> {
-        command_matches(&self.editor.text)
-    }
-
-    fn scroll_up(&mut self, lines: usize) {
-        self.scroll = self.scroll.saturating_add(lines).min(1_000_000);
-    }
-
-    fn scroll_down(&mut self, lines: usize) {
-        self.scroll = self.scroll.saturating_sub(lines);
-    }
-
-    fn handle_escape(&mut self) {
-        if self.backend == BackendKind::Strata && self.local_generating {
-            self.cancel_local();
-            return;
-        }
-        if self.backend == BackendKind::Dsh && self.dsh_polling {
-            self.cancel_dsh();
-            return;
-        }
-        if !self.editor.is_empty() {
-            self.editor.clear();
-            self.menu_selected = 0;
-        }
-    }
-
-    fn handle_ctrl_c(&mut self) {
-        if self.active_generating() {
-            match self.backend {
-                BackendKind::Strata => self.cancel_local(),
-                BackendKind::Dsh => self.cancel_dsh(),
-            }
-            self.last_ctrl_c = None;
-            return;
-        }
-        if !self.editor.is_empty() {
-            self.editor.clear();
-            self.menu_selected = 0;
-            self.last_ctrl_c = None;
-            return;
-        }
-        let now = Instant::now();
-        if self.last_ctrl_c.is_some_and(|t| now.duration_since(t) <= Duration::from_millis(1500)) {
-            self.should_quit = true;
-        } else {
-            self.last_ctrl_c = Some(now);
-            self.toast(ToastLevel::Info, "再按一次 Ctrl+C 退出 MT（Ctrl+Q 立即退出）");
-        }
-    }
-
-    fn handle_help_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) => self.overlay = None,
-            KeyCode::Char('q') => self.overlay = None,
-            KeyCode::Up | KeyCode::Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
-            KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(8),
-            KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(8),
-            KeyCode::Home => self.help_scroll = 0,
-            _ => {}
-        }
-    }
-
-    fn handle_login_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc => {
-                if !self.login_form.submitting {
-                    self.overlay = None;
-                    self.login_form.error = None;
-                }
-            }
-            KeyCode::Char('c') if ctrl => {
-                if !self.login_form.submitting {
-                    self.overlay = None;
-                    self.login_form.error = None;
-                }
-            }
-            _ if self.login_form.submitting => {}
-            KeyCode::Tab | KeyCode::Down => {
-                let len = self.login_form.fields.len();
-                self.login_form.focus = (self.login_form.focus + 1) % len;
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                let len = self.login_form.fields.len();
-                self.login_form.focus = (self.login_form.focus + len - 1) % len;
-            }
-            KeyCode::Enter => self.submit_login(),
-            KeyCode::Backspace => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.backspace();
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.delete();
-                }
-            }
-            KeyCode::Left => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.left();
-                }
-            }
-            KeyCode::Right => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.right();
-                }
-            }
-            KeyCode::Home => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.home();
-                }
-            }
-            KeyCode::End => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.end();
-                }
-            }
-            KeyCode::Char('u') if ctrl => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.clear();
-                }
-            }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
-                    f.insert_char(c);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_strata_overlay_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => self.overlay = None,
-            KeyCode::Char('s') | KeyCode::Char('S') => self.start_strata_op(StrataOp::Start),
-            KeyCode::Char('x') | KeyCode::Char('X') => self.start_strata_op(StrataOp::Stop),
-            KeyCode::Char('r') | KeyCode::Char('R') => self.start_strata_op(StrataOp::Restart),
-            KeyCode::Char('v') | KeyCode::Char('V') => self.start_strata_op(StrataOp::Verify),
-            KeyCode::Char('p') | KeyCode::Char('P') => self.spawn_strata_probe(),
-            _ => {}
-        }
-    }
-
-    fn handle_sessions_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.session_selected = self.session_selected.saturating_sub(1)
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.session_selected + 1 < self.session_entries.len() {
-                    self.session_selected += 1;
-                }
-            }
-            KeyCode::PageUp => self.session_selected = self.session_selected.saturating_sub(6),
-            KeyCode::PageDown => {
-                if !self.session_entries.is_empty() {
-                    self.session_selected = (self.session_selected + 6).min(self.session_entries.len() - 1);
-                }
-            }
-            KeyCode::Enter => {
-                let Some(entry) = self.session_entries.get(self.session_selected).cloned() else { return };
-                if entry.is_new {
-                    self.new_session();
-                } else {
-                    match self.backend {
-                        BackendKind::Strata => self.load_local_session(&entry.key),
-                        BackendKind::Dsh => {
-                            self.overlay = None;
-                            self.spawn_load_dsh_session(entry.key);
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('r') | KeyCode::Char('R') => {
-                if self.backend == BackendKind::Dsh {
-                    if matches!(self.dsh_status, DshConnStatus::Connected) {
-                        self.spawn_refresh_dsh_sessions();
-                        self.toast(ToastLevel::Info, "正在刷新 DSH 会话…");
-                    } else {
-                        self.toast(ToastLevel::Warn, "尚未连接在线 DSH");
-                    }
-                } else {
-                    self.rebuild_session_entries();
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => self.new_session(),
-            _ => {}
-        }
-    }
-
-    fn handle_models_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
-            KeyCode::Up | KeyCode::Char('k') => self.picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.picker_move(1),
-            KeyCode::PageUp => self.picker_move(-8),
-            KeyCode::PageDown => self.picker_move(8),
-            KeyCode::Enter => self.apply_picker_selection(),
-            _ => {}
-        }
-    }
-
-    fn handle_dsh_overlay_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
-            KeyCode::Char('r') | KeyCode::Char('R') => {
-                if let Some(account) = self.dsh_account.clone() {
-                    self.toast(ToastLevel::Info, "正在重新连接在线 DSH…");
-                    self.spawn_dsh_connect(account, false);
-                } else {
-                    self.open_login();
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Char('L') => self.open_login(),
-            KeyCode::Char('o') | KeyCode::Char('O') => self.logout_dsh(),
-            KeyCode::Char('s') | KeyCode::Char('S') => {
-                if matches!(self.dsh_status, DshConnStatus::Connected) {
-                    self.spawn_refresh_dsh_sessions();
-                    self.toast(ToastLevel::Info, "正在刷新 DSH 会话…");
-                } else {
-                    self.toast(ToastLevel::Warn, "尚未连接在线 DSH");
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.overlay = None;
-                self.new_dsh_session();
-            }
-            _ => {}
-        }
-    }
-
-    // ───────────────────────────── 事件处理 ─────────────────────────────
-
-    pub fn handle_event(&mut self, event: AppEvent) {
-        match event {
-            AppEvent::StrataInit { discovery, status } => {
-                self.strata = discovery;
-                self.apply_strata_status(status, false);
-                self.strata_probing = false;
-                if !self.strata_status.reachable
-                    && self.config.strata.auto_start
-                    && !self.auto_start_attempted
-                {
-                    self.auto_start_attempted = true;
-                    if self.strata.has_profile() && self.strata.cli_installed {
-                        self.toast(ToastLevel::Info, "按配置自动启动本地 Strata 运行时…");
-                        self.start_strata_op(StrataOp::Start);
-                    }
-                }
-            }
-            AppEvent::StrataProbed(status) => {
-                let was_probing = self.strata_probing;
-                let _ = was_probing;
-                self.apply_strata_status(status, true);
-            }
-            AppEvent::StrataOpDone { op, result } => {
-                self.strata_busy = false;
-                match result {
-                    Ok(msg) => {
-                        self.toast(ToastLevel::Success, msg.clone());
-                        self.strata_op_msg = Some((msg, false));
-                    }
-                    Err(err) => {
-                        self.toast(ToastLevel::Error, err.clone());
-                        self.strata_op_msg = Some((err, true));
-                        if op == StrataOp::Stop && self.strata_status.reachable {
-                            // 等待探测结果确认最终状态
-                        }
-                        if !self.strata_status.reachable {
-                            self.strata_lifecycle = StrataLifecycle::Stopped;
-                        }
-                    }
-                }
-                self.spawn_strata_probe();
-            }
-            AppEvent::LocalStream { seq, session_id, assistant_id, item } => {
-                if seq != self.local_seq || session_id != self.local_session.id {
-                    return;
-                }
-                if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
-                    match item {
-                        ChatStreamItem::Content(c) => msg.content.push_str(&c),
-                        ChatStreamItem::Reasoning(r) => {
-                            msg.reasoning.get_or_insert_with(String::new).push_str(&r);
-                        }
-                        ChatStreamItem::Usage { prompt_tokens, completion_tokens, total_tokens } => {
-                            let stats = msg.stats.get_or_insert_with(MessageStats::default);
-                            stats.prompt_tokens = prompt_tokens;
-                            stats.completion_tokens = completion_tokens;
-                            stats.total_tokens = total_tokens;
-                        }
-                    }
-                }
-            }
-            AppEvent::LocalDone { seq, session_id, assistant_id, result } => {
-                if seq != self.local_seq || session_id != self.local_session.id {
-                    return;
-                }
-                self.local_generating = false;
-                self.local_task = None;
-                let mut error_toast: Option<String> = None;
-                let mut new_tps: Option<f64> = None;
-                if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
-                    msg.pending = false;
-                    match result {
-                        Ok(outcome) => {
-                            let secs = outcome.elapsed_ms as f64 / 1000.0;
-                            let tps = outcome
-                                .usage
-                                .completion_tokens
-                                .map(|c| if secs > 0.0 { c as f64 / secs } else { 0.0 })
-                                .filter(|v| *v > 0.0);
-                            let total = outcome.usage.total_tokens.or_else(|| {
-                                match (outcome.usage.prompt_tokens, outcome.usage.completion_tokens) {
-                                    (Some(p), Some(c)) => Some(p + c),
-                                    _ => None,
-                                }
-                            });
-                            msg.stats = Some(MessageStats {
-                                prompt_tokens: outcome.usage.prompt_tokens,
-                                completion_tokens: outcome.usage.completion_tokens,
-                                total_tokens: total,
-                                tok_per_sec: tps,
-                                elapsed_ms: Some(outcome.elapsed_ms),
-                            });
-                            if msg.content.trim().is_empty()
-                                && msg.reasoning.as_deref().unwrap_or("").trim().is_empty()
-                            {
-                                msg.content = "（模型没有返回内容）".to_string();
-                            }
-                            msg.error = None;
-                            new_tps = tps;
-                        }
-                        Err(err) => {
-                            msg.error = Some(err.clone());
-                            error_toast = Some(err);
-                        }
-                    }
-                }
-                if let Some(tps) = new_tps {
-                    self.last_tps = Some(tps);
-                }
-                if let Some(err) = error_toast {
-                    self.toast(ToastLevel::Error, format!("本地生成失败：{err}"));
-                }
-                self.local_session.touch();
-                self.save_local_session();
-            }
-            AppEvent::DshConnected { seq, client, account, sessions, catalog, verify } => {
-                if seq != self.dsh_connect_seq {
-                    return;
-                }
-                let was_login = self.login_in_progress;
-                self.login_in_progress = false;
-                self.login_form.submitting = false;
-                self.login_form.error = None;
-                self.dsh_client = Some(client);
-                self.dsh_account = Some(account.clone());
-                self.dsh_status = DshConnStatus::Connected;
-                self.dsh_sessions = sessions;
-                self.dsh_catalog = Some(catalog.clone());
-                if let Err(e) = save_account(&self.paths.credentials_file(), &account) {
-                    self.toast(ToastLevel::Warn, format!("保存 DSH 凭据失败：{e}"));
-                }
-                // 决定当前选中的模型：配置指定优先，其次目录默认
-                let configured = DshModelSelection::parse_config(&self.config.dsh.model);
-                let chosen = match configured {
-                    Some(sel) if catalog.find(&sel.provider, &sel.model).is_some() => Some(sel),
-                    _ => catalog.default_selection(),
-                };
-                self.dsh_selected_model = chosen;
-                if was_login {
-                    self.overlay = None;
-                    self.backend = BackendKind::Dsh;
-                    self.scroll = 0;
-                }
-                // 重新连接后尽量恢复之前选中的会话
-                if let Some(active) = self.dsh_active_session.clone() {
-                    if self.dsh_sessions.iter().any(|s| s.id == active) {
-                        self.spawn_load_dsh_session(active);
-                    } else {
-                        self.dsh_active_session = None;
-                        self.dsh_title = None;
-                        self.dsh_messages.clear();
-                        self.dsh_run_state = DshRunState::default();
-                    }
-                }
-                self.toast(
-                    ToastLevel::Success,
-                    format!(
-                        "已连接在线 DSH（{}）：{} 个会话，{} 个模型",
-                        display_authority(&account.url),
-                        verify.session_count,
-                        verify.model_count
-                    ),
-                );
-            }
-            AppEvent::DshConnectFailed { seq, error } => {
-                if seq != self.dsh_connect_seq {
-                    return;
-                }
-                self.handle_dsh_connect_failed(seq, error);
-            }
-            AppEvent::DshSessionsRefreshed(result) => match result {
-                Ok(sessions) => {
-                    self.dsh_sessions = sessions;
-                    if let Some(active) = &self.dsh_active_session
-                        && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
-                    {
-                        self.dsh_title = Some(found.title.clone());
-                    }
-                    if self.overlay == Some(OverlayKind::Sessions) && self.backend == BackendKind::Dsh {
-                        let selected_key =
-                            self.session_entries.get(self.session_selected).map(|e| e.key.clone());
-                        self.rebuild_session_entries();
-                        if let Some(key) = selected_key
-                            && let Some(pos) = self.session_entries.iter().position(|e| e.key == key)
-                        {
-                            self.session_selected = pos;
-                        }
-                    }
-                }
-                Err(e) => {
-                    if self.dsh_client.is_some() {
-                        self.toast(ToastLevel::Warn, format!("刷新 DSH 会话失败：{e}"));
-                    }
-                }
-            },
-            AppEvent::DshLoaded { loaded, title, model } => {
-                if self.dsh_active_session.as_deref() != Some(loaded.session_id.as_str()) {
-                    return;
-                }
-                self.dsh_loading_session = false;
-                self.dsh_messages = loaded.messages;
-                self.dsh_run_state = loaded.state;
-                self.dsh_polling = false;
-                if let Some(t) = title {
-                    self.dsh_title = Some(t);
-                }
-                if let Some(sel) = model
-                    && self.dsh_catalog.as_ref().is_some_and(|c| c.find(&sel.provider, &sel.model).is_some())
-                {
-                    self.dsh_selected_model = Some(sel);
-                }
-                self.scroll = 0;
-            }
-            AppEvent::DshLoadFailed(error) => {
-                self.dsh_loading_session = false;
-                self.dsh_polling = false;
-                self.dsh_messages.push(Message::system(format!("载入 DSH 会话失败：{error}")));
-                self.toast(ToastLevel::Error, format!("载入 DSH 会话失败：{error}"));
-            }
-            AppEvent::DshSessionCreated { session_id } => {
-                self.dsh_active_session = Some(session_id);
-                self.dsh_title = None;
-                self.dsh_run_state = DshRunState::default();
-                self.dsh_loading_session = false;
-            }
-            AppEvent::DshTurnUpdate { turn_seq, session_id, update } => {
-                if turn_seq != self.dsh_turn_seq
-                    || self.dsh_active_session.as_deref() != Some(session_id.as_str())
-                {
-                    return;
-                }
-                let had_pending = !self.dsh_run_state.pending_input.is_empty();
-                self.dsh_messages = update.messages;
-                self.dsh_run_state = update.state;
-                if !had_pending && !self.dsh_run_state.pending_input.is_empty() {
-                    self.toast(
-                        ToastLevel::Warn,
-                        "DSH 正在等待审批/输入：请在 DSH Web 中处理，或按 Esc 取消本次回合",
-                    );
-                }
-                if update.finished {
-                    self.dsh_polling = false;
-                }
-            }
-            AppEvent::DshTurnFinished { turn_seq, session_id, result, sessions } => {
-                if turn_seq != self.dsh_turn_seq {
-                    return;
-                }
-                let is_current =
-                    session_id.is_empty() || self.dsh_active_session.as_deref() == Some(session_id.as_str());
-                if !is_current {
-                    return;
-                }
-                self.dsh_polling = false;
-                self.dsh_task = None;
-                if let Err(error) = result {
-                    self.dsh_messages.push(Message::system(format!("DSH 回合失败：{error}")));
-                    self.toast(ToastLevel::Error, format!("DSH 回合失败：{error}"));
-                }
-                if let Some(Ok(list)) = sessions.clone() {
-                    self.dsh_sessions = list;
-                    if let Some(active) = &self.dsh_active_session
-                        && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
-                    {
-                        self.dsh_title = Some(found.title.clone());
-                    }
-                } else if let Some(Err(e)) = sessions {
-                    if self.dsh_client.is_some() {
-                        self.toast(ToastLevel::Warn, format!("刷新 DSH 会话失败：{e}"));
-                    }
-                    self.spawn_refresh_dsh_sessions();
-                }
-                if self.overlay == Some(OverlayKind::Sessions) && self.backend == BackendKind::Dsh {
-                    let selected_key = self.session_entries.get(self.session_selected).map(|e| e.key.clone());
-                    self.rebuild_session_entries();
-                    if let Some(key) = selected_key
-                        && let Some(pos) = self.session_entries.iter().position(|e| e.key == key)
-                    {
-                        self.session_selected = pos;
-                    }
-                }
-            }
-            AppEvent::DshSelectModelDone { result } => match result {
-                Ok(sel) => self.toast(ToastLevel::Success, format!("DSH 会话模型已切换：{}", sel.display())),
-                Err(e) => self.toast(ToastLevel::Error, format!("切换 DSH 模型失败：{e}")),
-            },
-            AppEvent::DshCancelDone { session_id, result } => {
-                if self.dsh_active_session.as_deref() != Some(session_id.as_str()) {
-                    return;
-                }
-                match result {
-                    Ok(loaded) => {
-                        self.dsh_messages = loaded.messages;
-                        self.dsh_messages.push(Message::system("已取消当前回合"));
-                        self.dsh_run_state = loaded.state;
-                        self.dsh_run_state.running = false;
-                        self.dsh_polling = false;
-                    }
-                    Err(e) => {
-                        self.dsh_messages.push(Message::system(format!("取消 DSH 回合失败：{e}")));
-                        self.toast(ToastLevel::Error, format!("取消 DSH 回合失败：{e}"));
-                    }
-                }
-            }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::OpenAiModel;
+    use crate::providers::ProviderSource;
     use crate::util::{collapse_ws, take_chars};
+
+    fn test_app() -> (App, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("mt-app-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = App::new(paths, Config::default(), tx);
+        (app, root)
+    }
 
     #[test]
     fn command_menu_matches_prefix_only_without_whitespace() {
@@ -2517,7 +2691,9 @@ mod tests {
         assert!(m.iter().all(|c| c.name.starts_with("st")));
         assert!(command_matches("/mode dsh").is_empty());
         assert!(command_matches("hello").is_empty());
-        assert!(find_command("help").is_some());
+        for name in ["help", "params", "usage", "history", "sessions", "providers", "mode", "new", "model"] {
+            assert!(find_command(name).is_some(), "missing command {name}");
+        }
         assert!(find_command("nope").is_none());
     }
 
@@ -2559,10 +2735,122 @@ mod tests {
     }
 
     #[test]
-    fn truncation_helper_used_for_status() {
+    fn hardware_auto_tunes_params_and_manual_edits_persist() {
+        let (mut app, root) = test_app();
+        let hw = HardwareInfo {
+            cpu_cores: 16,
+            ram_total_gib: 30.8,
+            gpu_name: Some("Test GPU".into()),
+            vram_total_mib: Some(8_188),
+            ..Default::default()
+        };
+        app.apply_hardware_info(hw);
+        assert!(app.hardware_ready);
+        assert!(app.config.params.auto);
+        assert_eq!(app.config.params.context_budget, 16_384);
+        assert_eq!(app.config.params.max_tokens, 2_048);
+
+        // 手动调整温度后自动切到手动模式，并写入配置文件
+        app.adjust_param_row(0, 1, false);
+        assert!(!app.config.params.auto);
+        assert!((app.config.params.temperature - 0.8).abs() < 1e-4);
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert!(!saved.params.auto);
+        assert!((saved.params.temperature - 0.8).abs() < 1e-4);
+
+        // 思考强度循环：auto -> off -> low
+        app.adjust_param_row(5, 1, false);
+        assert_eq!(app.config.params.reasoning_effort, "off");
+        app.adjust_param_row(5, 1, false);
+        assert_eq!(app.config.params.reasoning_effort, "low");
+
+        // 再次自动检测会覆盖手动值并恢复自动模式
+        app.apply_auto_params(false);
+        assert!(app.config.params.auto);
+        assert!((app.config.params.temperature - 0.7).abs() < 1e-4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switching_providers_keeps_separate_sessions_and_models() {
+        let (mut app, root) = test_app();
+        app.providers.push(ProviderState {
+            config: ProviderConfig {
+                id: "demo".into(),
+                name: "Demo".into(),
+                kind: ProviderKind::Online,
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models: vec!["m1".into(), "m2".into()],
+                default_model: "m1".into(),
+                ..Default::default()
+            },
+            source: ProviderSource::Configured,
+            reachable: true,
+            models: vec![
+                OpenAiModel { id: "m1".into(), context_length: Some(4096) },
+                OpenAiModel { id: "m2".into(), context_length: None },
+            ],
+            error: None,
+            api_key_configured: false,
+            latency_ms: Some(1),
+        });
+        assert!(app.switch_backend_internal(BackendKind::Provider("demo".into())));
+        assert_eq!(app.backend, BackendKind::Provider("demo".into()));
+        assert_eq!(app.local_session.backend, "provider:demo");
+        assert_eq!(app.active_model_label(), "m1");
+        // 写入一条消息以保存 provider 会话
+        app.local_session.messages.push(Message::user("provider hello"));
+        app.local_session.messages.push(Message::assistant("ok"));
+        app.save_local_session();
+
+        assert!(app.switch_backend_internal(BackendKind::Strata));
+        assert_eq!(app.backend, BackendKind::Strata);
+        assert_eq!(app.local_session.backend, "strata");
+
+        // 切回提供方时恢复其历史会话
+        assert!(app.switch_backend_internal(BackendKind::Provider("demo".into())));
+        assert_eq!(app.local_session.messages.len(), 2);
+        assert_eq!(app.local_session.messages[0].content, "provider hello");
+
+        // 不存在的提供方不允许切换
+        assert!(!app.switch_backend_internal(BackendKind::Provider("missing".into())));
+        assert_eq!(app.backend, BackendKind::Provider("demo".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_entries_include_cached_local_and_dsh_sessions() {
+        let (mut app, root) = test_app();
+        let mut local = Session::new("strata", "demo-model");
+        local.title = "本地对话".into();
+        local.messages.push(Message::user("本地问题"));
+        local.messages.push(Message::assistant("本地回答"));
+        app.store.save(&local).unwrap();
+
+        let mut dsh_msgs = vec![Message::user("DSH 问题")];
+        let mut answer = Message::assistant("DSH 回答");
+        answer.model = Some("demo/m1".into());
+        answer.reasoning = Some("思考内容".into());
+        dsh_msgs.push(answer);
+        let dsh = Session::dsh_cache("session-test-1", "DSH 对话", "demo/m1", dsh_msgs, None);
+        app.store.save(&dsh).unwrap();
+        app.dsh_active_session = Some("session-test-1".into());
+        app.refresh_local_sessions();
+        app.rebuild_history_entries();
+        assert_eq!(app.history_entries.len(), 3);
+        assert!(app.history_entries[0].is_new);
+        let dsh_entry = app.history_entries.iter().find(|e| e.key == "session-test-1").unwrap();
+        assert_eq!(dsh_entry.backend, BackendKind::Dsh);
+        assert!(dsh_entry.current);
+        assert_eq!(dsh_entry.messages.len(), 2);
+        assert!(app.history_entries.iter().any(|e| e.title == "本地对话"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncation_and_whitespace_helpers() {
         let t = collapse_ws("a\n b   c");
         assert_eq!(t, "a b c");
-        let s = take_chars("abcdef", 3);
-        assert_eq!(s, "abc");
+        assert_eq!(take_chars("abcdef", 3), "abc");
     }
 }

@@ -1,4 +1,4 @@
-//! 本地会话（Strata 后端）的持久化，以及输入历史。
+//! 历史会话持久化（本地 Strata、自定义模型提供方，以及在线 DSH 的本地缓存）与输入历史。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,12 @@ pub struct Session {
     pub id: String,
     #[serde(default = "default_title")]
     pub title: String,
+    /// 所属后端键：`strata`、`dsh` 或 `provider:<id>`。旧数据缺省视为 `strata`。
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    /// 在线 DSH 会话的远端 ID（本地缓存时使用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -29,16 +35,44 @@ fn default_title() -> String {
     "新会话".to_string()
 }
 
+fn default_backend() -> String {
+    "strata".to_string()
+}
+
 impl Session {
-    pub fn new(model: impl Into<String>) -> Self {
+    pub fn new(backend: impl Into<String>, model: impl Into<String>) -> Self {
         let now = now_millis();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             title: "新会话".to_string(),
+            backend: backend.into(),
+            remote_id: None,
             model: model.into(),
             created_at: now,
             updated_at: now,
             messages: Vec::new(),
+        }
+    }
+
+    /// 为在线 DSH 会话创建/更新本地缓存记录（以远端 session id 作为本地 id）。
+    pub fn dsh_cache(
+        session_id: &str,
+        title: &str,
+        model: &str,
+        messages: Vec<Message>,
+        existing: Option<&Session>,
+    ) -> Self {
+        let now = now_millis();
+        let created_at = existing.map(|s| s.created_at).unwrap_or(now);
+        Self {
+            id: session_id.to_string(),
+            title: if title.trim().is_empty() { "未命名会话".to_string() } else { title.to_string() },
+            backend: "dsh".to_string(),
+            remote_id: Some(session_id.to_string()),
+            model: model.to_string(),
+            created_at,
+            updated_at: now,
+            messages,
         }
     }
 
@@ -77,6 +111,7 @@ impl Session {
 pub struct SessionMeta {
     pub id: String,
     pub title: String,
+    pub backend: String,
     pub model: String,
     pub updated_at: i64,
     pub message_count: usize,
@@ -143,7 +178,8 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn list(&self) -> Vec<SessionMeta> {
+    /// 读出所有包含对话的会话（完整消息），按更新时间倒序。
+    pub fn list_sessions(&self) -> Vec<Session> {
         let mut out = Vec::new();
         let Ok(entries) = fs::read_dir(&self.dir) else { return out };
         for entry in entries.flatten() {
@@ -156,23 +192,41 @@ impl SessionStore {
             if !session.has_conversation() {
                 continue;
             }
-            let preview = session.preview();
-            let message_count = session.messages.len();
-            out.push(SessionMeta {
-                id: session.id,
-                title: session.title,
-                model: session.model,
-                updated_at: session.updated_at,
-                message_count,
-                preview,
-            });
+            out.push(session);
         }
         out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         out
     }
 
+    pub fn list(&self) -> Vec<SessionMeta> {
+        self.list_sessions()
+            .into_iter()
+            .map(|session| {
+                let preview = session.preview();
+                let message_count = session.messages.len();
+                SessionMeta {
+                    id: session.id,
+                    title: session.title,
+                    backend: session.backend,
+                    model: session.model,
+                    updated_at: session.updated_at,
+                    message_count,
+                    preview,
+                }
+            })
+            .collect()
+    }
+
     pub fn most_recent(&self) -> Option<Session> {
         self.list().into_iter().find_map(|meta| self.load(&meta.id).ok().flatten())
+    }
+
+    pub fn most_recent_for_backend(&self, backend_key: &str) -> Option<Session> {
+        self.list_sessions().into_iter().find(|s| s.backend == backend_key)
+    }
+
+    pub fn list_for_backend(&self, backend_key: &str) -> Vec<Session> {
+        self.list_sessions().into_iter().filter(|s| s.backend == backend_key).collect()
     }
 }
 
@@ -204,7 +258,7 @@ mod tests {
     fn session_store_roundtrip_and_title() {
         let root = std::env::temp_dir().join(format!("mt-session-test-{}", uuid::Uuid::new_v4()));
         let store = SessionStore::new(root.join("sessions"));
-        let mut s = Session::new("qwen4");
+        let mut s = Session::new("strata", "qwen4");
         assert!(!s.has_conversation());
         s.messages.push(Message::user("帮我看看 Rust 项目里的测试情况如何"));
         s.messages.push(Message::assistant("好的"));

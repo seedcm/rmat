@@ -10,44 +10,294 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+/// 后端：内置本地 Strata、内置在线 DSH，或一个 OpenAI 兼容的自定义模型提供方。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum BackendKind {
     #[default]
     Strata,
     Dsh,
+    Provider(String),
 }
 
 impl BackendKind {
-    pub fn label(self) -> &'static str {
+    pub fn provider(id: impl Into<String>) -> Self {
+        BackendKind::Provider(id.into().trim().to_ascii_lowercase())
+    }
+
+    pub fn is_provider(&self) -> bool {
+        matches!(self, BackendKind::Provider(_))
+    }
+
+    pub fn provider_id(&self) -> Option<&str> {
         match self {
-            BackendKind::Strata => "本地 Strata",
-            BackendKind::Dsh => "在线 DSH",
+            BackendKind::Provider(id) => Some(id.as_str()),
+            _ => None,
         }
     }
 
-    pub fn short_label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            BackendKind::Strata => "Strata",
-            BackendKind::Dsh => "DSH",
+            BackendKind::Strata => "本地 Strata".to_string(),
+            BackendKind::Dsh => "在线 DSH".to_string(),
+            BackendKind::Provider(id) => format!("模型提供方 {id}"),
         }
     }
 
-    pub fn other(self) -> Self {
+    pub fn short_label(&self) -> String {
         match self {
-            BackendKind::Strata => BackendKind::Dsh,
-            BackendKind::Dsh => BackendKind::Strata,
+            BackendKind::Strata => "Strata".to_string(),
+            BackendKind::Dsh => "DSH".to_string(),
+            BackendKind::Provider(id) => id.clone(),
+        }
+    }
+
+    /// 持久化与比较用的稳定键：`strata` / `dsh` / `provider:<id>`。
+    pub fn key(&self) -> String {
+        match self {
+            BackendKind::Strata => "strata".to_string(),
+            BackendKind::Dsh => "dsh".to_string(),
+            BackendKind::Provider(id) => format!("provider:{id}"),
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let trimmed = value.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
             "strata" | "local" | "本地" => Some(BackendKind::Strata),
             "dsh" | "online" | "在线" => Some(BackendKind::Dsh),
-            _ => None,
+            _ => {
+                let id = lower.strip_prefix("provider:").unwrap_or(lower.as_str());
+                if valid_provider_id(id) { Some(BackendKind::Provider(id.to_string())) } else { None }
+            }
         }
+    }
+}
+
+impl fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.key())
+    }
+}
+
+impl Serialize for BackendKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for BackendKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        BackendKind::parse(&raw).ok_or_else(|| D::Error::custom(format!("未知后端：{raw}")))
+    }
+}
+
+pub fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && id != "strata"
+        && id != "dsh"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    /// 在线模型（OpenAI 兼容 API，如 DeepSeek 官方、OpenAI、OpenRouter 等）。
+    #[default]
+    Online,
+    /// 本地运行的 OpenAI 兼容服务（Ollama、LM Studio、vLLM、llama.cpp 等）。
+    Local,
+}
+
+impl ProviderKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderKind::Online => "在线模型",
+            ProviderKind::Local => "本地模型",
+        }
+    }
+}
+
+/// 自定义模型提供方（OpenAI 兼容 `/v1/chat/completions`、`/v1/models`）。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderConfig {
+    /// 唯一标识（小写字母、数字、`-`、`_`）。
+    pub id: String,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    /// API key（0600 配置文件中）；也可用 `api_key_env` 指向环境变量。
+    pub api_key: String,
+    pub api_key_env: String,
+    /// 手动列出的模型；与 `/v1/models` 返回结果合并。
+    pub models: Vec<String>,
+    pub default_model: String,
+    /// 可选余额查询地址。DeepSeek 官方地址会自动使用 `/user/balance`。
+    pub balance_url: String,
+    pub enabled: bool,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: ProviderKind::Online,
+            base_url: String::new(),
+            api_key: String::new(),
+            api_key_env: String::new(),
+            models: Vec::new(),
+            default_model: String::new(),
+            balance_url: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "<redacted>" })
+            .field("api_key_env", &self.api_key_env)
+            .field("models", &self.models)
+            .field("default_model", &self.default_model)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+impl ProviderConfig {
+    pub fn effective_name(&self) -> String {
+        if self.name.trim().is_empty() { self.id.clone() } else { self.name.trim().to_string() }
+    }
+
+    pub fn resolved_api_key(&self) -> String {
+        if !self.api_key.trim().is_empty() {
+            self.api_key.trim().to_string()
+        } else if !self.api_key_env.trim().is_empty() {
+            std::env::var(self.api_key_env.trim()).unwrap_or_default().trim().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn masked_api_key(&self) -> String {
+        let key = self.resolved_api_key();
+        if key.is_empty() { "(未设置)".to_string() } else { mask_secret(&key) }
+    }
+
+    pub fn is_deepseek(&self) -> bool {
+        reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| h == "api.deepseek.com" || h.ends_with(".deepseek.com"))
+    }
+
+    pub fn has_balance_source(&self) -> bool {
+        self.kind == ProviderKind::Online && (!self.balance_url.trim().is_empty() || self.is_deepseek())
+    }
+
+    /// 返回配置错误描述（合法时返回 None）。
+    pub fn validate(&self) -> Option<String> {
+        if !valid_provider_id(&self.id) {
+            return Some(format!(
+                "提供方 id `{}` 非法：需为小写字母/数字/-/_（1–32 字符），且不能是 strata 或 dsh",
+                self.id
+            ));
+        }
+        if self.base_url.trim().is_empty() {
+            return Some(format!("提供方 `{}` 缺少 base_url", self.id));
+        }
+        if normalize_server_url(&self.base_url).is_err() {
+            return Some(format!("提供方 `{}` 的 base_url 无效：{}", self.id, self.base_url));
+        }
+        None
+    }
+}
+
+/// 模型请求参数。默认 `auto = true`：MT 启动时按当前硬件推荐值自动填写；手动修改后变为手动模式。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ModelParams {
+    pub auto: bool,
+    pub temperature: f32,
+    pub top_p: f32,
+    /// 0 表示不发送 top_k；Strata 本地模型支持 1–64。
+    pub top_k: u32,
+    pub max_tokens: u32,
+    /// 上下文预算（prompt + 历史的 token 估算上限）。
+    pub context_budget: u32,
+    /// Strata 思考强度：`auto`、`off`、`low`、`high`、`xhigh`。
+    pub reasoning_effort: String,
+    /// Strata 思考预算 tokens；0 表示不限制（不发送）。
+    pub reasoning_budget: u32,
+}
+
+impl Default for ModelParams {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 40,
+            max_tokens: 2048,
+            context_budget: 8192,
+            reasoning_effort: "auto".to_string(),
+            reasoning_budget: 0,
+        }
+    }
+}
+
+impl ModelParams {
+    pub const EFFORTS: [&'static str; 5] = ["auto", "off", "low", "high", "xhigh"];
+
+    pub fn clamp(&mut self) {
+        self.temperature = (self.temperature.clamp(0.0, 2.0) * 100.0).round() / 100.0;
+        self.top_p = (self.top_p.clamp(0.05, 1.0) * 100.0).round() / 100.0;
+        self.top_k = self.top_k.min(64);
+        self.max_tokens = self.max_tokens.clamp(64, 65_536);
+        self.context_budget = self.context_budget.clamp(1024, 524_288);
+        self.reasoning_budget = self.reasoning_budget.min(65_536);
+        if !Self::EFFORTS.contains(&self.reasoning_effort.as_str()) {
+            self.reasoning_effort = "auto".to_string();
+        }
+    }
+
+    pub fn effective_reasoning_effort(&self) -> Option<&str> {
+        let value = self.reasoning_effort.trim();
+        if value.is_empty() || value == "auto" { None } else { Some(value) }
+    }
+
+    pub fn effort_label(&self) -> &str {
+        match self.reasoning_effort.as_str() {
+            "off" => "off（关闭思考）",
+            "low" => "low（低）",
+            "high" => "high（高）",
+            "xhigh" => "xhigh（最高）",
+            _ => "auto（模型默认）",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "temp {:.2} · top_p {:.2} · top_k {} · max_tokens {} · 上下文 {} · 思考 {}",
+            self.temperature,
+            self.top_p,
+            if self.top_k == 0 { "关".to_string() } else { self.top_k.to_string() },
+            self.max_tokens,
+            self.context_budget,
+            if self.reasoning_effort == "auto" { "auto".to_string() } else { self.reasoning_effort.clone() }
+        )
     }
 }
 
@@ -59,6 +309,10 @@ pub struct Config {
     pub strata: StrataConfig,
     pub dsh: DshConfig,
     pub ui: UiConfig,
+    #[serde(default)]
+    pub params: ModelParams,
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +818,82 @@ mod tests {
         assert_eq!(loaded.dsh.url, "https://dsh.example.com");
         assert_eq!(loaded.ui.theme, "ember");
         assert!(loaded.ui.show_sidebar);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backend_kind_provider_roundtrip_and_parsing() {
+        assert_eq!(BackendKind::parse("local"), Some(BackendKind::Strata));
+        assert_eq!(BackendKind::parse("online"), Some(BackendKind::Dsh));
+        let p = BackendKind::parse("provider:demo-local").unwrap();
+        assert_eq!(p.key(), "provider:demo-local");
+        assert_eq!(p.provider_id(), Some("demo-local"));
+        assert!(p.is_provider());
+        assert!(BackendKind::parse("provider:Bad ID").is_none());
+        assert!(BackendKind::parse("strata").unwrap() != BackendKind::Dsh);
+
+        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        let mut cfg = Config::default();
+        cfg.general.default_backend = BackendKind::Provider("demo-local".into());
+        let file = paths.config_file();
+        cfg.save(&file).unwrap();
+        let loaded = Config::load(&file).unwrap();
+        assert_eq!(loaded.general.default_backend, BackendKind::Provider("demo-local".into()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn params_and_provider_defaults_are_serialized_and_redacted() {
+        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        let mut cfg = Config::default();
+        assert!(cfg.params.auto);
+        assert_eq!(cfg.params.temperature, 0.7);
+        assert!(cfg.providers.is_empty());
+        let provider = ProviderConfig {
+            id: "demo".into(),
+            name: "Demo".into(),
+            kind: ProviderKind::Online,
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: "sk-super-secret".into(),
+            default_model: "deepseek-chat".into(),
+            models: vec!["deepseek-chat".into()],
+            ..Default::default()
+        };
+        assert!(provider.validate().is_none());
+        assert!(provider.has_balance_source());
+        assert!(!format!("{provider:?}").contains("sk-super-secret"));
+        cfg.providers.push(provider);
+        cfg.params.auto = false;
+        cfg.params.temperature = 1.35;
+        cfg.params.reasoning_effort = "high".into();
+        let file = paths.config_file();
+        cfg.save(&file).unwrap();
+        let loaded = Config::load(&file).unwrap();
+        assert!(!loaded.params.auto);
+        assert_eq!(loaded.params.temperature, 1.35);
+        assert_eq!(loaded.params.reasoning_effort, "high");
+        assert_eq!(loaded.providers.len(), 1);
+        assert_eq!(loaded.providers[0].id, "demo");
+        assert!(loaded.providers[0].enabled);
+        assert_eq!(loaded.providers[0].resolved_api_key(), "sk-super-secret");
+
+        let mut p = ModelParams {
+            temperature: 9.0,
+            top_p: -1.0,
+            top_k: 999,
+            max_tokens: 1,
+            reasoning_effort: "weird".into(),
+            ..Default::default()
+        };
+        p.clamp();
+        assert_eq!(p.temperature, 2.0);
+        assert_eq!(p.top_p, 0.05);
+        assert_eq!(p.top_k, 64);
+        assert_eq!(p.max_tokens, 64);
+        assert_eq!(p.reasoning_effort, "auto");
+        assert!(p.effective_reasoning_effort().is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mt-ai-tui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "MT (AI-TUI) — 本地 Strata + 在线 DSH 的终端 AI 工作台"
@@ -32,6 +32,9 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "io-util"
 toml = "1.2.3"
 unicode-width = "0.2.3"
 uuid = { version = "1.29.3", features = ["v4"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

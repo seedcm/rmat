@@ -152,6 +152,74 @@ impl DshModelCatalog {
     pub fn default_selection(&self) -> Option<DshModelSelection> {
         if self.default.model.is_empty() { None } else { Some(self.default.clone()) }
     }
+
+    /// 返回一个确实存在于目录中的模型选择：优先服务端默认，否则取目录中的第一个模型。
+    pub fn first_valid_selection(&self) -> Option<DshModelSelection> {
+        if self.find(&self.default.provider, &self.default.model).is_some() {
+            return Some(self.default.clone());
+        }
+        for group in &self.groups {
+            if let Some(m) = group.models.first() {
+                return Some(DshModelSelection {
+                    provider: group.id.clone(),
+                    model: m.id.clone(),
+                    reasoning_effort: m.default_effort.clone(),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// DSH 会话累计 token 用量（计数互斥：uncached_input 为未缓存输入，cache_read/cache_write 为缓存读写）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DshTokenUsage {
+    #[serde(default)]
+    pub uncached_input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+}
+
+impl DshTokenUsage {
+    pub fn parse(value: &Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let read = |key: &str| value.get(key).and_then(Value::as_u64);
+        let usage = Self {
+            uncached_input: read("uncachedInputTokens").unwrap_or(0),
+            output: read("outputTokens").unwrap_or(0),
+            cache_read: read("cacheReadTokens").unwrap_or(0),
+            cache_write: read("cacheWriteTokens").unwrap_or(0),
+        };
+        if usage.uncached_input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_write == 0 {
+            // 也可能来自其它键名（例如 inputTokens/totalTokens）；保留可解析的退化值。
+            let alt_input = read("inputTokens").unwrap_or(0);
+            let alt_output = read("outputTokens").or_else(|| read("completionTokens")).unwrap_or(0);
+            if alt_input == 0 && alt_output == 0 {
+                return None;
+            }
+            return Some(Self {
+                uncached_input: alt_input,
+                output: alt_output,
+                cache_read: 0,
+                cache_write: 0,
+            });
+        }
+        Some(usage)
+    }
+
+    pub fn input_total(&self) -> u64 {
+        self.uncached_input.saturating_add(self.cache_read).saturating_add(self.cache_write)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.input_total().saturating_add(self.output)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -167,6 +235,54 @@ pub struct DshSessionSummary {
     pub blank: bool,
     #[serde(default)]
     pub model: Option<DshModelSelection>,
+    #[serde(default)]
+    pub token_usage: Option<DshTokenUsage>,
+}
+
+/// DSH 主机账号的钱包余额（来自 DeepSeek Platform）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DshWallet {
+    pub currency: String,
+    pub balance: String,
+}
+
+/// 在线 DSH 账号资料与余额快照（通过 `account/getState`、`account/getProfile`、`account/getBalance` 获取）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DshAccountInfo {
+    pub signed_in: bool,
+    pub profile_name: Option<String>,
+    pub contact: Option<String>,
+    pub normal_wallets: Vec<DshWallet>,
+    pub bonus_wallets: Vec<DshWallet>,
+    pub usage_url: Option<String>,
+    pub topup_url: Option<String>,
+    /// 未登录、余额接口不可用或查询失败时的说明（非致命）。
+    pub note: Option<String>,
+}
+
+/// `AccountClientMetadata`：DSH 用它推导平台请求头与语言。
+pub fn account_client_metadata() -> Value {
+    let offset = chrono::Local::now().offset().local_minus_utc();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "locale": "zh-CN",
+        "timezoneOffsetSeconds": offset,
+    })
+}
+
+pub fn parse_wallets(value: Option<&Value>) -> Vec<DshWallet> {
+    let Some(arr) = value.and_then(Value::as_array) else { return Vec::new() };
+    arr.iter()
+        .filter_map(|w| {
+            let currency = w.get("currency").and_then(Value::as_str).unwrap_or("CNY").to_string();
+            let balance = match w.get("balance")? {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            Some(DshWallet { currency, balance })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -267,11 +383,12 @@ pub fn parse_sessions(value: &Value) -> Vec<DshSessionSummary> {
             .and_then(|v| v.get("title"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_string())
+            .map(crate::util::plain_title)
             .unwrap_or_else(|| "未命名会话".to_string());
         let model = values
             .and_then(|v| v.pointer("/modelSelection/next").or_else(|| v.pointer("/modelSelection/lastUsed")))
             .and_then(DshModelSelection::parse);
+        let token_usage = values.and_then(|v| v.get("tokenUsage")).and_then(DshTokenUsage::parse);
         out.push(DshSessionSummary {
             id: id.to_string(),
             title,
@@ -280,6 +397,7 @@ pub fn parse_sessions(value: &Value) -> Vec<DshSessionSummary> {
             running: item.get("running").and_then(Value::as_bool).unwrap_or(false),
             blank: item.get("blank").and_then(Value::as_bool).unwrap_or(false),
             model,
+            token_usage,
         });
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -566,7 +684,7 @@ impl DshClient {
             session_count: sessions.len(),
             model_count: catalog.model_count(),
             provider_count: catalog.groups.len(),
-            default_model: catalog.default_selection(),
+            default_model: catalog.first_valid_selection(),
         })
     }
 
@@ -668,6 +786,81 @@ impl DshClient {
         } else {
             Err(DshError::Protocol("session/rename 响应异常".into()))
         }
+    }
+
+    /// 读取 DSH 主机账号状态（是否存有 DeepSeek 账号凭据、用量/充值链接）。
+    pub async fn account_state(&self) -> Result<Value, DshError> {
+        self.rpc("account/getState", json!({})).await
+    }
+
+    /// 读取 DSH 主机账号资料（未登录或凭据不可用时返回 None）。
+    pub async fn account_profile(&self) -> Result<Option<Value>, DshError> {
+        let value = self.rpc("account/getProfile", json!({ "client": account_client_metadata() })).await?;
+        if value.is_null() { Ok(None) } else { Ok(Some(value)) }
+    }
+
+    /// 读取 DSH 主机账号余额（未登录或凭据不可用时返回 None）。
+    pub async fn account_balance(&self) -> Result<Option<Value>, DshError> {
+        let value = self.rpc("account/getBalance", json!({ "client": account_client_metadata() })).await?;
+        if value.is_null() { Ok(None) } else { Ok(Some(value)) }
+    }
+
+    /// 汇总账号资料与余额供“用量与余额”面板展示。任何账号接口失败都以说明字段返回，不抛出致命错误。
+    pub async fn account_info(&self) -> DshAccountInfo {
+        let mut info = DshAccountInfo::default();
+        let state = match self.account_state().await {
+            Ok(v) => v,
+            Err(e) => {
+                info.note = Some(format!("当前 DSH 部署未提供账号接口：{e}"));
+                return info;
+            }
+        };
+        info.signed_in = state.get("status").and_then(Value::as_str) == Some("credential-stored");
+        info.usage_url = state.pointer("/links/usageUrl").and_then(Value::as_str).map(ToString::to_string);
+        info.topup_url = state.pointer("/links/topUpUrl").and_then(Value::as_str).map(ToString::to_string);
+        if !info.signed_in {
+            info.note = Some(
+                "在线 DSH 未登录 DeepSeek 账号（仅使用 API key 或本地模型时无法读取账号余额）".to_string(),
+            );
+            return info;
+        }
+        match self.account_profile().await {
+            Ok(Some(profile)) => {
+                if profile.get("status").and_then(Value::as_str) == Some("ready") {
+                    info.profile_name =
+                        profile.pointer("/value/name").and_then(Value::as_str).map(ToString::to_string);
+                    info.contact =
+                        profile.pointer("/value/contact").and_then(Value::as_str).map(ToString::to_string);
+                }
+            }
+            Ok(None) => {
+                info.note = Some("账号凭据不可用或已过期，无法读取资料与余额".to_string());
+                return info;
+            }
+            Err(e) => {
+                info.note = Some(format!("账号资料查询失败：{e}"));
+            }
+        }
+        match self.account_balance().await {
+            Ok(Some(balance)) => {
+                if balance.get("status").and_then(Value::as_str) == Some("ready") {
+                    info.normal_wallets = parse_wallets(balance.get("value"));
+                    info.bonus_wallets = parse_wallets(balance.get("bonusWallets"));
+                    if info.normal_wallets.is_empty() && info.bonus_wallets.is_empty() {
+                        info.note = Some("余额响应为空".to_string());
+                    }
+                } else {
+                    info.note = Some("DSH 账号余额查询失败（凭据可能已过期）".to_string());
+                }
+            }
+            Ok(None) => {
+                info.note = Some("账号凭据不可用或已过期，无法读取余额".to_string());
+            }
+            Err(e) => {
+                info.note = Some(format!("当前 DSH 部署未提供余额查询：{e}"));
+            }
+        }
+        info
     }
 
     /// 读取一个会话最近的消息与运行状态。
@@ -818,6 +1011,32 @@ mod tests {
         assert_eq!(c.groups[1].models[0].efforts, vec!["off", "high"]);
         assert_eq!(c.failures.len(), 1);
         assert!(c.find("strata-local", "qwen4-35b-a3b-compact").is_some());
+    }
+
+    #[test]
+    fn parses_token_usage_and_wallets() {
+        let usage = DshTokenUsage::parse(&json!({
+            "uncachedInputTokens": 100, "outputTokens": 20, "cacheReadTokens": 900, "cacheWriteTokens": 5
+        }))
+        .unwrap();
+        assert_eq!(usage.input_total(), 1005);
+        assert_eq!(usage.total(), 1025);
+        let value = json!({"items": [{"sessionId":"s1","updatedAt":1,"projections":{"values":{"title":"t","tokenUsage":{"uncachedInputTokens":10,"outputTokens":5,"cacheReadTokens":20,"cacheWriteTokens":0}}}}]});
+        let sessions = parse_sessions(&value);
+        let u = sessions[0].token_usage.as_ref().unwrap();
+        assert_eq!(u.total(), 35);
+
+        let wallets = parse_wallets(Some(&json!([
+            {"currency":"CNY","balance":"12.34"},
+            {"currency":"USD","balance":"1.00"}
+        ])));
+        assert_eq!(wallets.len(), 2);
+        assert_eq!(wallets[0].currency, "CNY");
+        assert_eq!(wallets[0].balance, "12.34");
+        let meta = account_client_metadata();
+        assert!(meta["version"].is_string());
+        assert_eq!(meta["locale"], "zh-CN");
+        assert!(meta["timezoneOffsetSeconds"].is_i64());
     }
 
     #[test]

@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mt_ai_tui::config::DshAccount;
+use mt_ai_tui::config::{DshAccount, ProviderConfig, ProviderKind};
 use mt_ai_tui::dsh::{DshClient, DshError};
 use mt_ai_tui::model::ChatTurn;
-use mt_ai_tui::openai::{ChatStreamItem, OpenAiEndpoint, stream_chat};
+use mt_ai_tui::openai::{ChatStreamItem, EndpointFlavor, OpenAiEndpoint, RequestParams, stream_chat};
+use mt_ai_tui::providers::{self, BalanceStatus, ProviderSource};
 use mt_ai_tui::strata;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -220,6 +221,16 @@ async fn local_strata_sse_stream_and_probe_work_over_http() {
         api_key: "local-key".into(),
         model: "qwen4-test".into(),
         timeout_secs: 20,
+        label: "本地 Strata".into(),
+        flavor: EndpointFlavor::Strata,
+        params: RequestParams {
+            temperature: Some(0.6),
+            top_p: Some(0.85),
+            top_k: Some(32),
+            max_tokens: Some(1024),
+            reasoning_effort: Some("high".into()),
+            reasoning_budget_tokens: Some(512),
+        },
     };
     let turns = vec![ChatTurn { role: "user".into(), content: "你好".into() }];
     let mut items = Vec::new();
@@ -239,6 +250,13 @@ async fn local_strata_sse_stream_and_probe_work_over_http() {
         assert_eq!(body["model"], "qwen4-test");
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["content"], "你好");
+        assert_eq!(body["temperature"], 0.6);
+        assert_eq!(body["top_p"], 0.85);
+        assert_eq!(body["top_k"], 32);
+        assert_eq!(body["max_tokens"], 1024);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["reasoning_budget_tokens"], 512);
+        assert_eq!(body["stream_options"]["include_usage"], true);
     }
 
     // 2) Strata 探测
@@ -478,6 +496,216 @@ esac
     assert!(err.contains("model load failed"), "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dsh_account_info_reads_profile_and_wallets() {
+    let balance_calls = Arc::new(AtomicUsize::new(0));
+    let balance_calls_h = balance_calls.clone();
+    let server = MockServer::start(Arc::new(move |req| match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
+        ("GET", "/connect") => {
+            Response::empty(302, "Found", vec![("Set-Cookie".into(), "dsh-auth-test=v2.sig; Path=/".into())])
+        }
+        ("POST", "/api/account/getState") => rpc_ok(
+            req,
+            json!({"status":"credential-stored","links":{"usageUrl":"https://platform.deepseek.com/usage","topUpUrl":"https://platform.deepseek.com/top_up"}}),
+        ),
+        ("POST", "/api/account/getProfile") => {
+            let body = req.json();
+            assert!(body["payload"]["args"]["client"]["version"].is_string());
+            assert_eq!(body["payload"]["args"]["client"]["locale"], "zh-CN");
+            assert!(body["payload"]["args"]["client"]["timezoneOffsetSeconds"].is_i64());
+            rpc_ok(req, json!({"status":"ready","value":{"id":"u1","name":"Alice","contact":"138****0000"}}))
+        }
+        ("POST", "/api/account/getBalance") => {
+            balance_calls_h.fetch_add(1, Ordering::SeqCst);
+            rpc_ok(
+                req,
+                json!({"status":"ready","value":[{"currency":"CNY","balance":"63.0269002000000000"}],"bonusWallets":[{"currency":"CNY","balance":"0"}]}),
+            )
+        }
+        _ => Response::empty(404, "Not Found", vec![]),
+    }))
+    .await;
+
+    let account = DshAccount {
+        url: server.base(),
+        username: String::new(),
+        password: String::new(),
+        token: "tok".into(),
+        saved_at: 0,
+    };
+    let client = DshClient::new(&account, 10).unwrap();
+    let info = client.account_info().await;
+    assert!(info.signed_in);
+    assert_eq!(info.profile_name.as_deref(), Some("Alice"));
+    assert_eq!(info.contact.as_deref(), Some("138****0000"));
+    assert_eq!(info.normal_wallets.len(), 1);
+    assert_eq!(info.normal_wallets[0].balance, "63.0269002000000000");
+    assert_eq!(info.bonus_wallets.len(), 1);
+    assert_eq!(info.usage_url.as_deref(), Some("https://platform.deepseek.com/usage"));
+    assert_eq!(info.topup_url.as_deref(), Some("https://platform.deepseek.com/top_up"));
+    assert_eq!(balance_calls.load(Ordering::SeqCst), 1);
+    server.stop().await;
+
+    // 未登录账号：只返回状态说明，不调用余额
+    let signed_out = MockServer::start(Arc::new(|req| match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
+        ("GET", "/connect") => Response::empty(302, "Found", vec![("Set-Cookie".into(), "dsh-auth-test=v2.sig; Path=/".into())]),
+        ("POST", "/api/account/getState") => rpc_ok(req, json!({"status":"signed-out","attempt":null,"links":{"usageUrl":"https://platform.deepseek.com/usage","topUpUrl":"https://platform.deepseek.com/top_up"}})),
+        _ => Response::empty(404, "Not Found", vec![]),
+    }))
+    .await;
+    let account = DshAccount {
+        url: signed_out.base(),
+        username: String::new(),
+        password: String::new(),
+        token: "tok".into(),
+        saved_at: 0,
+    };
+    let info = DshClient::new(&account, 10).unwrap().account_info().await;
+    assert!(!info.signed_in);
+    assert!(info.normal_wallets.is_empty());
+    assert!(info.note.is_some());
+    signed_out.stop().await;
+}
+
+#[tokio::test]
+async fn provider_probe_and_balance_query_work() {
+    let server = MockServer::start(Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/models") => {
+            if req.headers.get("authorization").map(String::as_str) != Some("Bearer sk-test") {
+                return Response::json(401, json!({"error":{"message":"bad key"}}));
+            }
+            Response::json(
+                200,
+                json!({"object":"list","data":[
+                    {"id":"deepseek-chat","context_length":65536},
+                    {"id":"deepseek-reasoner"}
+                ]}),
+            )
+        }
+        ("GET", "/user/balance") => {
+            if req.headers.get("authorization").map(String::as_str) != Some("Bearer sk-test") {
+                return Response::json(401, json!({"error":{"message":"bad key"}}));
+            }
+            Response::json(
+                200,
+                json!({"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"12.50","granted_balance":"2.50","topped_up_balance":"10.00"}]}),
+            )
+        }
+        _ => Response::json(404, json!({"error":{"message":"not found"}})),
+    }))
+    .await;
+
+    let client = reqwest::Client::new();
+    let cfg = ProviderConfig {
+        id: "deepseek".into(),
+        name: "DeepSeek".into(),
+        kind: ProviderKind::Online,
+        base_url: format!("{}/v1", server.base()),
+        api_key: "sk-test".into(),
+        models: vec!["deepseek-chat".into()],
+        default_model: "deepseek-reasoner".into(),
+        balance_url: format!("{}/user/balance", server.base()),
+        ..Default::default()
+    };
+    let state = providers::probe_provider(&cfg, ProviderSource::Configured, &client).await;
+    assert!(state.reachable, "{:?}", state.error);
+    assert_eq!(state.models.len(), 2);
+    assert_eq!(state.models[0].id, "deepseek-chat");
+    assert_eq!(state.models[0].context_length, Some(65536));
+    assert_eq!(state.effective_model(None).as_deref(), Some("deepseek-reasoner"));
+
+    match providers::fetch_balance(&cfg, &client).await {
+        BalanceStatus::Ready(wallets) => {
+            assert_eq!(wallets.len(), 1);
+            assert_eq!(wallets[0].currency, "CNY");
+            assert_eq!(wallets[0].total, "12.50");
+            assert_eq!(wallets[0].granted.as_deref(), Some("2.50"));
+            assert_eq!(wallets[0].topped_up.as_deref(), Some("10.00"));
+            assert_eq!(wallets[0].is_available, Some(true));
+        }
+        other => panic!("unexpected balance status: {other:?}"),
+    }
+
+    let mut bad = cfg.clone();
+    bad.api_key = "sk-wrong".into();
+    let state = providers::probe_provider(&bad, ProviderSource::Configured, &client).await;
+    assert!(!state.reachable);
+    assert!(state.error.as_deref().unwrap_or("").contains("API key"));
+    assert!(matches!(providers::fetch_balance(&bad, &client).await, BalanceStatus::Error(_)));
+
+    let mut no_key = cfg.clone();
+    no_key.api_key.clear();
+    let state = providers::probe_provider(&no_key, ProviderSource::Configured, &client).await;
+    assert!(!state.reachable);
+    assert!(state.error.as_deref().unwrap_or("").contains("未配置 API key"));
+
+    let local = ProviderConfig {
+        id: "local".into(),
+        kind: ProviderKind::Local,
+        base_url: format!("{}/v1", server.base()),
+        models: vec!["m".into()],
+        ..Default::default()
+    };
+    let state = providers::probe_provider(&local, ProviderSource::DiscoveredLocal, &client).await;
+    // 该 Mock 的 /v1/models 要求 key，所以本地探测会失败并保留配置的 models
+    assert!(!state.reachable);
+    assert_eq!(state.models.len(), 1);
+    assert!(matches!(providers::fetch_balance(&local, &client).await, BalanceStatus::Unsupported(_)));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn generic_provider_retries_without_stream_options() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_h = calls.clone();
+    let server = MockServer::start(Arc::new(move |req| {
+        if req.path != "/v1/chat/completions" {
+            return Response::json(404, json!({"error":{"message":"not found"}}));
+        }
+        calls_h.fetch_add(1, Ordering::SeqCst);
+        let body = req.json();
+        if body.get("stream_options").is_some() {
+            return Response::json(
+                400,
+                json!({"error":{"message":"Unrecognized request argument: stream_options"}}),
+            );
+        }
+        assert!(body.get("top_k").is_none());
+        assert_eq!(body["temperature"], 0.5);
+        Response::sse(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+    }))
+    .await;
+
+    let client = reqwest::Client::new();
+    let endpoint = OpenAiEndpoint {
+        base_url: format!("{}/v1", server.base()),
+        api_key: "sk-test".into(),
+        model: "test-model".into(),
+        timeout_secs: 20,
+        label: "测试在线模型".into(),
+        flavor: EndpointFlavor::OpenAiCompatible,
+        params: RequestParams {
+            temperature: Some(0.5),
+            top_p: None,
+            top_k: Some(40),
+            max_tokens: Some(256),
+            reasoning_effort: Some("high".into()),
+            reasoning_budget_tokens: None,
+        },
+    };
+    let turns = vec![ChatTurn { role: "user".into(), content: "hi".into() }];
+    let mut items = Vec::new();
+    let outcome = stream_chat(&client, &endpoint, &turns, |item| items.push(item)).await.unwrap();
+    assert_eq!(outcome.content, "你好");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(items.contains(&ChatStreamItem::Content("你好".into())));
+    server.stop().await;
 }
 
 fn rpc_ok(req: &Request, value: Value) -> Response {

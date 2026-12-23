@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::now_millis;
+use crate::hardware::estimate_tokens;
 use crate::util::{collapse_ws, take_chars, title_from_text, truncate_display};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,7 @@ pub struct ToolCallInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct MessageStats {
+    /// 输入 token 总数（含缓存读写）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,9 +44,69 @@ pub struct MessageStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tok_per_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+}
+
+impl MessageStats {
+    pub fn total(&self) -> u64 {
+        self.total_tokens.unwrap_or_else(|| {
+            self.prompt_tokens.unwrap_or(0).saturating_add(self.completion_tokens.unwrap_or(0))
+        })
+    }
+}
+
+/// 跨消息累计的 token 用量。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenTotals {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+impl TokenTotals {
+    pub fn from_messages(messages: &[Message]) -> Self {
+        let mut totals = Self::default();
+        for m in messages {
+            if let Some(stats) = &m.stats {
+                totals.add_stats(stats);
+            }
+        }
+        totals
+    }
+
+    pub fn add_stats(&mut self, stats: &MessageStats) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(stats.prompt_tokens.unwrap_or(0));
+        self.completion_tokens = self.completion_tokens.saturating_add(stats.completion_tokens.unwrap_or(0));
+        let total = stats.total();
+        self.total_tokens = self.total_tokens.saturating_add(total);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(stats.cache_read_tokens.unwrap_or(0));
+        self.cache_write_tokens =
+            self.cache_write_tokens.saturating_add(stats.cache_write_tokens.unwrap_or(0));
+    }
+
+    pub fn add_totals(&mut self, other: &TokenTotals) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+    }
+
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        if self.prompt_tokens == 0 {
+            None
+        } else {
+            Some(self.cache_read_tokens as f64 / self.prompt_tokens as f64)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +225,56 @@ pub fn history_to_turns(messages: &[Message]) -> Vec<ChatTurn> {
     turns
 }
 
+/// 在 token 预算内保留最近的消息窗口（用于上下文预算与 `max_tokens` 预留）。
+pub fn history_to_turns_budget(messages: &[Message], max_prompt_tokens: usize) -> Vec<ChatTurn> {
+    let all = history_to_turns(messages);
+    if max_prompt_tokens == 0 || all.is_empty() {
+        return all;
+    }
+    let mut selected: Vec<ChatTurn> = Vec::new();
+    let mut used = 0usize;
+    for turn in all.iter().rev() {
+        let cost = estimate_tokens(&turn.content) + 6;
+        if !selected.is_empty() && used.saturating_add(cost) > max_prompt_tokens {
+            break;
+        }
+        used = used.saturating_add(cost);
+        selected.push(turn.clone());
+        if used >= max_prompt_tokens {
+            break;
+        }
+    }
+    selected.reverse();
+    selected
+}
+
+/// 从 DSH `assistant/message` 事件的 `usage` 字段构造统计信息。
+/// DSH 的计数是互斥的：inputTokens 为未缓存输入，缓存读写单独计。
+pub fn stats_from_dsh_usage(usage: &Value) -> Option<MessageStats> {
+    if !usage.is_object() {
+        return None;
+    }
+    let uncached = usage.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage.get("cacheReadTokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write = usage.get("cacheWriteTokens").and_then(Value::as_u64).unwrap_or(0);
+    let prompt = uncached.saturating_add(cache_read).saturating_add(cache_write);
+    let total =
+        usage.get("totalTokens").and_then(Value::as_u64).unwrap_or_else(|| prompt.saturating_add(output));
+    if prompt == 0 && output == 0 && total == 0 {
+        return None;
+    }
+    Some(MessageStats {
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(output),
+        total_tokens: Some(total),
+        cache_read_tokens: Some(cache_read),
+        cache_write_tokens: Some(cache_write),
+        tok_per_sec: None,
+        elapsed_ms: None,
+    })
+}
+
 /// 根据第一条用户消息生成会话标题。
 pub fn title_for_messages(messages: &[Message]) -> String {
     messages
@@ -247,7 +359,7 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                         .and_then(|msg| msg.pointer("/source/model"))
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
-                    stats: None,
+                    stats: data.get("usage").and_then(stats_from_dsh_usage),
                     created_at: time,
                 };
                 m.created_at = time;
@@ -388,6 +500,40 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, Role::System);
         assert!(msgs[0].content.contains("boom"));
+    }
+
+    #[test]
+    fn history_budget_keeps_latest_turns_and_drops_oldest() {
+        let msgs = vec![
+            Message::user("旧消息".repeat(200)),
+            Message::assistant("旧回复".repeat(200)),
+            Message::user("最新问题"),
+        ];
+        let turns = history_to_turns_budget(&msgs, 64);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].content, "最新问题");
+        let all = history_to_turns_budget(&msgs, 100_000);
+        assert_eq!(all.len(), 3);
+        let none = history_to_turns_budget(&msgs, 0);
+        assert_eq!(none.len(), 3);
+    }
+
+    #[test]
+    fn dsh_usage_becomes_message_stats_and_totals() {
+        let records = vec![json!({"event":{"type":"assistant/message","seq":1,"time":10,"data":{
+            "message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"source":{"model":"m"}},
+            "usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":900,"cacheWriteTokens":0,"totalTokens":1020}
+        }}})];
+        let msgs = messages_from_dsh_events(&records);
+        let stats = msgs[0].stats.as_ref().unwrap();
+        assert_eq!(stats.prompt_tokens, Some(1000));
+        assert_eq!(stats.completion_tokens, Some(20));
+        assert_eq!(stats.total_tokens, Some(1020));
+        assert_eq!(stats.cache_read_tokens, Some(900));
+        let totals = TokenTotals::from_messages(&msgs);
+        assert_eq!(totals.total_tokens, 1020);
+        assert_eq!(totals.prompt_tokens, 1000);
+        assert!((totals.cache_hit_rate().unwrap() - 0.9).abs() < 1e-9);
     }
 
     #[test]

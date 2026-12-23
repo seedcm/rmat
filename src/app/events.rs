@@ -1,0 +1,375 @@
+//! 后台事件处理：Strata、硬件、模型提供方、本地流、DSH 连接/轮询与账号余额。
+
+use super::*;
+
+impl App {
+    pub fn handle_event(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::StrataInit { discovery, status } => {
+                self.strata = discovery;
+                self.apply_strata_status(status);
+                self.strata_probing = false;
+                // Strata 的真实地址确定后再探测提供方，避免把监听同一端口的 Strata 误判为本地模型服务。
+                self.spawn_providers_discover();
+                if !self.strata_status.reachable
+                    && self.config.strata.auto_start
+                    && !self.auto_start_attempted
+                {
+                    self.auto_start_attempted = true;
+                    if self.strata.has_profile() && self.strata.cli_installed {
+                        self.toast(ToastLevel::Info, "按配置自动启动本地 Strata 运行时…");
+                        self.start_strata_op(StrataOp::Start);
+                    }
+                }
+                if self.overlay == Some(OverlayKind::Backends) {
+                    self.rebuild_backend_entries();
+                }
+            }
+            AppEvent::StrataProbed(status) => {
+                self.apply_strata_status(status);
+                if self.overlay == Some(OverlayKind::Backends) {
+                    self.rebuild_backend_entries();
+                }
+            }
+            AppEvent::StrataOpDone { op: _, result } => {
+                self.strata_busy = false;
+                match result {
+                    Ok(msg) => {
+                        self.toast(ToastLevel::Success, msg.clone());
+                        self.strata_op_msg = Some((msg, false));
+                    }
+                    Err(err) => {
+                        self.toast(ToastLevel::Error, err.clone());
+                        self.strata_op_msg = Some((err, true));
+                        if !self.strata_status.reachable {
+                            self.strata_lifecycle = StrataLifecycle::Stopped;
+                        }
+                    }
+                }
+                self.spawn_strata_probe();
+            }
+            AppEvent::HardwareDetected(info) => {
+                self.apply_hardware_info(info);
+            }
+            AppEvent::ProvidersDiscovered(discovery) => {
+                self.handle_providers_discovered(discovery);
+                if self.overlay == Some(OverlayKind::Backends) {
+                    let current_key = self.backend_entries.get(self.backend_selected).map(|e| e.kind.clone());
+                    self.rebuild_backend_entries();
+                    if let Some(kind) = current_key
+                        && let Some(pos) = self.backend_entries.iter().position(|e| e.kind == kind)
+                    {
+                        self.backend_selected = pos;
+                    }
+                }
+            }
+            AppEvent::ProviderBalance { provider_id, status } => {
+                self.provider_balances.insert(provider_id, status);
+            }
+            AppEvent::LocalStream { seq, session_id, assistant_id, item } => {
+                if seq != self.local_seq || session_id != self.local_session.id {
+                    return;
+                }
+                if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
+                    match item {
+                        ChatStreamItem::Content(c) => msg.content.push_str(&c),
+                        ChatStreamItem::Reasoning(r) => {
+                            msg.reasoning.get_or_insert_with(String::new).push_str(&r);
+                        }
+                        ChatStreamItem::Usage { prompt_tokens, completion_tokens, total_tokens } => {
+                            let stats = msg.stats.get_or_insert_with(MessageStats::default);
+                            stats.prompt_tokens = prompt_tokens;
+                            stats.completion_tokens = completion_tokens;
+                            stats.total_tokens = total_tokens;
+                        }
+                    }
+                }
+            }
+            AppEvent::LocalDone { seq, session_id, assistant_id, result } => {
+                if seq != self.local_seq || session_id != self.local_session.id {
+                    return;
+                }
+                self.local_generating = false;
+                self.local_task = None;
+                let mut error_toast: Option<String> = None;
+                let mut new_tps: Option<f64> = None;
+                if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
+                    msg.pending = false;
+                    match result {
+                        Ok(outcome) => {
+                            let secs = outcome.elapsed_ms as f64 / 1000.0;
+                            let tps = outcome
+                                .usage
+                                .completion_tokens
+                                .map(|c| if secs > 0.0 { c as f64 / secs } else { 0.0 })
+                                .filter(|v| *v > 0.0);
+                            let total = outcome.usage.total_tokens.or_else(|| {
+                                match (outcome.usage.prompt_tokens, outcome.usage.completion_tokens) {
+                                    (Some(p), Some(c)) => Some(p + c),
+                                    _ => None,
+                                }
+                            });
+                            msg.stats = Some(MessageStats {
+                                prompt_tokens: outcome.usage.prompt_tokens,
+                                completion_tokens: outcome.usage.completion_tokens,
+                                total_tokens: total,
+                                cache_read_tokens: None,
+                                cache_write_tokens: None,
+                                tok_per_sec: tps,
+                                elapsed_ms: Some(outcome.elapsed_ms),
+                            });
+                            if msg.content.trim().is_empty()
+                                && msg.reasoning.as_deref().unwrap_or("").trim().is_empty()
+                            {
+                                msg.content = "（模型没有返回内容）".to_string();
+                            }
+                            msg.error = None;
+                            new_tps = tps;
+                        }
+                        Err(err) => {
+                            msg.error = Some(err.clone());
+                            error_toast = Some(err);
+                        }
+                    }
+                }
+                if let Some(tps) = new_tps {
+                    self.last_tps = Some(tps);
+                }
+                if let Some(err) = error_toast {
+                    self.toast(ToastLevel::Error, format!("模型请求失败：{err}"));
+                }
+                self.local_session.touch();
+                self.save_local_session();
+            }
+            AppEvent::DshConnected { seq, client, account, sessions, catalog, verify } => {
+                if seq != self.dsh_connect_seq {
+                    return;
+                }
+                let was_login = self.login_in_progress;
+                self.login_in_progress = false;
+                self.login_form.submitting = false;
+                self.login_form.error = None;
+                self.dsh_client = Some(client);
+                self.dsh_account = Some(account.clone());
+                self.dsh_status = DshConnStatus::Connected;
+                self.dsh_sessions = sessions;
+                self.dsh_catalog = Some(catalog.clone());
+                self.dsh_account_info = DshAccountInfo::default();
+                self.dsh_account_loading = false;
+                if let Err(e) = save_account(&self.paths.credentials_file(), &account) {
+                    self.toast(ToastLevel::Warn, format!("保存 DSH 凭据失败：{e}"));
+                }
+                let configured = DshModelSelection::parse_config(&self.config.dsh.model);
+                let chosen = match configured {
+                    Some(sel) if catalog.find(&sel.provider, &sel.model).is_some() => Some(sel),
+                    _ => catalog.first_valid_selection(),
+                };
+                self.dsh_selected_model = chosen;
+                if was_login {
+                    self.overlay = None;
+                    self.backend = BackendKind::Dsh;
+                    self.scroll = 0;
+                    self.think_scroll = 0;
+                }
+                // 重新连接后恢复之前选中的会话；不在远端列表时保留本地缓存（离线查看过的会话）。
+                if let Some(active) = self.dsh_active_session.clone() {
+                    if self.dsh_sessions.iter().any(|s| s.id == active) {
+                        self.spawn_load_dsh_session(active);
+                    } else if let Ok(Some(cached)) = self.store.load(&active)
+                        && cached.has_conversation()
+                    {
+                        self.dsh_title = Some(cached.title.clone());
+                        self.dsh_messages = cached.messages.clone();
+                        self.dsh_run_state = DshRunState::default();
+                    } else {
+                        self.dsh_active_session = None;
+                        self.dsh_title = None;
+                        self.dsh_messages.clear();
+                        self.dsh_run_state = DshRunState::default();
+                    }
+                }
+                if self.overlay == Some(OverlayKind::Backends) {
+                    self.rebuild_backend_entries();
+                }
+                if self.overlay == Some(OverlayKind::Sessions) {
+                    self.rebuild_history_entries();
+                }
+                self.toast(
+                    ToastLevel::Success,
+                    format!(
+                        "已连接在线 DSH（{}）：{} 个会话，{} 个模型",
+                        display_authority(&account.url),
+                        verify.session_count,
+                        verify.model_count
+                    ),
+                );
+            }
+            AppEvent::DshConnectFailed { seq, error } => {
+                if seq != self.dsh_connect_seq {
+                    return;
+                }
+                self.handle_dsh_connect_failed(seq, error);
+            }
+            AppEvent::DshSessionsRefreshed(result) => match result {
+                Ok(sessions) => {
+                    self.dsh_sessions = sessions;
+                    if let Some(active) = &self.dsh_active_session
+                        && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
+                    {
+                        self.dsh_title = Some(found.title.clone());
+                        if !self.dsh_messages.is_empty() {
+                            self.save_dsh_cache();
+                        }
+                    }
+                    if self.overlay == Some(OverlayKind::Sessions) && self.backend == BackendKind::Dsh
+                        || self.overlay == Some(OverlayKind::Sessions)
+                    {
+                        let selected_key =
+                            self.history_entries.get(self.history_selected).map(|e| e.key.clone());
+                        self.rebuild_history_entries();
+                        if let Some(key) = selected_key
+                            && let Some(pos) = self.history_entries.iter().position(|e| e.key == key)
+                        {
+                            self.history_selected = pos;
+                        }
+                    }
+                    if self.overlay == Some(OverlayKind::Backends) {
+                        self.rebuild_backend_entries();
+                    }
+                }
+                Err(e) => {
+                    if self.dsh_client.is_some() {
+                        self.toast(ToastLevel::Warn, format!("刷新 DSH 会话失败：{e}"));
+                    }
+                }
+            },
+            AppEvent::DshLoaded { loaded, title, model } => {
+                if self.dsh_active_session.as_deref() != Some(loaded.session_id.as_str()) {
+                    return;
+                }
+                self.dsh_loading_session = false;
+                self.dsh_messages = loaded.messages;
+                self.dsh_run_state = loaded.state;
+                self.dsh_polling = false;
+                if let Some(t) = title {
+                    self.dsh_title = Some(t);
+                } else if self.dsh_title.is_none() {
+                    self.dsh_title = Some(title_for_messages(&self.dsh_messages));
+                }
+                if let Some(sel) = model
+                    && self.dsh_catalog.as_ref().is_some_and(|c| c.find(&sel.provider, &sel.model).is_some())
+                {
+                    self.dsh_selected_model = Some(sel);
+                }
+                self.scroll = 0;
+                self.think_scroll = 0;
+                self.save_dsh_cache();
+            }
+            AppEvent::DshLoadFailed(error) => {
+                self.dsh_loading_session = false;
+                self.dsh_polling = false;
+                self.dsh_messages.push(Message::system(format!("载入 DSH 会话失败：{error}")));
+                self.toast(ToastLevel::Error, format!("载入 DSH 会话失败：{error}"));
+            }
+            AppEvent::DshSessionCreated { session_id } => {
+                self.dsh_active_session = Some(session_id);
+                self.dsh_title = None;
+                self.dsh_run_state = DshRunState::default();
+                self.dsh_loading_session = false;
+            }
+            AppEvent::DshTurnUpdate { turn_seq, session_id, update } => {
+                if turn_seq != self.dsh_turn_seq
+                    || self.dsh_active_session.as_deref() != Some(session_id.as_str())
+                {
+                    return;
+                }
+                let had_pending = !self.dsh_run_state.pending_input.is_empty();
+                self.dsh_messages = update.messages;
+                self.dsh_run_state = update.state;
+                if !had_pending && !self.dsh_run_state.pending_input.is_empty() {
+                    self.toast(
+                        ToastLevel::Warn,
+                        "DSH 正在等待审批/输入：请在 DSH Web 中处理，或按 Esc 取消本次回合",
+                    );
+                }
+                if update.finished {
+                    self.dsh_polling = false;
+                }
+                self.save_dsh_cache();
+            }
+            AppEvent::DshTurnFinished { turn_seq, session_id, result, sessions } => {
+                if turn_seq != self.dsh_turn_seq {
+                    return;
+                }
+                let is_current =
+                    session_id.is_empty() || self.dsh_active_session.as_deref() == Some(session_id.as_str());
+                if !is_current {
+                    return;
+                }
+                self.dsh_polling = false;
+                self.dsh_task = None;
+                if let Err(error) = result {
+                    self.dsh_messages.push(Message::system(format!("DSH 回合失败：{error}")));
+                    self.toast(ToastLevel::Error, format!("DSH 回合失败：{error}"));
+                }
+                if let Some(Ok(list)) = sessions.clone() {
+                    self.dsh_sessions = list;
+                    if let Some(active) = &self.dsh_active_session
+                        && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
+                    {
+                        self.dsh_title = Some(found.title.clone());
+                    }
+                } else if let Some(Err(e)) = sessions {
+                    if self.dsh_client.is_some() {
+                        self.toast(ToastLevel::Warn, format!("刷新 DSH 会话失败：{e}"));
+                    }
+                    self.spawn_refresh_dsh_sessions();
+                }
+                self.save_dsh_cache();
+                if self.overlay == Some(OverlayKind::Sessions) {
+                    let selected_key = self.history_entries.get(self.history_selected).map(|e| e.key.clone());
+                    self.rebuild_history_entries();
+                    if let Some(key) = selected_key
+                        && let Some(pos) = self.history_entries.iter().position(|e| e.key == key)
+                    {
+                        self.history_selected = pos;
+                    }
+                }
+                if self.overlay == Some(OverlayKind::Backends) {
+                    self.rebuild_backend_entries();
+                }
+            }
+            AppEvent::DshSelectModelDone { result } => match result {
+                Ok(sel) => self.toast(ToastLevel::Success, format!("DSH 会话模型已切换：{}", sel.display())),
+                Err(e) => self.toast(ToastLevel::Error, format!("切换 DSH 模型失败：{e}")),
+            },
+            AppEvent::DshCancelDone { session_id, result } => {
+                if self.dsh_active_session.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(loaded) => {
+                        self.dsh_messages = loaded.messages;
+                        self.dsh_messages.push(Message::system("已取消当前回合"));
+                        self.dsh_run_state = loaded.state;
+                        self.dsh_run_state.running = false;
+                        self.dsh_polling = false;
+                        self.save_dsh_cache();
+                    }
+                    Err(e) => {
+                        self.dsh_messages.push(Message::system(format!("取消 DSH 回合失败：{e}")));
+                        self.toast(ToastLevel::Error, format!("取消 DSH 回合失败：{e}"));
+                        self.save_dsh_cache();
+                    }
+                }
+            }
+            AppEvent::DshAccountLoaded { seq, info } => {
+                if seq != self.dsh_connect_seq {
+                    return;
+                }
+                self.dsh_account_loading = false;
+                self.dsh_account_info = info;
+            }
+        }
+    }
+}

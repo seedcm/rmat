@@ -1,12 +1,14 @@
-//! OpenAI 兼容接口（Strata 本地服务：/v1/chat/completions、/v1/models）的流式客户端。
+//! OpenAI 兼容接口（Strata 本地服务与自定义模型提供方）的流式客户端。
 //!
-//! 支持 `reasoning_content` 思考增量、SSE 分片与 UTF-8 跨块边界，以及服务端直接返回 JSON 的退化情况。
+//! 支持 `reasoning_content` 思考增量、SSE 分片与 UTF-8 跨块边界、JSON 退化响应、
+//! 请求参数（temperature / top_p / top_k / max_tokens / 思考强度与预算），以及部分提供方
+//! 不接受 `stream_options` 时的自动重试。
 
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::Client;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::model::ChatTurn;
 
@@ -47,18 +49,83 @@ pub struct ChatOutcome {
     pub elapsed_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointFlavor {
+    /// 本地 Strata：额外支持 top_k、reasoning_effort、reasoning_budget_tokens。
+    Strata,
+    /// 通用 OpenAI 兼容提供方（在线或本地）：只发送通用参数。
+    OpenAiCompatible,
+}
+
+/// 单次请求的参数（由配置的 `ModelParams` 按后端裁剪得到）。
+#[derive(Debug, Clone, Default)]
+pub struct RequestParams {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
+    pub reasoning_budget_tokens: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiEndpoint {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub timeout_secs: u64,
+    /// 展示给用户的名称，例如“本地 Strata”或提供方名称。
+    pub label: String,
+    pub flavor: EndpointFlavor,
+    pub params: RequestParams,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenAiModel {
     pub id: String,
     pub context_length: Option<u64>,
+}
+
+/// 构造 chat/completions 请求体。单独拆出便于单元测试参数裁剪逻辑。
+pub fn build_request_body(
+    endpoint: &OpenAiEndpoint,
+    turns: &[ChatTurn],
+    include_stream_options: bool,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("model".into(), Value::String(endpoint.model.clone()));
+    obj.insert("messages".into(), json!(turns));
+    obj.insert("stream".into(), Value::Bool(true));
+    if include_stream_options {
+        obj.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    let p = &endpoint.params;
+    // f32 直接转 JSON 会带出 0.699999988 这类二进制浮点噪声；按两位小数规整后再发送。
+    if let Some(t) = p.temperature {
+        let value = ((t as f64) * 100.0).round() / 100.0;
+        obj.insert("temperature".into(), json!(value));
+    }
+    if let Some(tp) = p.top_p {
+        let value = ((tp as f64) * 100.0).round() / 100.0;
+        obj.insert("top_p".into(), json!(value));
+    }
+    if let Some(mt) = p.max_tokens.filter(|v| *v > 0) {
+        obj.insert("max_tokens".into(), json!(mt));
+    }
+    if endpoint.flavor == EndpointFlavor::Strata {
+        if let Some(tk) = p.top_k.filter(|v| *v > 0) {
+            obj.insert("top_k".into(), json!(tk));
+        }
+        if let Some(effort) =
+            p.reasoning_effort.as_deref().map(str::trim).filter(|e| !e.is_empty() && *e != "auto")
+        {
+            obj.insert("reasoning_effort".into(), Value::String(effort.to_string()));
+        }
+        if let Some(budget) = p.reasoning_budget_tokens.filter(|v| *v > 0) {
+            obj.insert("reasoning_budget_tokens".into(), json!(budget));
+        }
+    }
+    Value::Object(obj)
 }
 
 /// 增量 SSE 解析器：在字节层面按换行切分，避免 UTF-8 多字节字符被网络分片截断。
@@ -203,23 +270,72 @@ pub fn extract_api_error(body: &str) -> String {
     trimmed.chars().take(240).collect()
 }
 
-fn api_error_hint(status: u16, detail: &str, base_url: &str) -> String {
+fn api_error_hint(status: u16, detail: &str, base_url: &str, label: &str, flavor: EndpointFlavor) -> String {
     let lower = detail.to_ascii_lowercase();
     match status {
-        401 | 403 => format!(
-            "Strata 拒绝了请求（HTTP {status}）：{detail}。请检查 [strata].api_key 或 STRATA_API_KEY。"
-        ),
+        401 | 403 => match flavor {
+            EndpointFlavor::Strata => format!(
+                "{label} 拒绝了请求（HTTP {status}）：{detail}。请检查 [strata].api_key 或 STRATA_API_KEY。"
+            ),
+            EndpointFlavor::OpenAiCompatible => format!(
+                "{label} 拒绝了请求（HTTP {status}）：{detail}。请检查提供方的 api_key / api_key_env 以及模型权限。"
+            ),
+        },
+        402 => format!("{label} 账户余额不足或额度用尽（HTTP 402）：{detail}。可按 /usage 查看用量与余额。"),
         404 if base_url.contains("/v1") => {
-            format!("接口不存在（HTTP 404）：{detail}。请确认 [strata].base_url 指向 Strata 的 /v1 地址。")
+            format!("{label} 接口不存在（HTTP 404）：{detail}。请确认 base_url 指向正确的 /v1 地址。")
+        }
+        400 | 422
+            if lower.contains("insufficient") || lower.contains("balance") || lower.contains("quota") =>
+        {
+            format!("{label} 余额不足或额度用尽：{detail}。可按 /usage 查看用量与余额。")
         }
         400 | 422 if lower.contains("context") || lower.contains("too long") || lower.contains("exceed") => {
-            format!("请求超出模型上下文窗口：{detail}。可以 /new 新建会话或缩短输入。")
+            format!(
+                "{label} 请求超出模型上下文窗口：{detail}。可以 /new 新建会话或在 /params 调小上下文预算。"
+            )
         }
-        _ => format!("本地 Strata 请求失败（HTTP {status}）：{detail}"),
+        _ => format!("{label} 请求失败（HTTP {status}）：{detail}"),
     }
 }
 
-/// 向本地 Strata 发起流式对话。`on_item` 会在每个增量/用量到达时被调用。
+fn connect_error(e: &reqwest::Error, endpoint: &OpenAiEndpoint) -> String {
+    if e.is_connect() {
+        match endpoint.flavor {
+            EndpointFlavor::Strata => format!(
+                "无法连接本地 Strata 服务（{}）。请确认服务已启动：/strata 打开控制台后按 S，或先运行 strata launch。（{e}）",
+                endpoint.base_url
+            ),
+            EndpointFlavor::OpenAiCompatible => format!(
+                "无法连接 {}（{}）。请检查提供方地址、服务是否启动与网络；可在 /providers 查看探测状态。（{e}）",
+                endpoint.label, endpoint.base_url
+            ),
+        }
+    } else if e.is_timeout() {
+        format!("{} 请求超时：{e}", endpoint.label)
+    } else {
+        format!("{} 请求失败：{e}", endpoint.label)
+    }
+}
+
+fn build_request(
+    client: &Client,
+    url: &str,
+    endpoint: &OpenAiEndpoint,
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .post(url)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .timeout(Duration::from_secs(endpoint.timeout_secs.max(10)))
+        .json(body);
+    if !endpoint.api_key.trim().is_empty() {
+        req = req.bearer_auth(endpoint.api_key.trim());
+    }
+    req
+}
+
+/// 向 OpenAI 兼容服务发起流式对话。`on_item` 会在每个增量/用量到达时被调用。
 pub async fn stream_chat<F>(
     client: &Client,
     endpoint: &OpenAiEndpoint,
@@ -231,39 +347,35 @@ where
 {
     let started = Instant::now();
     let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
-    let body = json!({
-        "model": endpoint.model,
-        "messages": turns,
-        "stream": true,
-        "stream_options": { "include_usage": true }
-    });
-    let mut req = client
-        .post(&url)
-        .header(reqwest::header::ACCEPT, "text/event-stream")
-        .timeout(Duration::from_secs(endpoint.timeout_secs.max(10)))
-        .json(&body);
-    if !endpoint.api_key.trim().is_empty() {
-        req = req.bearer_auth(endpoint.api_key.trim());
-    }
-    let resp = req.send().await.map_err(|e| {
-        if e.is_connect() {
-            format!(
-                "无法连接本地 Strata 服务（{}）。请确认服务已启动：/strata 打开控制台后按 S，或先运行 `strata launch`。（{e}）",
-                endpoint.base_url
-            )
-        } else if e.is_timeout() {
-            format!("本地 Strata 请求超时：{e}")
-        } else {
-            format!("本地 Strata 请求失败：{e}")
+    let mut include_stream_options = true;
+    let mut retried_without_stream_options = false;
+    let resp = loop {
+        let body = build_request_body(endpoint, turns, include_stream_options);
+        let resp = build_request(client, &url, endpoint, &body)
+            .send()
+            .await
+            .map_err(|e| connect_error(&e, endpoint))?;
+        let status = resp.status();
+        if status.is_success() {
+            break resp;
         }
-    })?;
-
-    let status = resp.status();
-    if !status.is_success() {
+        let code = status.as_u16();
         let text = resp.text().await.unwrap_or_default();
+        // 部分 OpenAI 兼容服务不认识 stream_options；自动去掉后重试一次。
+        let lower = text.to_ascii_lowercase();
+        if include_stream_options
+            && !retried_without_stream_options
+            && !matches!(endpoint.flavor, EndpointFlavor::Strata)
+            && (lower.contains("stream_options") || lower.contains("include_usage"))
+            && matches!(code, 400 | 422)
+        {
+            include_stream_options = false;
+            retried_without_stream_options = true;
+            continue;
+        }
         let detail = extract_api_error(&text);
-        return Err(api_error_hint(status.as_u16(), &detail, &endpoint.base_url));
-    }
+        return Err(api_error_hint(code, &detail, &endpoint.base_url, &endpoint.label, endpoint.flavor));
+    };
 
     let content_type = resp
         .headers()
@@ -277,7 +389,7 @@ where
         let text = resp.text().await.map_err(|e| format!("读取响应失败：{e}"))?;
         let value: Value = serde_json::from_str(&text).map_err(|e| format!("解析响应失败：{e}"))?;
         if let Some(err) = value.get("error") {
-            return Err(format!("本地 Strata 返回错误：{}", extract_error_value(err)));
+            return Err(format!("{} 返回错误：{}", endpoint.label, extract_error_value(err)));
         }
         if let Some(choice) = value.get("choices").and_then(Value::as_array).and_then(|a| a.first()) {
             if let Some(message) = choice.get("message") {
@@ -346,18 +458,29 @@ where
     })
 }
 
-/// 获取 OpenAI 兼容服务的模型列表。
-pub async fn list_models(client: &Client, base_url: &str, api_key: &str) -> Result<Vec<OpenAiModel>, String> {
+/// 获取 OpenAI 兼容服务的模型列表。`label` 用于错误信息。
+pub async fn list_models(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    label: &str,
+) -> Result<Vec<OpenAiModel>, String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let mut req = client.get(&url).timeout(Duration::from_secs(6));
     if !api_key.trim().is_empty() {
         req = req.bearer_auth(api_key.trim());
     }
-    let resp = req.send().await.map_err(|e| format!("无法获取模型列表：{e}"))?;
+    let resp = req.send().await.map_err(|e| format!("无法获取 {label} 的模型列表：{e}"))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(api_error_hint(status.as_u16(), &extract_api_error(&text), base_url));
+        return Err(api_error_hint(
+            status.as_u16(),
+            &extract_api_error(&text),
+            base_url,
+            label,
+            EndpointFlavor::OpenAiCompatible,
+        ));
     }
     let value: Value = serde_json::from_str(&text).map_err(|e| format!("解析模型列表失败：{e}"))?;
     let mut models = Vec::new();
@@ -379,6 +502,8 @@ pub async fn list_models(client: &Client, base_url: &str, api_key: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ModelParams;
+    use crate::hardware::recommended_params;
 
     #[test]
     fn sse_parser_handles_fragmented_utf8_and_done() {
@@ -431,9 +556,90 @@ mod tests {
     #[test]
     fn api_error_extraction_and_hints() {
         assert_eq!(extract_api_error(r#"{"error":{"message":"bad key"}}"#), "bad key");
-        let hint = api_error_hint(401, "bad key", "http://127.0.0.1:18080/v1");
+        let hint = api_error_hint(
+            401,
+            "bad key",
+            "http://127.0.0.1:18080/v1",
+            "本地 Strata",
+            EndpointFlavor::Strata,
+        );
         assert!(hint.contains("api_key"));
-        let hint = api_error_hint(400, "maximum context length exceeded", "http://x/v1");
+        let hint = api_error_hint(
+            400,
+            "maximum context length exceeded",
+            "http://x/v1",
+            "测试模型",
+            EndpointFlavor::OpenAiCompatible,
+        );
         assert!(hint.contains("上下文窗口"));
+        let hint = api_error_hint(
+            402,
+            "Insufficient Balance",
+            "https://api.deepseek.com/v1",
+            "DeepSeek",
+            EndpointFlavor::OpenAiCompatible,
+        );
+        assert!(hint.contains("余额"));
+        assert!(hint.contains("/usage"));
+    }
+
+    fn endpoint_with(params: &ModelParams, flavor: EndpointFlavor) -> OpenAiEndpoint {
+        OpenAiEndpoint {
+            base_url: "http://127.0.0.1:18080/v1".into(),
+            api_key: String::new(),
+            model: "qwen4-test".into(),
+            timeout_secs: 30,
+            label: "本地 Strata".into(),
+            flavor,
+            params: RequestParams {
+                temperature: Some(params.temperature),
+                top_p: Some(params.top_p),
+                max_tokens: Some(params.max_tokens),
+                top_k: (params.top_k > 0).then_some(params.top_k),
+                reasoning_effort: params.effective_reasoning_effort().map(ToString::to_string),
+                reasoning_budget_tokens: (params.reasoning_budget > 0).then_some(params.reasoning_budget),
+            },
+        }
+    }
+
+    #[test]
+    fn request_body_includes_auto_tuned_params_for_strata() {
+        let hw = crate::hardware::HardwareInfo {
+            vram_total_mib: Some(8_188),
+            ram_total_gib: 30.8,
+            ..Default::default()
+        };
+        let mut params = recommended_params(&hw);
+        params.reasoning_effort = "high".into();
+        params.reasoning_budget = 4096;
+        let endpoint = endpoint_with(&params, EndpointFlavor::Strata);
+        let body =
+            build_request_body(&endpoint, &[ChatTurn { role: "user".into(), content: "hi".into() }], true);
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["top_k"], 40);
+        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["reasoning_budget_tokens"], 4096);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn request_body_strips_strata_only_fields_for_generic_providers() {
+        let params = ModelParams {
+            top_k: 40,
+            reasoning_effort: "high".into(),
+            reasoning_budget: 2048,
+            ..Default::default()
+        };
+        let endpoint = endpoint_with(&params, EndpointFlavor::OpenAiCompatible);
+        let body =
+            build_request_body(&endpoint, &[ChatTurn { role: "user".into(), content: "hi".into() }], false);
+        assert!(body.get("top_k").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("reasoning_budget_tokens").is_none());
+        assert!(body.get("stream_options").is_none());
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["max_tokens"], 2048);
     }
 }

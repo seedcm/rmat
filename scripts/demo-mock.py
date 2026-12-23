@@ -77,6 +77,17 @@ class Handler(BaseHTTPRequestHandler):
                     "ram": {"used_gib": 8.0, "total_gib": 32.0},
                 },
             })
+        elif self.path.startswith("/user/balance"):
+            # DeepSeek 官方 /user/balance 形状，供在线模型提供方的余额查询演示/测试
+            self._send_json(200, {
+                "is_available": True,
+                "balance_infos": [{
+                    "currency": "CNY",
+                    "total_balance": "42.50",
+                    "granted_balance": "2.50",
+                    "topped_up_balance": "40.00",
+                }],
+            })
         elif self.path.startswith("/health"):
             self._send_json(200, {"ok": True})
         else:

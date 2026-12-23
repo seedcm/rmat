@@ -146,12 +146,35 @@ pub fn spinner_frame(tick: u64) -> &'static str {
 }
 
 pub fn human_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 1_000_000_000_000 {
+        format!("{:.2}T", n as f64 / 1_000_000_000_000.0)
+    } else if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+/// 清理服务端/模型自动生成的标题中的 Markdown 标记，便于单行展示。
+pub fn plain_title(text: &str) -> String {
+    let cleaned = text.replace("**", "").replace(['`', '#'], "").replace('\n', " ");
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() { "未命名会话".to_string() } else { cleaned }
+}
+
+/// 金额字符串的展示规整：最多保留 4 位小数并去掉末尾多余的 0（解析失败时原样返回）。
+pub fn format_amount(raw: &str) -> String {
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() => {
+            let s = format!("{v:.4}");
+            let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+            if s.is_empty() || s == "-0" { "0".to_string() } else { s }
+        }
+        _ => raw.trim().to_string(),
     }
 }
 
@@ -184,6 +207,19 @@ mod tests {
         assert_eq!(truncate_display("abcdef", 4), "abc…");
         assert_eq!(truncate_display("你好世界", 4), "你…");
         assert_eq!(truncate_display("short", 10), "short");
+    }
+
+    #[test]
+    fn formats_amounts_titles_and_large_tokens() {
+        assert_eq!(format_amount("63.0269002000000000"), "63.0269");
+        assert_eq!(format_amount("0"), "0");
+        assert_eq!(format_amount("42.50"), "42.5");
+        assert_eq!(format_amount("abc"), "abc");
+        assert_eq!(plain_title("**你好** `世界`\n# 标题"), "你好 世界  标题");
+        assert_eq!(plain_title("   "), "未命名会话");
+        assert_eq!(human_tokens(6_245_071_563), "6.25B");
+        assert_eq!(human_tokens(2_500_000), "2.5M");
+        assert_eq!(human_tokens(999), "999");
     }
 
     #[test]

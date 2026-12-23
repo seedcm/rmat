@@ -15,7 +15,7 @@ use crate::config::{BackendKind, format_clock};
 use crate::model::{Message, MessageStats, Role};
 use crate::strata::StrataLifecycle;
 use crate::theme::Palette;
-use crate::util::{human_tokens, spinner_frame, truncate_display, wrap_line};
+use crate::util::{human_tokens, plain_title, spinner_frame, truncate_display, wrap_line};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let p = app.theme.palette();
@@ -27,7 +27,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    let show_sidebar = app.show_sidebar && area.width >= 108 && area.height >= 24;
+    let show_sidebar = app.show_sidebar && area.width >= 112 && area.height >= 24;
     let sidebar_w: u16 = if show_sidebar { 28 } else { 0 };
     let main_x = area.x + sidebar_w;
     let main_w = area.width.saturating_sub(sidebar_w);
@@ -75,6 +75,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(OverlayKind::Sessions) => overlays::draw_sessions(frame, app, &p),
         Some(OverlayKind::Models) => overlays::draw_models(frame, app, &p),
         Some(OverlayKind::Dsh) => overlays::draw_dsh(frame, app, &p),
+        Some(OverlayKind::Params) => overlays::draw_params(frame, app, &p),
+        Some(OverlayKind::Usage) => overlays::draw_usage(frame, app, &p),
+        Some(OverlayKind::Backends) => overlays::draw_backends(frame, app, &p),
         None => {}
     }
 }
@@ -135,7 +138,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             )));
         }
         lines.push(Line::from(Span::styled(
-            "  A I · T U I   v0.1.0",
+            format!("  A I · T U I   v{}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
         )));
     } else {
@@ -161,8 +164,8 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
     )));
     let used = lines.len();
-    // 底部：1 行空行 + 1 行分隔线 + 3 行快捷键
-    let footer_height = 4usize;
+    // 底部：1 行空行 + 1 行分隔线 + 4 行快捷键
+    let footer_height = 5usize;
     let footer_top = area.y + area.height.saturating_sub(footer_height as u16);
     let avail_sessions =
         (inner.height as usize).saturating_sub(used).saturating_sub(footer_height + 1).max(1);
@@ -178,14 +181,22 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             Span::styled(" Strata", Style::default().fg(p.muted)),
         ]),
         Line::from(vec![
-            key_span("F6", p),
-            Span::styled(" DSH  ", Style::default().fg(p.muted)),
+            key_span("F2", p),
+            Span::styled(" 后端  ", Style::default().fg(p.muted)),
             key_span("F5", p),
             Span::styled(" 模型", Style::default().fg(p.muted)),
         ]),
         Line::from(vec![
+            key_span("F7", p),
+            Span::styled(" 参数  ", Style::default().fg(p.muted)),
+            key_span("F8", p),
+            Span::styled(" 用量", Style::default().fg(p.muted)),
+        ]),
+        Line::from(vec![
+            key_span("F6", p),
+            Span::styled(" DSH ", Style::default().fg(p.muted)),
             key_span("/", p),
-            Span::styled(" 命令  ", Style::default().fg(p.muted)),
+            Span::styled(" 命令 ", Style::default().fg(p.muted)),
             key_span("?", p),
             Span::styled(" 帮助", Style::default().fg(p.muted)),
         ]),
@@ -213,41 +224,45 @@ fn key_span(key: &'static str, p: &Palette) -> Span<'static> {
 }
 
 fn sidebar_session_count(app: &App) -> usize {
-    match app.backend {
-        BackendKind::Strata => app.local_sessions.len() + usize::from(!app.local_session.has_conversation()),
+    match &app.backend {
         BackendKind::Dsh => app.dsh_sessions.len() + usize::from(app.dsh_active_session.is_none()),
+        _ => {
+            let key = app.backend.key();
+            app.local_sessions.iter().filter(|m| m.backend == key).count()
+                + usize::from(!app.local_session.has_conversation())
+        }
     }
 }
 
 fn sidebar_sessions(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    match app.backend {
-        BackendKind::Strata => {
+    match &app.backend {
+        BackendKind::Strata | BackendKind::Provider(_) => {
+            let key = app.backend.key();
             if !app.local_session.has_conversation() {
                 out.push(Line::from(vec![
                     Span::styled("▸ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
                     Span::styled("新会话", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
                 ]));
             }
-            for meta in &app.local_sessions {
-                let active = meta.id == app.local_session.id;
+            let mut shown = 0usize;
+            for meta in app.local_sessions.iter().filter(|m| m.backend == key) {
+                shown += 1;
+                let active = meta.id == app.local_session.id && app.local_session.has_conversation();
                 let marker = if active { "▸ " } else { "  " };
                 let style = if active {
                     Style::default().fg(p.text).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(p.text)
                 };
-                let title = truncate_display(&meta.title, w.saturating_sub(2));
+                let title = truncate_display(&plain_title(&meta.title), w.saturating_sub(2));
                 out.push(Line::from(vec![
                     Span::styled(marker, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
                     Span::styled(title, style),
                 ]));
             }
-            if app.local_sessions.is_empty() && app.local_session.has_conversation() {
-                out.push(Line::from(Span::styled("  暂无已保存会话", Style::default().fg(p.muted))));
-            }
-            if app.local_sessions.is_empty() && !app.local_session.has_conversation() {
-                out.push(Line::from(Span::styled("  还没有本地会话", Style::default().fg(p.muted))));
+            if shown == 0 && !app.local_session.has_conversation() {
+                out.push(Line::from(Span::styled("  还没有历史会话", Style::default().fg(p.muted))));
             }
         }
         BackendKind::Dsh => {
@@ -274,7 +289,8 @@ fn sidebar_sessions(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
                     Style::default().fg(p.text)
                 };
                 let suffix = if s.running { " ◌" } else { "" };
-                let title = truncate_display(&format!("{}{}", s.title, suffix), w.saturating_sub(2));
+                let title =
+                    truncate_display(&format!("{}{}", plain_title(&s.title), suffix), w.saturating_sub(2));
                 out.push(Line::from(vec![
                     Span::styled(marker, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
                     Span::styled(title, style),
@@ -389,6 +405,45 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
             Style::default().fg(border),
         )));
     }
+    // 当前激活的自定义提供方卡片（或提示还有 N 个提供方）
+    if let BackendKind::Provider(id) = &app.backend {
+        out.push(Line::from(""));
+        let border = p.accent2;
+        let provider = app.find_provider(id);
+        let title = provider.map(|p| p.name()).unwrap_or_else(|| format!("提供方 {id}"));
+        let label = format!("╭─ {} ", truncate_display(&title, w.saturating_sub(5)));
+        let fill = w.saturating_sub(UnicodeWidthStr::width(label.as_str()));
+        out.push(Line::from(Span::styled(
+            format!("{label}{}╮", "─".repeat(fill.saturating_sub(1))),
+            Style::default().fg(border),
+        )));
+        let (status, color) = match provider {
+            Some(pr) if pr.reachable => (format!("{} · 可用", pr.config.kind.label()), p.green),
+            Some(pr) => (format!("{} · 不可达", pr.config.kind.label()), p.red),
+            None => ("未找到".to_string(), p.red),
+        };
+        let line1 = vec![
+            Span::raw("│ "),
+            Span::styled(format!("● {status}"), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled("  当前", Style::default().fg(p.muted)),
+        ];
+        out.push(compose_inside(line1, Line::from(Span::styled("│", Style::default().fg(border))), w));
+        let model = truncate_display(&app.active_model_label(), w.saturating_sub(4));
+        let line2 = vec![
+            Span::raw("│ "),
+            Span::styled(model, Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
+        ];
+        out.push(compose_inside(line2, Line::from(Span::styled("│", Style::default().fg(border))), w));
+        out.push(Line::from(Span::styled(
+            format!("╰{}╯", "─".repeat(w.saturating_sub(2))),
+            Style::default().fg(border),
+        )));
+    } else if !app.providers.is_empty() {
+        out.push(Line::from(Span::styled(
+            format!("  另有 {} 个模型提供方 · F2", app.providers.len()),
+            Style::default().fg(p.muted),
+        )));
+    }
     out
 }
 
@@ -464,7 +519,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let inner = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
     let width = inner.width as usize;
 
-    let badge = match app.backend {
+    let badge = match &app.backend {
         BackendKind::Strata => Span::styled(
             " ◆ 本地 Strata ",
             Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD),
@@ -472,9 +527,13 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         BackendKind::Dsh => {
             Span::styled(" ◆ 在线 DSH ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD))
         }
+        BackendKind::Provider(_) => Span::styled(
+            format!(" ◆ {} ", truncate_display(&app.backend_display_name(), 18)),
+            Style::default().fg(p.bg).bg(p.accent2).add_modifier(Modifier::BOLD),
+        ),
     };
     let model = truncate_display(&app.active_model_label(), 34);
-    let title = truncate_display(&app.active_title(), 28);
+    let title = truncate_display(&app.active_title(), 26);
     let left = vec![
         badge,
         Span::styled(format!(" {model}"), Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
@@ -483,16 +542,18 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
     let mut right: Vec<Span<'static>> = Vec::new();
     if app.scroll > 0 {
-        right.push(Span::styled(format!("↥ 上滚 {} 行  ", app.scroll), Style::default().fg(p.accent2)));
+        right.push(Span::styled(format!("↥ 结果 {} 行  ", app.scroll), Style::default().fg(p.accent2)));
     }
-    let generating = app.active_generating();
-    if generating {
+    if app.think_scroll > 0 {
+        right.push(Span::styled(format!("↥ 思考 {} 行  ", app.think_scroll), Style::default().fg(p.purple)));
+    }
+    if app.active_generating() {
         right.push(Span::styled(
             format!("{} 生成中  ", spinner_frame(app.tick)),
             Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         ));
     }
-    match app.backend {
+    match &app.backend {
         BackendKind::Strata => {
             let (status_span, ctx) = match app.strata_lifecycle {
                 StrataLifecycle::Running => (dot("已连接", p.green), app.strata_status.context_length),
@@ -530,6 +591,25 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
                 right.push(Span::styled("  载入中…", Style::default().fg(p.accent)));
             }
         }
+        BackendKind::Provider(id) => match app.find_provider(id) {
+            Some(provider) if provider.reachable => {
+                right.push(dot(&format!("{} · 可用", provider.config.kind.label()), p.green))
+            }
+            Some(provider) => right.push(dot(&format!("{} · 不可达", provider.config.kind.label()), p.red)),
+            None => right.push(dot("提供方未找到", p.red)),
+        },
+    }
+    let totals = app.session_token_totals();
+    if totals.total_tokens > 0 {
+        right.push(Span::styled(
+            format!("  Σ {} tok", human_tokens(totals.total_tokens)),
+            Style::default().fg(p.muted),
+        ));
+        if let Some(rate) = totals.cache_hit_rate()
+            && totals.cache_read_tokens > 0
+        {
+            right.push(Span::styled(format!(" · 缓存 {:.0}%", rate * 100.0), Style::default().fg(p.muted)));
+        }
     }
     let line = fit_line(left, right, width);
     frame.render_widget(Paragraph::new(line), inner);
@@ -537,12 +617,21 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
 // ───────────────────────────── 对话区 ─────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptMode {
+    /// 窄屏单栏：执行过程、结果与思考过程合并显示。
+    Combined,
+    /// 左栏：只显示执行过程与结果。
+    ProcessOnly,
+    /// 右栏：只显示思考过程。
+    ThinkingOnly,
+}
+
 fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
     if area.width < 6 || area.height == 0 {
         return;
     }
     let inner = Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), area.height);
-    let width = inner.width as usize;
     let messages: Vec<Message> = app.active_messages().to_vec();
 
     if messages.is_empty() && app.backend == BackendKind::Dsh && app.dsh_loading_session {
@@ -558,7 +647,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
         return;
     }
 
-    let mut lines = build_transcript(&messages, width, app, p);
+    // 聊天窗口左右分栏：左侧只显示执行过程和结果，右侧显示思考过程。
+    if inner.width >= 78 {
+        draw_split_transcript(frame, inner, &messages, app, p);
+        return;
+    }
+
+    // 窄终端退化：单栏合并显示，保证内容仍可读。
+    let mut lines = build_transcript(&messages, inner.width as usize, app, p, TranscriptMode::Combined);
     while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
         lines.pop();
     }
@@ -573,19 +669,186 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
     frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), inner);
 }
 
-fn build_transcript(messages: &[Message], width: usize, app: &App, p: &Palette) -> Vec<Line<'static>> {
+fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], app: &mut App, p: &Palette) {
+    let total_w = area.width;
+    let left_w = ((((total_w as u32) * 60) / 100).max(46).min(total_w.saturating_sub(30) as u32)) as u16;
+    let right_w = total_w.saturating_sub(left_w);
+    let left_rect = Rect::new(area.x, area.y, left_w, area.height);
+    let right_rect = Rect::new(area.x + left_w, area.y, right_w, area.height);
+    let left_inner_w = left_w.saturating_sub(2).max(8) as usize;
+    let right_inner_w = right_w.saturating_sub(2).max(8) as usize;
+
+    let left_lines = build_transcript(messages, left_inner_w, app, p, TranscriptMode::ProcessOnly);
+    let right_lines = build_transcript(messages, right_inner_w, app, p, TranscriptMode::ThinkingOnly);
+    let show_reasoning = app.show_reasoning;
+
+    let mut left_scroll = app.scroll;
+    render_scroll_pane(
+        frame,
+        left_rect,
+        " 执行过程与结果 ",
+        p.accent,
+        left_lines,
+        &mut left_scroll,
+        "暂无执行过程或结果",
+        p,
+    );
+    app.scroll = left_scroll;
+
+    let mut right_scroll = app.think_scroll;
+    let placeholder = if show_reasoning {
+        "暂无思考过程（模型未返回思考内容）"
+    } else {
+        "思考过程窗格已隐藏（Ctrl+O 显示）"
+    };
+    let mut right_lines = right_lines;
+    if !show_reasoning {
+        right_lines.clear();
+    }
+    render_scroll_pane(
+        frame,
+        right_rect,
+        if show_reasoning { " 思考过程 " } else { " 思考过程（已隐藏） " },
+        if show_reasoning { p.purple } else { p.border },
+        right_lines,
+        &mut right_scroll,
+        placeholder,
+        p,
+    );
+    app.think_scroll = right_scroll;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scroll_pane(
+    frame: &mut Frame,
+    rect: Rect,
+    title: &str,
+    border: Color,
+    mut lines: Vec<Line<'static>>,
+    scroll: &mut usize,
+    placeholder: &str,
+    p: &Palette,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(p.bg).fg(p.text))
+        .title(Span::styled(
+            title.to_string(),
+            Style::default().fg(border).bg(p.bg).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        let line = Line::from(Span::styled(
+            truncate_display(placeholder, inner.width.saturating_sub(2) as usize),
+            Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC),
+        ));
+        let y = inner.y + (inner.height / 3).min(inner.height.saturating_sub(1));
+        frame
+            .render_widget(Paragraph::new(line), Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1));
+        return;
+    }
+    let h = inner.height as usize;
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(h);
+    if *scroll > max_scroll {
+        *scroll = max_scroll;
+    }
+    let top = max_scroll.saturating_sub(*scroll);
+    let window: Vec<Line<'static>> = lines.into_iter().skip(top).take(h).collect();
+    frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), inner);
+}
+
+fn build_transcript(
+    messages: &[Message],
+    width: usize,
+    app: &App,
+    p: &Palette,
+    mode: TranscriptMode,
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    for (idx, msg) in messages.iter().enumerate() {
-        if idx > 0 {
+    let mut first = true;
+    for msg in messages {
+        let has_reasoning = msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
+        let visible = match mode {
+            TranscriptMode::Combined => match msg.role {
+                Role::User | Role::System => !msg.content.trim().is_empty(),
+                Role::Assistant => msg.has_visible_content() || msg.pending,
+            },
+            TranscriptMode::ProcessOnly => match msg.role {
+                Role::User | Role::System => !msg.content.trim().is_empty(),
+                Role::Assistant => {
+                    !msg.content.trim().is_empty()
+                        || !msg.tool_calls.is_empty()
+                        || msg.error.is_some()
+                        || msg.pending
+                }
+            },
+            TranscriptMode::ThinkingOnly => {
+                msg.role == Role::Assistant && has_reasoning && app.show_reasoning
+            }
+        };
+        if !visible {
+            continue;
+        }
+        if !first {
             out.push(Line::from(""));
         }
-        match msg.role {
-            Role::User => build_user_message(&mut out, msg, width, p),
-            Role::Assistant => build_assistant_message(&mut out, msg, width, app, p),
-            Role::System => build_system_message(&mut out, msg, width, p),
+        first = false;
+        match mode {
+            TranscriptMode::ThinkingOnly => build_thinking_message(&mut out, msg, width, app, p),
+            TranscriptMode::ProcessOnly => match msg.role {
+                Role::User => build_user_message(&mut out, msg, width, p),
+                Role::Assistant => build_assistant_message(&mut out, msg, width, app, p, false),
+                Role::System => build_system_message(&mut out, msg, width, p),
+            },
+            TranscriptMode::Combined => match msg.role {
+                Role::User => build_user_message(&mut out, msg, width, p),
+                Role::Assistant => build_assistant_message(&mut out, msg, width, app, p, true),
+                Role::System => build_system_message(&mut out, msg, width, p),
+            },
         }
     }
     out
+}
+
+fn build_thinking_message(out: &mut Vec<Line<'static>>, msg: &Message, width: usize, app: &App, p: &Palette) {
+    let Some(reasoning) = msg.reasoning.as_deref().filter(|r| !r.trim().is_empty()) else { return };
+    let badge = Span::styled(" ⋯ 思考 ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD));
+    let mut head: Vec<Span<'static>> = vec![badge];
+    if let Some(model) = &msg.model
+        && !model.trim().is_empty()
+    {
+        head.push(Span::styled(format!("  {}", truncate_display(model, 30)), Style::default().fg(p.muted)));
+    }
+    head.push(Span::styled(format!("  {}", format_clock(msg.created_at)), Style::default().fg(p.muted)));
+    if msg.pending {
+        head.push(Span::styled(
+            format!("  {} 思考中…", spinner_frame(app.tick)),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
+    out.push(Line::from(head));
+    let style = Style::default().fg(p.text).bg(p.bg).add_modifier(Modifier::ITALIC);
+    let prefix_style = Style::default().fg(p.purple).bg(p.bg);
+    let content_w = width.saturating_sub(2).max(8);
+    for raw in reasoning.split('\n') {
+        if raw.trim().is_empty() {
+            out.push(Line::from(Span::styled("│ ", prefix_style)));
+            continue;
+        }
+        for part in wrap_line(raw, content_w) {
+            out.push(Line::from(vec![Span::styled("│ ", prefix_style), Span::styled(part, style)]));
+        }
+    }
 }
 
 fn build_user_message(out: &mut Vec<Line<'static>>, msg: &Message, width: usize, p: &Palette) {
@@ -612,6 +875,7 @@ fn build_assistant_message(
     width: usize,
     app: &App,
     p: &Palette,
+    include_reasoning: bool,
 ) {
     let badge = Span::styled(" ✦ MT ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD));
     let mut head: Vec<Span<'static>> = vec![badge];
@@ -633,26 +897,34 @@ fn build_assistant_message(
     }
     out.push(Line::from(head));
 
-    // 思考过程
-    if app.show_reasoning {
-        if let Some(reasoning) = &msg.reasoning
-            && !reasoning.trim().is_empty()
-        {
-            out.push(Line::from(Span::styled(
-                "  ⋯ 思考过程",
-                Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
-            )));
-            let style = Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC);
-            let prefix_style = Style::default().fg(p.border).bg(p.bg);
-            let content_w = width.saturating_sub(2).max(8);
-            for raw in reasoning.split('\n') {
-                for part in wrap_line(raw, content_w) {
-                    out.push(Line::from(vec![Span::styled("│ ", prefix_style), Span::styled(part, style)]));
+    // 思考过程：仅在单栏合并模式下与结果放在一起；左右分栏时显示在右侧窗格。
+    if include_reasoning {
+        if app.show_reasoning {
+            if let Some(reasoning) = &msg.reasoning
+                && !reasoning.trim().is_empty()
+            {
+                out.push(Line::from(Span::styled(
+                    "  ⋯ 思考过程",
+                    Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
+                )));
+                let style = Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC);
+                let prefix_style = Style::default().fg(p.border).bg(p.bg);
+                let content_w = width.saturating_sub(2).max(8);
+                for raw in reasoning.split('\n') {
+                    for part in wrap_line(raw, content_w) {
+                        out.push(Line::from(vec![
+                            Span::styled("│ ", prefix_style),
+                            Span::styled(part, style),
+                        ]));
+                    }
                 }
             }
+        } else if msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+            out.push(Line::from(Span::styled(
+                "  ⋯ 思考过程已隐藏（Ctrl+O 显示）",
+                Style::default().fg(p.muted),
+            )));
         }
-    } else if msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty()) {
-        out.push(Line::from(Span::styled("  ⋯ 思考过程已折叠（Ctrl+O 显示）", Style::default().fg(p.muted))));
     }
 
     // 工具调用
@@ -678,11 +950,12 @@ fn build_assistant_message(
     if !msg.content.is_empty() {
         push_markdown(out, &msg.content, width, "  ", prefix_style, base, p);
     } else if msg.pending
-        && msg.reasoning.as_deref().unwrap_or("").trim().is_empty()
         && msg.tool_calls.is_empty()
+        && (!include_reasoning || msg.reasoning.as_deref().unwrap_or("").trim().is_empty())
     {
+        let label = if include_reasoning { "正在思考…" } else { "正在执行…" };
         out.push(Line::from(Span::styled(
-            format!("  {} 正在思考…", spinner_frame(app.tick)),
+            format!("  {} {label}", spinner_frame(app.tick)),
             Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
         )));
     }
@@ -702,10 +975,16 @@ fn build_assistant_message(
 
 fn format_stats(stats: &MessageStats) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(t) = stats.completion_tokens {
-        parts.push(format!("{t} tok"));
-    } else if let Some(t) = stats.total_tokens {
-        parts.push(format!("{t} tok"));
+    if let Some(t) = stats.total_tokens {
+        parts.push(format!("{} tok", human_tokens(t)));
+    } else if let Some(t) = stats.completion_tokens {
+        parts.push(format!("{} tok", human_tokens(t)));
+    }
+    if let (Some(cache), Some(prompt)) = (stats.cache_read_tokens, stats.prompt_tokens)
+        && cache > 0
+        && prompt > 0
+    {
+        parts.push(format!("缓存 {:.0}%", cache as f64 / prompt as f64 * 100.0));
     }
     if let Some(tps) = stats.tok_per_sec {
         parts.push(format!("{tps:.1} tok/s"));
@@ -994,19 +1273,80 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     }
     lines.push(Line::from(""));
 
+    // 自定义模型提供方 / 当前提供方
+    if let BackendKind::Provider(id) = &app.backend {
+        let name = app.backend_display_name();
+        let detail = match app.find_provider(id) {
+            Some(provider) => format!(
+                "{} · {} · 当前模型 {}",
+                provider.config.kind.label(),
+                provider.status_line(),
+                app.active_model_label()
+            ),
+            None => "提供方未找到".to_string(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                " 模型提供方 ",
+                Style::default().fg(p.panel).bg(p.accent2).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {name}"), Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("   {}", truncate_display(&detail, width.saturating_sub(4))),
+            Style::default().fg(p.muted),
+        )));
+    } else if !app.providers.is_empty() {
+        let names: Vec<String> =
+            app.providers.iter().map(|p| format!("{}（{}）", p.name(), p.config.kind.label())).collect();
+        let text = format!("   {} 个自定义模型提供方：{}；按 F2 切换", app.providers.len(), names.join("、"));
+        lines.push(Line::from(Span::styled(
+            truncate_display(&format!(" 模型提供方 {text}"), width.saturating_sub(4)),
+            Style::default().fg(p.accent2),
+        )));
+    }
+
+    // 硬件与模型参数
+    let hw_text = if app.hardware_ready {
+        app.hardware.summary()
+    } else {
+        "正在检测本机硬件（GPU / 内存 / CPU）…".to_string()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" 硬件与参数 ", Style::default().fg(p.panel).bg(p.green).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  {}", if app.config.params.auto { "自动调参" } else { "手动参数" }),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  · F7 调整", Style::default().fg(p.muted)),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!("   {}", truncate_display(&hw_text, width.saturating_sub(4))),
+        Style::default().fg(p.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!("   {}", truncate_display(&app.config.params.summary(), width.saturating_sub(4))),
+        Style::default().fg(p.text),
+    )));
+    lines.push(Line::from(""));
+
     lines.push(Line::from(vec![
         Span::styled(" 快速开始 ", Style::default().fg(p.panel).bg(p.accent2).add_modifier(Modifier::BOLD)),
         Span::styled(
-            "  Enter 发送 · Shift+Enter / Ctrl+J 换行 · 输入 / 打开命令菜单",
+            "  Enter 发送 · Ctrl+N 新会话 · Shift+Enter / Ctrl+J 换行 · 输入 / 打开命令菜单",
             Style::default().fg(p.text),
         ),
     ]));
     lines.push(Line::from(Span::styled(
-        "   /login 登录在线 DSH  ·  /strata 本地控制台  ·  /model 选择模型  ·  /sessions 会话列表  ·  ? 查看全部快捷键",
+        "   F2 后端与提供方  ·  F3 历史记录  ·  F4 Strata  ·  F5 模型  ·  F7 参数  ·  F8 用量与余额  ·  ? 全部快捷键",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
-        "   隐私：本地 Strata 模式下，对话与模型推理均只在本机进行；在线 DSH 仅在你主动登录并切换后端后才会连接。",
+        "   左右分栏：左侧显示执行过程与结果，右侧显示思考过程；PgUp/PgDn 滚动左侧，Ctrl+PgUp/PgDn 滚动右侧。",
+        Style::default().fg(p.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        "   隐私：本地 Strata / 本地模型模式下推理只在本机进行；在线 DSH 与在线模型仅在你主动选择后才会连接。",
         Style::default().fg(p.muted),
     )));
 
@@ -1167,7 +1507,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         format!(
             "{} {} · {} ",
             dot_char(app),
-            app.backend.short_label(),
+            app.backend_short_label(),
             truncate_display(&app.active_model_label(), 28)
         ),
         Style::default().fg(p.muted).bg(p.panel_alt),
@@ -1203,7 +1543,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 }
 
 fn dot_char(app: &App) -> &'static str {
-    match app.backend {
+    match &app.backend {
         BackendKind::Strata => {
             if app.strata_status.reachable {
                 "●"
@@ -1213,6 +1553,13 @@ fn dot_char(app: &App) -> &'static str {
         }
         BackendKind::Dsh => {
             if matches!(app.dsh_status, DshConnStatus::Connected) {
+                "●"
+            } else {
+                "○"
+            }
+        }
+        BackendKind::Provider(id) => {
+            if app.find_provider(id).is_some_and(|p| p.reachable) {
                 "●"
             } else {
                 "○"
