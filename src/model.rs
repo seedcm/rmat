@@ -399,6 +399,46 @@ pub fn request_timing(
     })
 }
 
+/// 从服务器重新载入或轮询刷新消息后，按内容/顺序把旧消息上的需求提交时间与总耗时
+/// 映射回新的用户消息，避免服务端事件时间覆盖本地提交时间/已完成耗时。
+pub fn carry_user_request_timing(previous: &[Message], next: &mut [Message]) {
+    let prev_users: Vec<&Message> = previous.iter().filter(|m| m.role == Role::User).collect();
+    if prev_users.is_empty() {
+        return;
+    }
+    let next_users: Vec<usize> =
+        next.iter().enumerate().filter(|(_, m)| m.role == Role::User).map(|(i, _)| i).collect();
+    let mut used = vec![false; prev_users.len()];
+    for (j, idx) in next_users.into_iter().enumerate() {
+        let msg = &mut next[idx];
+        let mut found: Option<usize> = None;
+        if let Some(p) = prev_users.get(j)
+            && p.content == msg.content
+            && !used[j]
+        {
+            found = Some(j);
+        }
+        if found.is_none() {
+            for (k, p) in prev_users.iter().enumerate() {
+                if !used[k] && p.content == msg.content {
+                    found = Some(k);
+                    break;
+                }
+            }
+        }
+        if let Some(k) = found {
+            used[k] = true;
+            let prev = prev_users[k];
+            if prev.created_at > 0 {
+                msg.created_at = prev.created_at;
+            }
+            if msg.total_elapsed_ms.is_none() && prev.total_elapsed_ms.is_some() {
+                msg.total_elapsed_ms = prev.total_elapsed_ms;
+            }
+        }
+    }
+}
+
 /// 根据第一条用户消息生成会话标题。
 pub fn title_for_messages(messages: &[Message]) -> String {
     messages
@@ -944,5 +984,16 @@ mod tests {
         }];
         let msgs4 = vec![u4, a4];
         assert_eq!(request_total_elapsed_ms(&msgs4, 0), Some(800));
+
+        // 服务器重载后保留本地提交时间与总耗时
+        let mut old_user = Message::user("固定需求");
+        old_user.created_at = 500;
+        old_user.total_elapsed_ms = Some(12_345);
+        let old = vec![old_user, Message::assistant("旧回答")];
+        let mut next = vec![Message::user("固定需求"), Message::assistant("新回答")];
+        next[0].created_at = 900;
+        carry_user_request_timing(&old, &mut next);
+        assert_eq!(next[0].created_at, 500);
+        assert_eq!(next[0].total_elapsed_ms, Some(12_345));
     }
 }

@@ -293,6 +293,20 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
+    help_section(&mut lines, "启动恢复、项目目录与文件保存", p);
+    for text in [
+        "• 启动自动恢复：退出/操作变化时把当前后台、本地会话 ID、项目地址与 DSH 会话 ID/项目/标题保存到数据目录 workspace.json；下次启动自动恢复上次的后台、项目与会话，并从本地/项目 .mt/sessions 缓存恢复历史消息（需求、执行结果、思考过程、工具调用摘要/状态/输出与总耗时）。DSH 登录后还会从远端刷新会话内容，同时保留本地提交时间与已完成耗时。",
+        "• 严格项目目录：设置项目地址后自动创建 <项目>/.mt/sessions，该项目的本地会话与 DSH 本地缓存会话都保存在 <项目>/.mt/sessions 下；修改项目地址时旧项目副本会迁移/清理；重命名、清空、默认导出等后续修改都写入当前项目目录。未设置项目地址时使用全局 ~/.local/share/mt/sessions。",
+        "• 文件导出限制：设置项目地址后，默认导出到 <项目>/.mt/exports/；相对路径相对项目根目录解析；绝对路径必须位于项目目录内，越界（含 ../ 与软链接逃逸）会被拒绝并提示；未设置项目地址时保持原有 ~/mt-exports 与自由路径行为。",
+        "• 在线 DSH：新会话项目地址严格作为 cwd 创建；已有 DSH 会话工作目录不可变，因此在运行中禁止修改项目地址，切换项目地址时会先把旧会话缓存保存到旧项目，再准备在新项目地址创建新的 DSH 会话。",
+        "• 工具调用窗格：宽度与思考窗格一致且固定不变；高度按工具条目数量自动调整（每个工具 2 行 + 上下边框，空时显示占位），最大不超过右栏保留思考窗格最小高度后的可用高度，超出时自动滚动到最新工具调用。",
+        "• 系统监控侧栏新增「当前时间 MM-DD HH:MM:SS」实时行，随 tick 每秒更新。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
     help_section(&mut lines, "需求提交时间与总耗时", p);
     for text in [
         "• 每条用户需求头部显示「提交于 MM-DD HH:MM:SS · 总耗时 X」：生成/工具执行期间实时刷新（标注「进行中」），完成后记录并持久化到会话的 total_elapsed_ms 字段（重启/历史会话仍保留）。",
@@ -310,8 +324,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• /project [项目路径]：不带参数打开项目选择器；带路径直接设置当前会话的项目地址（自动去除首尾空白与末尾 /），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中。",
         "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，显示会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；R 刷新；Esc 关闭。",
         "• 历史记录（F3）：每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除筛选显示全部会话与新建入口。",
-        "• 本地 Strata / 自定义提供方：项目地址是本地元数据，用于项目分组、筛选与当前后端新建会话继承；发送消息后随会话保存。",
-        "• 在线 DSH：新会话当前项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话的工作目录由创建时固定，修改项目地址仅更新本地项目标记与缓存；连接后远端 cwd 会自动同步到项目列表。",
+        "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.mt/sessions 与 <项目>/.mt/exports）；切换项目会把会话文件迁移到新项目目录。",
+        "• 在线 DSH：新会话项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话工作目录固定，切换项目地址会保留旧项目缓存并重置活动会话，下一次发送在新项目创建 DSH 会话；连接后远端 cwd 会自动同步到项目列表。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -320,7 +334,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "系统监控侧栏", p);
     for text in [
-        "• 侧栏 Logo 下方实时显示 CPU（总使用率、线程数与温度）、GPU（利用率与温度）、显存、内存、磁盘使用量与硬盘温度，约每秒刷新。",
+        "• 侧栏 Logo 下方实时显示 CPU（总使用率、线程数与温度）、GPU（利用率与温度）、显存、内存、磁盘使用量与硬盘温度，以及当前系统时间（MM-DD HH:MM:SS），约每秒刷新。",
         "• GPU 数据来自 nvidia-smi；CPU 温度来自 hwmon（coretemp/k10temp/cpu_thermal 等）或 thermal_zone，硬盘温度来自 NVMe/drivetemp 等 hwmon；无传感器时显示「—」。内存/磁盘来自 /proc/meminfo 与 statvfs。",
     ] {
         for line in wrap_line(text, width) {

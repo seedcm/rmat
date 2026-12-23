@@ -96,7 +96,16 @@ impl App {
             return;
         }
         let now = now_millis();
-        let default = export::default_export_path(&self.active_title(), now);
+        let project = self.current_project_path();
+        let project_opt = (!project.is_empty()).then_some(project.as_str());
+        let default = match export::resolve_export_path_in_project("", &self.active_title(), now, project_opt)
+        {
+            Ok(path) => path.to_string_lossy().to_string(),
+            Err(e) => {
+                self.toast(ToastLevel::Error, e);
+                return;
+            }
+        };
         let mut path = InputEditor::new(Vec::new());
         path.set_text(default);
         self.save_state = Some(SaveState { path, focus: 0, include_reasoning: true, include_tools: true });
@@ -141,7 +150,15 @@ impl App {
         let model = self.active_model_label();
         let session_id = self.active_session_label();
         let now = now_millis();
-        let path = export::resolve_export_path(&raw_path, &title, now);
+        let project = self.current_project_path();
+        let project_opt = (!project.is_empty()).then_some(project.as_str());
+        let path = match export::resolve_export_path_in_project(&raw_path, &title, now, project_opt) {
+            Ok(path) => path,
+            Err(e) => {
+                self.toast(ToastLevel::Error, e);
+                return;
+            }
+        };
         let path_for_task = path.clone();
         let tx = self.tx.clone();
         match self.backend.clone() {

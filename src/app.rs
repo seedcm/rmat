@@ -7,6 +7,7 @@ mod keys;
 pub(crate) mod perm;
 mod project;
 mod queue;
+mod restore;
 mod session_ops;
 mod thinking;
 
@@ -706,12 +707,6 @@ impl App {
             .unwrap_or_else(|_| Client::new());
 
         let theme = ThemeKind::parse(&config.ui.theme);
-        let pending_initial_provider = config.general.default_backend.provider_id().map(ToString::to_string);
-        let backend = if pending_initial_provider.is_some() {
-            BackendKind::Strata
-        } else {
-            config.general.default_backend.clone()
-        };
 
         let account_res = load_account(&paths.credentials_file());
         let mut toast = None;
@@ -727,23 +722,13 @@ impl App {
         let login_form = LoginForm::build(dsh_account.as_ref(), &config.dsh.url);
 
         let store = SessionStore::new(paths.sessions_dir());
+        let restore = restore::build_restore_plan(&paths, &config, &store);
         let local_sessions = store.list();
-        let restored = store.most_recent_for_backend("strata");
-        let had_restore = restored.is_some();
-        let mut local_session = restored.unwrap_or_else(|| Session::new("strata", ""));
-
-        let mut selected_local_model = None;
-        let mut local_model_override = false;
-        if !config.strata.model.trim().is_empty() {
-            selected_local_model = Some(config.strata.model.trim().to_string());
-            local_model_override = true;
-        } else if had_restore && !local_session.model.trim().is_empty() {
-            selected_local_model = Some(local_session.model.trim().to_string());
-            local_model_override = true;
-        }
-        if local_session.messages.is_empty() && local_session.model.trim().is_empty() {
-            local_session.model = selected_local_model.clone().unwrap_or_default();
-        }
+        let local_session = restore.local_session;
+        let backend = restore.backend;
+        let pending_initial_provider = restore.pending_initial_provider;
+        let selected_local_model = restore.selected_local_model;
+        let local_model_override = restore.local_model_override;
 
         let history = load_history(&paths.history_file());
         let editor = InputEditor::new(history);
@@ -755,11 +740,10 @@ impl App {
         let dsh_selected_model = DshModelSelection::parse_config(&config.dsh.model);
         let show_sidebar = config.ui.show_sidebar;
         let show_reasoning = config.ui.show_reasoning;
-        let initial_dsh_project = if !config.permissions.workspace.trim().is_empty() {
-            config.permissions.workspace.trim().to_string()
-        } else {
-            config.dsh.default_cwd.trim().to_string()
-        };
+        let initial_dsh_project = restore.dsh_project_path;
+        let restored_dsh_active = restore.dsh_active_session;
+        let restored_dsh_title = restore.dsh_title;
+        let restored_dsh_messages = restore.dsh_messages;
 
         Self {
             http,
@@ -811,9 +795,9 @@ impl App {
             dsh_client: None,
             dsh_sessions: Vec::new(),
             dsh_catalog: None,
-            dsh_active_session: None,
-            dsh_title: None,
-            dsh_messages: Vec::new(),
+            dsh_active_session: restored_dsh_active,
+            dsh_title: restored_dsh_title,
+            dsh_messages: restored_dsh_messages,
             dsh_selected_model,
             dsh_run_state: DshRunState::default(),
             dsh_polling: false,
@@ -912,6 +896,20 @@ impl App {
         if let Some(task) = self.local_task.take() {
             task.abort();
         }
+        if let Some(submitted) = self.active_request_submitted_at.take() {
+            match &self.backend {
+                BackendKind::Dsh => {
+                    let _ = record_request_elapsed(&mut self.dsh_messages, Some(submitted), now_millis());
+                }
+                BackendKind::Strata | BackendKind::Provider(_) => {
+                    let _ = record_request_elapsed(
+                        &mut self.local_session.messages,
+                        Some(submitted),
+                        now_millis(),
+                    );
+                }
+            }
+        }
         if let Some(task) = self.dsh_task.take() {
             task.abort();
         }
@@ -935,7 +933,11 @@ impl App {
             self.local_session.touch();
             let _ = self.store.save(&self.local_session);
         }
+        if self.dsh_active_session.is_some() && !self.dsh_messages.is_empty() {
+            self.save_dsh_cache();
+        }
         let _ = save_history(&self.paths.history_file(), &self.editor.history);
+        self.save_workspace_state();
     }
 
     pub fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
@@ -1205,6 +1207,7 @@ impl App {
             self.toast(ToastLevel::Error, format!("保存会话失败：{e}"));
         }
         self.refresh_local_sessions();
+        self.save_workspace_state();
     }
 
     pub(crate) fn persist_config(&mut self) {
@@ -1250,6 +1253,7 @@ impl App {
             self.toast(ToastLevel::Warn, format!("保存 DSH 历史缓存失败：{e}"));
         }
         self.refresh_local_sessions();
+        self.save_workspace_state();
     }
 
     pub(crate) fn push_history(&mut self, text: &str) {
@@ -1741,6 +1745,7 @@ impl App {
                     self.reset_thinking_view();
                     self.spawn_refresh_dsh_sessions();
                     self.toast(ToastLevel::Info, "已切换到在线 DSH");
+                    self.save_workspace_state();
                     true
                 } else if let Some(account) = self.dsh_account.clone() {
                     self.backend = BackendKind::Dsh;
@@ -1749,6 +1754,7 @@ impl App {
                     self.reset_thinking_view();
                     self.toast(ToastLevel::Info, "正在连接在线 DSH…");
                     self.spawn_dsh_connect(account, false);
+                    self.save_workspace_state();
                     true
                 } else {
                     self.open_login();
@@ -1784,6 +1790,10 @@ impl App {
                     if self.local_session.model.trim().is_empty() {
                         self.local_session.model = self.default_model_for_backend(&kind);
                     }
+                    if matches!(kind, BackendKind::Provider(_)) {
+                        let model = self.local_session.model.clone();
+                        self.apply_session_model(&kind, &model);
+                    }
                 } else {
                     let latest = self.store.most_recent_for_backend(&kind.key());
                     match latest {
@@ -1805,6 +1815,7 @@ impl App {
                 self.overlay = None;
                 self.refresh_local_sessions();
                 self.toast(ToastLevel::Info, format!("已切换到{}", self.backend_display_name()));
+                self.save_workspace_state();
                 true
             }
         }
@@ -1973,6 +1984,7 @@ impl App {
         self.think_scroll = 0;
         self.reset_thinking_view();
         self.refresh_local_sessions();
+        self.save_workspace_state();
         true
     }
 
@@ -1993,6 +2005,7 @@ impl App {
         self.think_scroll = 0;
         self.reset_thinking_view();
         self.refresh_local_sessions();
+        self.save_workspace_state();
         self.toast(ToastLevel::Success, "已清空当前会话");
     }
 
@@ -2021,6 +2034,7 @@ impl App {
                 self.reset_thinking_view();
                 self.overlay = None;
                 self.refresh_local_sessions();
+                self.save_workspace_state();
                 self.toast(
                     ToastLevel::Info,
                     format!("已载入历史会话：{}", truncate_display(&self.local_session.title, 32)),
@@ -2201,6 +2215,7 @@ impl App {
         if self.backend == BackendKind::Dsh {
             let _ = self.switch_backend_internal(BackendKind::Strata);
         }
+        self.save_workspace_state();
         self.toast(ToastLevel::Success, "已退出在线 DSH，并清除本机保存的凭据");
     }
 
@@ -2229,6 +2244,7 @@ impl App {
         self.dsh_project_path = if !cached_project.trim().is_empty() { cached_project } else { remote_cwd };
         self.dsh_title = title.clone();
         self.dsh_loading_session = true;
+        self.save_workspace_state();
         self.dsh_messages = vec![Message::system("正在载入 DSH 会话…")];
         self.dsh_run_state = DshRunState::default();
         self.scroll = 0;
@@ -2432,6 +2448,7 @@ impl App {
         self.scroll = 0;
         self.think_scroll = 0;
         self.reset_thinking_view();
+        self.save_workspace_state();
         true
     }
 
@@ -2738,6 +2755,7 @@ impl App {
                     self.reset_thinking_view();
                     self.focus_first_thinking_on_open();
                     self.overlay = None;
+                    self.save_workspace_state();
                     self.toast(ToastLevel::Info, "已打开本地缓存的 DSH 会话（离线只读；登录后可继续）");
                 }
             }
@@ -3681,13 +3699,18 @@ mod tests {
     #[test]
     fn project_path_settings_group_and_filter_sessions() {
         let (mut app, root) = test_app();
-        // 当前会话设置项目地址（带尾部斜杠会被规整）并保存
+        let proj_a = root.join("projA").to_string_lossy().to_string();
+        let proj_b = root.join("projB").to_string_lossy().to_string();
+        // 当前会话设置项目地址（带尾部斜杠会被规整）并保存到项目目录
         app.local_session.messages.push(Message::user("项目 A 的问题"));
         app.local_session.messages.push(Message::assistant("项目 A 的回答"));
-        app.execute_command("project", "/home/user/projA/");
-        assert_eq!(app.current_project_path(), "/home/user/projA");
+        app.execute_command("project", &format!("{proj_a}/"));
+        assert_eq!(app.current_project_path(), proj_a);
         let loaded = app.store.load(&app.local_session.id).unwrap().unwrap();
-        assert_eq!(loaded.project_path, "/home/user/projA");
+        assert_eq!(loaded.project_path, proj_a);
+        let session_id = app.local_session.id.clone();
+        let file_a = root.join("projA").join(".mt").join("sessions").join(format!("{session_id}.json"));
+        assert!(file_a.exists(), "项目 A 会话应保存到项目目录 .mt/sessions");
 
         // 新建同后端会话继承项目地址；再改为项目 B
         app.local_generating = true;
@@ -3695,43 +3718,53 @@ mod tests {
         app.local_generating = false;
         app.queue.clear();
         app.new_local_session();
-        assert_eq!(app.local_session.project_path, "/home/user/projA");
+        assert_eq!(app.local_session.project_path, proj_a);
         app.local_session.messages.push(Message::user("项目 B 的问题"));
         app.local_session.messages.push(Message::assistant("项目 B 的回答"));
-        app.execute_command("project", "/home/user/projB");
-        assert_eq!(app.current_project_path(), "/home/user/projB");
+        app.execute_command("project", &proj_b);
+        assert_eq!(app.current_project_path(), proj_b);
         let saved_b = app.store.load(&app.local_session.id).unwrap().unwrap();
-        assert_eq!(saved_b.project_path, "/home/user/projB");
+        assert_eq!(saved_b.project_path, proj_b);
+        let file_b =
+            root.join("projB").join(".mt").join("sessions").join(format!("{}.json", app.local_session.id));
+        assert!(file_b.exists(), "项目 B 会话应保存到项目 B 目录 .mt/sessions");
+        assert!(
+            !root
+                .join("projA")
+                .join(".mt")
+                .join("sessions")
+                .join(format!("{}.json", app.local_session.id))
+                .exists()
+        );
 
         // 缓存一个同属项目 B 的 DSH 会话
         let mut dsh_msgs = vec![Message::user("远程问题")];
         dsh_msgs.push(Message::assistant("远程回答"));
-        let dsh =
-            Session::dsh_cache("session-proj-b", "远程项目 B", "demo/m", "/home/user/projB", dsh_msgs, None);
+        let dsh = Session::dsh_cache("session-proj-b", "远程项目 B", "demo/m", &proj_b, dsh_msgs, None);
         app.store.save(&dsh).unwrap();
+        assert!(root.join("projB").join(".mt").join("sessions").join("session-proj-b.json").exists());
         app.refresh_local_sessions();
         app.rebuild_history_entries();
 
         assert_eq!(app.project_entries.len(), 3);
         assert!(app.project_entries[0].all);
         assert_eq!(app.project_entries[0].count, 3);
-        let a = app.project_entries.iter().find(|e| !e.all && e.path == "/home/user/projA").unwrap();
+        let a = app.project_entries.iter().find(|e| !e.all && e.path == proj_a).unwrap();
         assert_eq!(a.count, 1);
         assert!(!a.current);
-        let b = app.project_entries.iter().find(|e| !e.all && e.path == "/home/user/projB").unwrap();
+        let b = app.project_entries.iter().find(|e| !e.all && e.path == proj_b).unwrap();
         assert_eq!(b.count, 2);
         assert!(b.current);
 
         // 项目选择器 → 按项目筛选历史（排除新建行）
         app.open_project_overlay();
         assert_eq!(app.overlay, Some(OverlayKind::Projects));
-        app.projects_selected =
-            app.project_entries.iter().position(|e| !e.all && e.path == "/home/user/projA").unwrap();
+        app.projects_selected = app.project_entries.iter().position(|e| !e.all && e.path == proj_a).unwrap();
         app.open_selected_project_sessions();
         assert_eq!(app.overlay, Some(OverlayKind::Sessions));
-        assert_eq!(app.history_project_filter.as_deref(), Some("/home/user/projA"));
+        assert_eq!(app.history_project_filter.as_deref(), Some(proj_a.as_str()));
         assert_eq!(app.history_entries.len(), 1);
-        assert_eq!(app.history_entries[0].project_path, "/home/user/projA");
+        assert_eq!(app.history_entries[0].project_path, proj_a);
 
         // F3 普通打开会清除项目筛选
         app.open_history_overlay();
@@ -3741,23 +3774,30 @@ mod tests {
 
         // 在项目选择器中按 S 将项目设为当前会话项目
         app.open_project_overlay();
-        app.projects_selected =
-            app.project_entries.iter().position(|e| !e.all && e.path == "/home/user/projB").unwrap();
+        app.projects_selected = app.project_entries.iter().position(|e| !e.all && e.path == proj_b).unwrap();
         app.apply_selected_project_as_current();
-        assert_eq!(app.current_project_path(), "/home/user/projB");
+        assert_eq!(app.current_project_path(), proj_b);
 
-        // DSH 项目地址写入本地缓存
+        // DSH 项目地址：保存到项目目录；切换项目时旧会话缓存保留在旧项目并重置活动会话
         let (mut dsh_app, root2) = test_app();
+        let remote_old = root2.join("remote-old").to_string_lossy().to_string();
+        let remote_new = root2.join("remote-new").to_string_lossy().to_string();
         dsh_app.backend = BackendKind::Dsh;
         dsh_app.dsh_active_session = Some("sid-p".into());
         dsh_app.dsh_messages.push(Message::user("你好"));
-        dsh_app.dsh_project_path = "/remote/old".into();
+        dsh_app.dsh_project_path = remote_old.clone();
         dsh_app.save_dsh_cache();
         let cached = dsh_app.store.load("sid-p").unwrap().unwrap();
-        assert_eq!(cached.project_path, "/remote/old");
-        dsh_app.execute_command("project", "/remote/new");
+        assert_eq!(cached.project_path, remote_old);
+        assert!(root2.join("remote-old").join(".mt").join("sessions").join("sid-p.json").exists());
+        dsh_app.execute_command("project", &remote_new);
+        assert_eq!(dsh_app.current_project_path(), remote_new);
+        assert!(dsh_app.dsh_active_session.is_none(), "切换 DSH 项目后应重置活动会话到新项目");
+        assert!(dsh_app.dsh_messages.is_empty());
+        assert!(root2.join("remote-new").join(".mt").join("sessions").exists());
         let cached = dsh_app.store.load("sid-p").unwrap().unwrap();
-        assert_eq!(cached.project_path, "/remote/new");
+        assert_eq!(cached.project_path, remote_old, "旧会话缓存保留在旧项目目录");
+        assert!(!root2.join("remote-new").join(".mt").join("sessions").join("sid-p.json").exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
     }
@@ -3838,6 +3878,87 @@ mod tests {
         assert_eq!(user.created_at, submitted);
         assert!(user.total_elapsed_ms.unwrap() >= 4_900);
         assert!(app.active_request_submitted_at.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_state_restores_backend_project_and_conversation() {
+        let root = std::env::temp_dir().join(format!("mt-restore-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let proj = root.join("restore-proj");
+        let proj_str = proj.to_string_lossy().to_string();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths.clone(), Config::default(), tx);
+        app.execute_command("project", &proj_str);
+        let mut user = Message::user("恢复需求");
+        user.total_elapsed_ms = Some(1234);
+        let mut assistant = Message::assistant("恢复结果");
+        assistant.reasoning = Some("恢复的思考过程".into());
+        assistant.tool_calls = vec![ToolCallInfo {
+            name: "bash".into(),
+            summary: "echo ok".into(),
+            status: Some(ToolCallStatus::Completed),
+            output: Some("ok".into()),
+            ..Default::default()
+        }];
+        app.local_session.messages.push(user);
+        app.local_session.messages.push(assistant);
+        app.local_session.title = "恢复测试会话".into();
+        app.save_local_session();
+        let session_id = app.local_session.id.clone();
+        app.shutdown();
+
+        // 新进程启动：恢复后台、项目地址、会话、思考与工具调用内容
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let restored = App::new(paths.clone(), Config::default(), tx2);
+        assert_eq!(restored.backend, BackendKind::Strata);
+        assert_eq!(restored.local_session.id, session_id);
+        assert_eq!(restored.local_session.title, "恢复测试会话");
+        assert_eq!(restored.current_project_path(), proj_str);
+        assert_eq!(restored.local_session.messages.len(), 2);
+        assert_eq!(restored.local_session.messages[1].reasoning.as_deref(), Some("恢复的思考过程"));
+        assert_eq!(restored.local_session.messages[1].tool_calls.len(), 1);
+        assert_eq!(restored.local_session.messages[1].tool_calls[0].name, "bash");
+        assert_eq!(restored.local_session.messages[0].total_elapsed_ms, Some(1234));
+        assert!(restored.local_sessions.iter().any(|s| s.id == session_id && s.project_path == proj_str));
+
+        // DSH 会话与项目恢复
+        let proj_dsh = root.join("restore-dsh-proj");
+        let proj_dsh_str = proj_dsh.to_string_lossy().to_string();
+        let (tx3, _rx3) = tokio::sync::mpsc::unbounded_channel();
+        let mut dsh_app = App::new(paths.clone(), Config::default(), tx3);
+        let mut dsh_user = Message::user("DSH 恢复需求");
+        dsh_user.total_elapsed_ms = Some(4321);
+        let mut dsh_assistant = Message::assistant("DSH 恢复结果");
+        dsh_assistant.reasoning = Some("DSH 思考".into());
+        let cache = Session::dsh_cache(
+            "sid-restore",
+            "DSH 恢复会话",
+            "demo/m",
+            &proj_dsh_str,
+            vec![dsh_user, dsh_assistant],
+            None,
+        );
+        dsh_app.store.save(&cache).unwrap();
+        dsh_app.backend = BackendKind::Dsh;
+        dsh_app.dsh_active_session = Some("sid-restore".into());
+        dsh_app.dsh_title = Some("DSH 恢复会话".into());
+        dsh_app.dsh_project_path = proj_dsh_str.clone();
+        dsh_app.dsh_messages = cache.messages.clone();
+        dsh_app.save_dsh_cache();
+        dsh_app.shutdown();
+
+        let (tx4, _rx4) = tokio::sync::mpsc::unbounded_channel();
+        let restored_dsh = App::new(paths.clone(), Config::default(), tx4);
+        assert_eq!(restored_dsh.backend, BackendKind::Dsh);
+        assert_eq!(restored_dsh.dsh_active_session.as_deref(), Some("sid-restore"));
+        assert_eq!(restored_dsh.current_project_path(), proj_dsh_str);
+        assert_eq!(restored_dsh.dsh_title.as_deref(), Some("DSH 恢复会话"));
+        assert_eq!(restored_dsh.dsh_messages.len(), 2);
+        assert_eq!(restored_dsh.dsh_messages[1].reasoning.as_deref(), Some("DSH 思考"));
+        assert_eq!(restored_dsh.dsh_messages[0].total_elapsed_ms, Some(4321));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

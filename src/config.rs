@@ -547,6 +547,11 @@ impl Paths {
         self.data_dir.join("input_history.json")
     }
 
+    /// 上次退出前的后台/会话/项目状态，用于启动时自动恢复。
+    pub fn workspace_file(&self) -> PathBuf {
+        self.data_dir.join("workspace.json")
+    }
+
     pub fn ensure(&self) -> Result<()> {
         fs::create_dir_all(&self.config_dir)
             .with_context(|| format!("创建配置目录失败：{}", self.config_dir.display()))?;
@@ -554,6 +559,56 @@ impl Paths {
             .with_context(|| format!("创建数据目录失败：{}", self.sessions_dir().display()))?;
         Ok(())
     }
+}
+
+/// 把用户设置的项目地址解析为本地绝对路径（支持 ~ 与相对当前目录）。
+pub fn resolve_project_path(project_path: &str) -> Option<PathBuf> {
+    let trimmed = project_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let home = || std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let expanded = if trimmed == "~" {
+        home()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home().join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else {
+        Some(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(expanded))
+    }
+}
+
+/// MT 上次退出/操作时的后台、会话与项目状态（启动时自动恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkspaceState {
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub local_session_id: String,
+    #[serde(default)]
+    pub local_project_path: String,
+    #[serde(default)]
+    pub dsh_session_id: String,
+    #[serde(default)]
+    pub dsh_project_path: String,
+    #[serde(default)]
+    pub dsh_title: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+pub fn load_workspace_state(path: &Path) -> Option<WorkspaceState> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<WorkspaceState>(&text).ok()
+}
+
+pub fn save_workspace_state(path: &Path, state: &WorkspaceState) -> Result<()> {
+    let text = serde_json::to_string_pretty(state)?;
+    write_private_atomic(path, text.as_bytes(), 0o600)
 }
 
 /// 在线 DSH 登录凭据。手动实现 Debug，避免把密码/令牌写入日志或 panic 输出。

@@ -1,12 +1,13 @@
 //! 历史会话持久化（本地 Strata、自定义模型提供方，以及在线 DSH 的本地缓存）与输入历史。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{now_millis, write_private_atomic};
+use crate::config::{now_millis, resolve_project_path, write_private_atomic};
 use crate::model::{Message, Role, title_for_messages};
 use crate::util::collapse_ws;
 
@@ -131,12 +132,20 @@ pub struct SessionMeta {
 
 #[derive(Debug, Clone)]
 pub struct SessionStore {
+    /// 全局会话目录：未设置项目地址的会话保存在这里。
     dir: PathBuf,
+    /// 已登记的项目根目录列表（实际会话保存在 <project>/.mt/sessions）。
+    registry_file: PathBuf,
 }
 
 impl SessionStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        let dir = dir.into();
+        let registry_file = dir
+            .parent()
+            .map(|parent| parent.join("projects.json"))
+            .unwrap_or_else(|| dir.join("projects.json"));
+        Self { dir, registry_file }
     }
 
     pub fn dir(&self) -> &Path {
@@ -149,13 +158,84 @@ impl SessionStore {
             && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     }
 
-    fn path_for(&self, id: &str) -> Option<PathBuf> {
-        Self::valid_id(id).then(|| self.dir.join(format!("{id}.json")))
+    fn path_in(dir: &Path, id: &str) -> Option<PathBuf> {
+        Self::valid_id(id).then(|| dir.join(format!("{id}.json")))
     }
 
-    pub fn load(&self, id: &str) -> Result<Option<Session>> {
-        let Some(path) = self.path_for(id) else { return Ok(None) };
-        match fs::read_to_string(&path) {
+    fn known_projects(&self) -> Vec<PathBuf> {
+        let Ok(text) = fs::read_to_string(&self.registry_file) else { return Vec::new() };
+        let Ok(raw) = serde_json::from_str::<Vec<String>>(&text) else { return Vec::new() };
+        let mut out: Vec<PathBuf> = Vec::new();
+        for item in raw {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let path = PathBuf::from(trimmed);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn remember_project(&self, root: &Path) {
+        if root.as_os_str().is_empty() {
+            return;
+        }
+        let mut projects = self.known_projects();
+        if projects.iter().any(|p| p == root) {
+            return;
+        }
+        projects.push(root.to_path_buf());
+        let list: Vec<String> = projects.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        if let Ok(text) = serde_json::to_string_pretty(&list) {
+            let _ = write_private_atomic(&self.registry_file, text.as_bytes(), 0o600);
+        }
+    }
+
+    /// 登记项目地址（供后续按项目检索会话；不创建目录）。
+    pub fn register_project(&self, project_path: &str) {
+        if let Some(root) = resolve_project_path(project_path) {
+            self.remember_project(&root);
+        }
+    }
+
+    /// 严格按用户设置的项目地址创建项目目录及其 .mt/sessions。
+    pub fn ensure_project(&self, project_path: &str) -> Result<()> {
+        let Some(root) = resolve_project_path(project_path) else {
+            return Ok(());
+        };
+        let dir = Self::project_sessions_dir(&root);
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("创建项目目录失败：{}（请检查项目地址是否可写）", dir.display()))?;
+        self.remember_project(&root);
+        Ok(())
+    }
+
+    fn project_sessions_dir(root: &Path) -> PathBuf {
+        root.join(".mt").join("sessions")
+    }
+
+    fn target_dir(&self, session: &Session) -> PathBuf {
+        resolve_project_path(&session.project_path)
+            .map(|root| Self::project_sessions_dir(&root))
+            .unwrap_or_else(|| self.dir.clone())
+    }
+
+    fn candidate_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.dir.clone()];
+        for root in self.known_projects() {
+            let dir = Self::project_sessions_dir(&root);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
+    fn read_session_file(path: &Path, id: &str) -> Result<Option<Session>> {
+        match fs::read_to_string(path) {
             Ok(text) => {
                 let mut session: Session = serde_json::from_str(&text)
                     .with_context(|| format!("解析会话失败：{}", path.display()))?;
@@ -169,42 +249,123 @@ impl SessionStore {
         }
     }
 
-    pub fn save(&self, session: &Session) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        let Some(path) = self.path_for(&session.id) else {
-            anyhow::bail!("非法会话 ID：{}", session.id);
-        };
-        let text = serde_json::to_string_pretty(session)?;
-        write_private_atomic(&path, text.as_bytes(), 0o600)
+    pub fn load(&self, id: &str) -> Result<Option<Session>> {
+        if !Self::valid_id(id) {
+            return Ok(None);
+        }
+        let mut best: Option<Session> = None;
+        for dir in self.candidate_dirs() {
+            let Some(path) = Self::path_in(&dir, id) else { continue };
+            if let Some(session) = Self::read_session_file(&path, id)? {
+                let take = best.as_ref().is_none_or(|b| session.updated_at >= b.updated_at);
+                if take {
+                    best = Some(session);
+                }
+            }
+        }
+        Ok(best)
     }
 
-    pub fn delete(&self, id: &str) -> Result<()> {
-        if let Some(path) = self.path_for(id) {
-            match fs::remove_file(path) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(err.into()),
+    /// 从指定项目目录读取会话（用于状态文件中的项目地址提示）。
+    pub fn load_from_project(&self, id: &str, project_path: &str) -> Result<Option<Session>> {
+        let Some(root) = resolve_project_path(project_path) else { return Ok(None) };
+        let dir = Self::project_sessions_dir(&root);
+        let Some(path) = Self::path_in(&dir, id) else { return Ok(None) };
+        let mut session = Self::read_session_file(&path, id)?;
+        if let Some(session) = session.as_mut() {
+            if session.project_path.trim().is_empty() {
+                session.project_path = root.to_string_lossy().to_string();
+            }
+            self.remember_project(&root);
+        }
+        Ok(session)
+    }
+
+    /// 保存会话：设置了项目地址的会话严格保存到 <项目>/.mt/sessions；否则保存到全局目录。
+    pub fn save(&self, session: &Session) -> Result<()> {
+        let target_dir = self.target_dir(session);
+        let Some(path) = Self::path_in(&target_dir, &session.id) else {
+            anyhow::bail!("非法会话 ID：{}", session.id);
+        };
+        fs::create_dir_all(&target_dir).with_context(|| {
+            format!("创建项目会话目录失败：{}（请检查项目地址是否可写）", target_dir.display())
+        })?;
+        let text = serde_json::to_string_pretty(session)?;
+        write_private_atomic(&path, text.as_bytes(), 0o600)?;
+        if let Some(root) = resolve_project_path(&session.project_path) {
+            self.remember_project(&root);
+        }
+        // 项目变更时清理旧位置副本，确保会话只保存在当前项目地址下。
+        for dir in self.candidate_dirs() {
+            if dir == target_dir {
+                continue;
+            }
+            if let Some(old_path) = Self::path_in(&dir, &session.id) {
+                let _ = fs::remove_file(old_path);
             }
         }
         Ok(())
     }
 
-    /// 读出所有包含对话的会话（完整消息），按更新时间倒序。
-    pub fn list_sessions(&self) -> Vec<Session> {
-        let mut out = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.dir) else { return out };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&path) else { continue };
-            let Ok(session) = serde_json::from_str::<Session>(&text) else { continue };
-            if !session.has_conversation() {
-                continue;
-            }
-            out.push(session);
+    pub fn delete(&self, id: &str) -> Result<()> {
+        if !Self::valid_id(id) {
+            return Ok(());
         }
+        for dir in self.candidate_dirs() {
+            if let Some(path) = Self::path_in(&dir, id) {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 读出所有包含对话的会话（全局 + 所有已登记项目目录），按更新时间倒序。
+    pub fn list_sessions(&self) -> Vec<Session> {
+        let mut by_id: HashMap<String, Session> = HashMap::new();
+        for dir in self.candidate_dirs() {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            let project_root = if dir.file_name().and_then(|s| s.to_str()) == Some("sessions")
+                && dir.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some(".mt")
+            {
+                dir.parent().and_then(Path::parent).map(Path::to_path_buf)
+            } else {
+                None
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else { continue };
+                let Ok(mut session) = serde_json::from_str::<Session>(&text) else { continue };
+                if session.id.is_empty() {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        session.id = stem.to_string();
+                    } else {
+                        continue;
+                    }
+                }
+                if session.project_path.trim().is_empty()
+                    && let Some(root) = &project_root
+                {
+                    session.project_path = root.to_string_lossy().to_string();
+                }
+                if !session.has_conversation() {
+                    continue;
+                }
+                match by_id.get(&session.id) {
+                    Some(existing) if existing.updated_at >= session.updated_at => {}
+                    _ => {
+                        by_id.insert(session.id.clone(), session);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<Session> = by_id.into_values().collect();
         out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         out
     }
@@ -271,7 +432,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mt-session-test-{}", uuid::Uuid::new_v4()));
         let store = SessionStore::new(root.join("sessions"));
         let mut s = Session::new("strata", "qwen4");
-        s.project_path = "/tmp/demo-project".to_string();
+        let project = root.join("demo-project");
+        s.project_path = project.to_string_lossy().to_string();
         assert!(!s.has_conversation());
         s.messages.push(Message::user("帮我看看 Rust 项目里的测试情况如何"));
         s.messages.push(Message::assistant("好的"));
@@ -279,13 +441,24 @@ mod tests {
         assert_eq!(s.title, "帮我看看 Rust 项目里的测试情况如何");
         s.touch();
         store.save(&s).unwrap();
+        let project_file = project.join(".mt").join("sessions").join(format!("{}.json", s.id));
+        assert!(project_file.exists(), "项目会话应保存在项目目录 .mt/sessions 下");
+        assert!(!root.join("sessions").join(format!("{}.json", s.id)).exists());
         let loaded = store.load(&s.id).unwrap().unwrap();
         assert_eq!(loaded.messages.len(), 2);
-        assert_eq!(loaded.project_path, "/tmp/demo-project");
+        assert_eq!(loaded.project_path, s.project_path);
         let list = store.list();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, s.id);
-        assert_eq!(list[0].project_path, "/tmp/demo-project");
+        assert_eq!(list[0].project_path, s.project_path);
+        // 修改项目地址后保存：会话迁移到新项目目录，旧项目副本删除
+        let project2 = root.join("demo-project-2");
+        s.project_path = project2.to_string_lossy().to_string();
+        store.save(&s).unwrap();
+        assert!(!project_file.exists());
+        assert!(project2.join(".mt").join("sessions").join(format!("{}.json", s.id)).exists());
+        let moved = store.load_from_project(&s.id, &s.project_path).unwrap().unwrap();
+        assert_eq!(moved.project_path, s.project_path);
         let cached = Session::dsh_cache(
             "remote-1",
             "远程会话",

@@ -1,11 +1,13 @@
 //! 聊天内容导出：Markdown / JSON / 纯文本，支持用户指定保存路径或默认导出目录。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{Local, TimeZone};
 use serde_json::json;
 
-use crate::config::{format_duration_ms, format_timestamp, format_timestamp_secs, write_private_atomic};
+use crate::config::{
+    format_duration_ms, format_timestamp, format_timestamp_secs, resolve_project_path, write_private_atomic,
+};
 use crate::model::{Message, Role, request_total_elapsed_ms};
 use crate::util::truncate_display;
 
@@ -100,6 +102,88 @@ pub fn resolve_export_path(raw: &str, title: &str, now_ms: i64) -> PathBuf {
         path.set_extension("md");
     }
     path
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn ensure_export_within_project(root: &Path, target: &Path) -> Result<(), String> {
+    let root_norm = lexical_normalize(root);
+    let target_norm = lexical_normalize(target);
+    if !target_norm.starts_with(&root_norm) {
+        return Err(format!("项目地址已设置，导出文件必须保存在项目目录内：{}", root.display()));
+    }
+    let mut existing = target_norm.as_path();
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => break,
+        }
+    }
+    if existing.exists() {
+        let root_canon = std::fs::canonicalize(&root_norm)
+            .map_err(|e| format!("读取项目目录失败：{}：{e}", root_norm.display()))?;
+        let existing_canon = std::fs::canonicalize(existing)
+            .map_err(|e| format!("读取导出目标目录失败：{}：{e}", existing.display()))?;
+        if !existing_canon.starts_with(&root_canon) {
+            return Err(format!("项目地址已设置，导出文件必须保存在项目目录内：{}", root.display()));
+        }
+    }
+    Ok(())
+}
+
+/// 按项目地址解析导出路径：
+/// - 未设置项目地址：保持原有行为（默认 ~/mt-exports，相对路径相对 cwd，可自由指定路径）；
+/// - 已设置项目地址：严格限制在项目目录内；空路径 → <项目>/.mt/exports/<标题>-<时间>.md；
+///   相对路径相对项目根；绝对路径必须落在项目目录内；越界或通过软链接逃逸会被拒绝。
+pub fn resolve_export_path_in_project(
+    raw: &str,
+    title: &str,
+    now_ms: i64,
+    project_path: Option<&str>,
+) -> Result<PathBuf, String> {
+    let project = project_path.map(str::trim).filter(|p| !p.is_empty());
+    let Some(project) = project else {
+        return Ok(resolve_export_path(raw, title, now_ms));
+    };
+    let root = resolve_project_path(project).ok_or_else(|| "项目地址为空".to_string())?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建项目目录失败：{}：{e}", root.display()))?;
+    let filename = format!("{}-{}.md", sanitize_filename(title), timestamp_slug(now_ms));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(lexical_normalize(&root.join(".mt").join("exports").join(filename)));
+    }
+    let expanded = if trimmed == "~" {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let ends_dir = trimmed.ends_with('/') || trimmed.ends_with(std::path::MAIN_SEPARATOR);
+    let mut target = if expanded.is_absolute() { expanded } else { root.join(expanded) };
+    let looks_dir = ends_dir || target.is_dir();
+    if looks_dir {
+        target = target.join(filename);
+    } else if target.extension().is_none() {
+        target.set_extension("md");
+    }
+    target = lexical_normalize(&target);
+    ensure_export_within_project(&root, &target)?;
+    Ok(target)
 }
 
 pub fn render_markdown(
@@ -406,6 +490,27 @@ mod tests {
         assert!(
             serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&json_path).unwrap()).is_ok()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_export_paths_stay_within_project() {
+        let root = std::env::temp_dir().join(format!("mt-export-proj-test-{}", uuid::Uuid::new_v4()));
+        let proj = root.join("myproj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let p = proj.to_string_lossy().to_string();
+        let default = resolve_export_path_in_project("", "标题", 0, Some(&p)).unwrap();
+        assert!(default.starts_with(proj.join(".mt").join("exports")));
+        assert!(default.extension().and_then(|e| e.to_str()) == Some("md"));
+        let relative = resolve_export_path_in_project("notes/chat.txt", "t", 0, Some(&p)).unwrap();
+        assert_eq!(relative, proj.join("notes").join("chat.txt"));
+        let inner_abs = proj.join("out.json");
+        let resolved = resolve_export_path_in_project(inner_abs.to_str().unwrap(), "t", 0, Some(&p)).unwrap();
+        assert_eq!(resolved, inner_abs);
+        assert!(resolve_export_path_in_project("../escape.md", "t", 0, Some(&p)).is_err());
+        assert!(resolve_export_path_in_project("/tmp/mt-escape.md", "t", 0, Some(&p)).is_err());
+        let dir = resolve_export_path_in_project(proj.join("outdir").to_str().unwrap(), "t", 0, Some(&p));
+        assert!(dir.unwrap().starts_with(&proj));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

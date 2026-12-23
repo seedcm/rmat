@@ -740,12 +740,16 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
 
     // 右栏上下分栏：上方思考过程（自动折叠/历史定位），下方模型调用工具。
     let tool_views = collect_tool_views(messages, app);
-    let desired_tools_h =
-        if tool_views.is_empty() { 4 } else { (tool_views.len() as u16 * 2 + 2).clamp(5, 12) };
-    let tools_h = desired_tools_h
-        .min(area.height.saturating_sub(6).max(3))
-        .max(2)
-        .min(area.height.saturating_sub(2).max(2));
+    // 宽度保持与思考窗格一致；高度按实际内容自适应（每个工具 2 行 + 上下边框），
+    // 仅受右栏可用高度约束（为思考窗格保留最小显示空间）。
+    let desired_tools_h = if tool_views.is_empty() {
+        4
+    } else {
+        (tool_views.len().saturating_mul(2) + 2).min(u16::MAX as usize) as u16
+    };
+    let min_thinking_h = 6u16.min(area.height / 2);
+    let max_tools_h = area.height.saturating_sub(min_thinking_h).max(3);
+    let tools_h = desired_tools_h.min(max_tools_h).min(area.height.saturating_sub(2).max(2)).max(2);
     let thinking_h = area.height.saturating_sub(tools_h).max(2);
     let tools_h = area.height.saturating_sub(thinking_h);
     let right_chunks = Layout::default()
@@ -2383,6 +2387,13 @@ fn monitor_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
         "…".to_string()
     };
     out.push(metric_row_temp("磁盘", m.disk_usage_pct, &disk_val, m.disk_temp_c, w, p));
+    out.push(Line::from(vec![
+        Span::styled("当前时间 ", Style::default().fg(p.muted).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format_timestamp_secs(now_millis()),
+            Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
+        ),
+    ]));
     out
 }
 

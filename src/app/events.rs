@@ -287,7 +287,13 @@ impl App {
                 }
                 self.dsh_loading_session = false;
                 self.clear_pending_approvals();
-                self.dsh_messages = loaded.messages;
+                let mut next_messages = loaded.messages;
+                if let Some(active) = self.dsh_active_session.clone()
+                    && let Ok(Some(cached)) = self.store.load(&active)
+                {
+                    carry_user_request_timing(&cached.messages, &mut next_messages);
+                }
+                self.dsh_messages = next_messages;
                 self.dsh_run_state = loaded.state;
                 self.dsh_polling = false;
                 if let Some(t) = title {
@@ -307,6 +313,7 @@ impl App {
                     self.pending_thinking_focus = false;
                     self.focus_first_thinking_on_open();
                 }
+                self.save_workspace_state();
             }
             AppEvent::DshLoadFailed(error) => {
                 self.dsh_loading_session = false;
@@ -320,6 +327,7 @@ impl App {
                 self.dsh_title = None;
                 self.dsh_run_state = DshRunState::default();
                 self.dsh_loading_session = false;
+                self.save_workspace_state();
             }
             AppEvent::DshTurnUpdate { turn_seq, session_id, update } => {
                 if turn_seq != self.dsh_turn_seq
@@ -328,7 +336,9 @@ impl App {
                     return;
                 }
                 let had_pending = !self.dsh_run_state.pending_input.is_empty();
-                self.dsh_messages = update.messages;
+                let mut next_messages = update.messages;
+                carry_user_request_timing(&self.dsh_messages, &mut next_messages);
+                self.dsh_messages = next_messages;
                 if let Some(start) = self.active_request_submitted_at
                     && let Some(user) = self.dsh_messages.iter_mut().rev().find(|m| m.role == Role::User)
                 {
@@ -413,7 +423,10 @@ impl App {
                 self.active_request_submitted_at = None;
                 match result {
                     Ok(loaded) => {
-                        self.dsh_messages = loaded.messages;
+                        let previous_messages = std::mem::take(&mut self.dsh_messages);
+                        let mut next_messages = loaded.messages;
+                        carry_user_request_timing(&previous_messages, &mut next_messages);
+                        self.dsh_messages = next_messages;
                         if let Some((start, elapsed)) = timing
                             && let Some(user) =
                                 self.dsh_messages.iter_mut().rev().find(|m| m.role == Role::User)

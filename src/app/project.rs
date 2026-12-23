@@ -23,29 +23,65 @@ impl App {
     }
 
     /// 设置当前会话项目地址（同时用于 DSH 新会话的 cwd）。
+    ///
+    /// 严格按项目地址保存该项目的所有会话与文件：
+    /// - 项目目录/.mt/sessions 用于保存会话；导出路径也限制在项目目录内；
+    /// - 本地会话切换项目时会把会话文件迁移到新项目目录并删除旧副本；
+    /// - DSH 已有会话的远端工作目录创建后不可变；切换项目地址时保留旧会话历史并切换到新的
+    ///   项目地址，下一次发送会在新项目地址创建新的 DSH 会话；运行中禁止切换。
     pub fn set_current_project_path(&mut self, raw: &str) {
         let path = normalize_project_path(raw);
+        if !path.is_empty()
+            && let Err(e) = self.store.ensure_project(&path)
+        {
+            self.toast(ToastLevel::Error, format!("项目地址不可用：{e}"));
+            return;
+        }
         match &self.backend {
             BackendKind::Dsh => {
-                let active = self.dsh_active_session.is_some();
-                self.dsh_project_path = path.clone();
-                if active {
-                    self.save_dsh_cache();
+                if self.dsh_polling || self.dsh_loading_session {
+                    self.toast(ToastLevel::Warn, "DSH 正在运行或载入会话：请等待完成/取消后再修改项目地址");
+                    return;
                 }
+                let old_path = normalize_project_path(&self.dsh_project_path);
+                if path == old_path {
+                    self.toast(
+                        ToastLevel::Info,
+                        if path.is_empty() {
+                            "当前会话项目地址已是未设置".to_string()
+                        } else {
+                            format!("当前会话项目地址未变化：{}", truncate_display(&path, 42))
+                        },
+                    );
+                    return;
+                }
+                let had_active = self.dsh_active_session.is_some();
+                if had_active {
+                    // 先把旧会话缓存严格保存到旧项目目录，再清空活动会话。
+                    self.save_dsh_cache();
+                    self.dsh_active_session = None;
+                    self.dsh_title = None;
+                    self.dsh_messages.clear();
+                    self.dsh_run_state = DshRunState::default();
+                    self.scroll = 0;
+                    self.think_scroll = 0;
+                    self.reset_thinking_view();
+                }
+                self.dsh_project_path = path.clone();
                 if path.is_empty() {
                     self.toast(
                         ToastLevel::Info,
-                        if active {
-                            "已清除当前 DSH 会话的项目地址（仅本地标记；远端工作目录不变）"
+                        if had_active {
+                            "已清除项目地址：原 DSH 会话已保存在历史；下一次发送将按默认工作区创建新 DSH 会话"
                         } else {
                             "已清除项目地址；新 DSH 会话将使用权限工作区/服务端默认目录"
                         },
                     );
-                } else if active {
+                } else if had_active {
                     self.toast(
                         ToastLevel::Success,
                         format!(
-                            "已设置当前会话项目地址：{}（仅本地标记；DSH 远端工作目录由会话创建时确定）",
+                            "已切换到项目地址：{}；原 DSH 会话已保留在历史，下一次发送将在新项目目录创建 DSH 会话",
                             truncate_display(&path, 42)
                         ),
                     );
@@ -61,6 +97,8 @@ impl App {
                 self.local_session.touch();
                 if self.local_session.has_conversation() {
                     self.save_local_session();
+                } else {
+                    self.save_workspace_state();
                 }
                 if path.is_empty() {
                     self.toast(ToastLevel::Info, "已清除当前会话的项目地址");
@@ -72,6 +110,7 @@ impl App {
                 }
             }
         }
+        self.save_workspace_state();
     }
 
     pub(crate) fn open_project_edit(&mut self) {
