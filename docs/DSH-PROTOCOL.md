@@ -164,6 +164,8 @@ MT 只读取以下事件类型，其余（system/message、system-reminder、too
 4. 取消时 MT 中止本地轮询，调用 `session/cancel`，随后拉取最新 `state` 与 `events` 更新界面。
 5. 退出应用时只能在命令行输入 `/quit`：若 DSH 回合正在运行，确认菜单的「停止模型并退出」会调用 `session/cancel` 并最多等待 2 秒，然后退出；「直接退出」不发送取消请求（远端回合可能继续运行）。
 
+DSH 需求的总耗时由 MT 在本地记录：提交时保存本机提交时间，回合结束/取消/失败时写回用户消息的 total_elapsed_ms（含排队等待）；轮询重建消息时会保留当前活跃需求的提交时间；离线载入的旧会话缺少该字段时按事件时间戳推导。
+
 工具面板的进度为阶段估算：`tool/call` 后等待审批（若命中 MT 审批队列）35%、执行中 65%、`tool/result` 后完成/失败 100%，耗时来自事件 `time` 与当前时间；回合结束仍未收到结果的调用显示「未完成」。
 
 **为什么回合更新仍用 HTTP 轮询**：DSH 的令牌级增量流（`session/follow`、`observeEvent` 等）走 `/api/remote.mux` WebSocket 多路复用协议。MT 只在审批事件（`$events`）上使用 WebSocket，回合更新仍采用纯 HTTP 轮询，实现更简单、对代理更友好，代价是步骤级更新（每个 `assistant/message` / 工具步骤提交后）而非逐 token 实时显示。回合完成后最终文本与工具调用记录是完整的。

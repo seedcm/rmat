@@ -803,6 +803,37 @@ pub fn format_clock(ms: i64) -> String {
     }
 }
 
+/// 展示到秒的本地时间：HH:MM:SS。
+pub fn format_clock_secs(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms) {
+        chrono::LocalResult::Single(dt) => dt.format("%H:%M:%S").to_string(),
+        _ => "--:--:--".to_string(),
+    }
+}
+
+/// 展示日期与到秒的时间：MM-DD HH:MM:SS。
+pub fn format_timestamp_secs(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms) {
+        chrono::LocalResult::Single(dt) => dt.format("%m-%d %H:%M:%S").to_string(),
+        _ => "--".to_string(),
+    }
+}
+
+/// 耗时格式：毫秒 / 秒（保留一位小数）/ 分秒 / 时分秒。
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else if ms < 3_600_000 {
+        format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1_000)
+    } else {
+        format!("{}h{:02}m{:02}s", ms / 3_600_000, (ms % 3_600_000) / 60_000, (ms % 60_000) / 1_000)
+    }
+}
+
 pub fn anyhow_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow!(msg.into())
 }
@@ -814,6 +845,17 @@ pub fn bail_msg<T>(msg: impl Into<String>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_duration_for_requests() {
+        assert_eq!(format_duration_ms(0), "0ms");
+        assert_eq!(format_duration_ms(450), "450ms");
+        assert_eq!(format_duration_ms(1_250), "1.2s");
+        assert_eq!(format_duration_ms(65_000), "1m05s");
+        assert_eq!(format_duration_ms(3_665_000), "1h01m05s");
+        assert_eq!(format_clock_secs(0).len(), 8);
+        assert_eq!(format_timestamp_secs(0).len(), 14);
+    }
 
     #[test]
     fn parse_launch_url_extracts_token_and_strips_query() {

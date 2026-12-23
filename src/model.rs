@@ -159,6 +159,9 @@ pub struct Message {
     pub stats: Option<MessageStats>,
     #[serde(default)]
     pub created_at: i64,
+    /// 需求从提交到最终完成的总耗时（毫秒；用户消息记录；进行中可为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_elapsed_ms: Option<u64>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -178,6 +181,7 @@ impl Message {
             model: None,
             stats: None,
             created_at: now_millis(),
+            total_elapsed_ms: None,
         }
     }
 
@@ -193,6 +197,7 @@ impl Message {
             model: Some(model.into()),
             stats: None,
             created_at: now_millis(),
+            total_elapsed_ms: None,
         }
     }
 
@@ -218,6 +223,7 @@ impl Message {
             model: None,
             stats: None,
             created_at: now_millis(),
+            total_elapsed_ms: None,
         }
     }
 
@@ -303,6 +309,93 @@ pub fn stats_from_dsh_usage(usage: &Value) -> Option<MessageStats> {
         cache_write_tokens: Some(cache_write),
         tok_per_sec: None,
         elapsed_ms: None,
+    })
+}
+
+/// 单条需求的提交时间与总耗时展示信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTiming {
+    pub submitted_at: i64,
+    pub elapsed_ms: Option<u64>,
+    pub running: bool,
+}
+
+/// 计算某个用户需求从提交到完成的总耗时（毫秒）。
+///
+/// 优先级：
+/// 1. 用户消息上持久化的 total_elapsed_ms；
+/// 2. 单助手消息的统计耗时 stats.elapsed_ms（旧本地会话兼容）；
+/// 3. 该需求后到下一个用户消息之间的助手/工具事件时间戳差（DSH 等步骤级事件兼容）。
+pub fn request_total_elapsed_ms(messages: &[Message], user_index: usize) -> Option<u64> {
+    let user = messages.get(user_index)?;
+    if user.role != Role::User {
+        return None;
+    }
+    if let Some(ms) = user.total_elapsed_ms {
+        return Some(ms);
+    }
+    let end = messages[user_index + 1..]
+        .iter()
+        .position(|m| m.role == Role::User)
+        .map(|i| user_index + 1 + i)
+        .unwrap_or(messages.len());
+    let segment = &messages[user_index + 1..end];
+    if segment.is_empty() {
+        return None;
+    }
+    let assistant_count = segment.iter().filter(|m| m.role == Role::Assistant).count();
+    if assistant_count == 1
+        && let Some(ms) = segment.iter().find_map(|m| m.stats.as_ref().and_then(|s| s.elapsed_ms))
+    {
+        return Some(ms);
+    }
+    let max_ts = segment
+        .iter()
+        .map(|m| {
+            let mut ts = m.created_at;
+            for tc in &m.tool_calls {
+                if let Some(f) = tc.finished_at {
+                    ts = ts.max(f);
+                }
+                if let Some(s) = tc.started_at {
+                    ts = ts.max(s);
+                }
+            }
+            ts
+        })
+        .max()
+        .unwrap_or(0);
+    if user.created_at > 0 && max_ts > user.created_at {
+        return Some((max_ts - user.created_at) as u64);
+    }
+    let stats_sum: u64 = segment.iter().filter_map(|m| m.stats.as_ref().and_then(|s| s.elapsed_ms)).sum();
+    (stats_sum > 0).then_some(stats_sum)
+}
+
+/// 计算需求展示用时间信息：支持进行中实时耗时（从提交时间到 now_ms）。
+pub fn request_timing(
+    messages: &[Message],
+    user_index: usize,
+    active_started_at: Option<i64>,
+    active: bool,
+    now_ms: i64,
+) -> Option<RequestTiming> {
+    let user = messages.get(user_index)?;
+    if user.role != Role::User {
+        return None;
+    }
+    let is_last_user = messages[user_index + 1..].iter().all(|m| m.role != Role::User);
+    if active && is_last_user {
+        let submitted_at = active_started_at.filter(|t| *t > 0).unwrap_or(user.created_at);
+        let elapsed = now_ms.saturating_sub(submitted_at).max(0) as u64;
+        return Some(RequestTiming { submitted_at, elapsed_ms: Some(elapsed), running: true });
+    }
+    let submitted_at =
+        active_started_at.filter(|t| *t > 0 && user.total_elapsed_ms.is_some()).unwrap_or(user.created_at);
+    Some(RequestTiming {
+        submitted_at,
+        elapsed_ms: request_total_elapsed_ms(messages, user_index),
+        running: false,
     })
 }
 
@@ -409,6 +502,7 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                         .map(ToString::to_string),
                     stats: data.get("usage").and_then(stats_from_dsh_usage),
                     created_at: time,
+                    total_elapsed_ms: None,
                 };
                 m.created_at = time;
                 out.push(m);
@@ -797,5 +891,58 @@ mod tests {
         assert_eq!(summarize_tool_args(Some(&v)), "检查状态");
         let v = json!({"command": "ls -la\n pwd"});
         assert_eq!(summarize_tool_args(Some(&v)), "ls -la pwd");
+    }
+
+    #[test]
+    fn request_timing_covers_stored_live_and_legacy_sessions() {
+        let mut u = Message::user("需求");
+        u.created_at = 1_000;
+        let mut a = Message::assistant("完成");
+        a.created_at = 1_500;
+        let msgs = vec![u, a];
+        // 旧数据：按事件时间戳推导
+        assert_eq!(request_total_elapsed_ms(&msgs, 0), Some(500));
+        let t = request_timing(&msgs, 0, None, false, 9_999).unwrap();
+        assert_eq!(t.submitted_at, 1_000);
+        assert_eq!(t.elapsed_ms, Some(500));
+        assert!(!t.running);
+
+        // 进行中：按 submission/active_started_at 实时计算（含排队等待）
+        let live = request_timing(&msgs, 0, Some(900), true, 4_000).unwrap();
+        assert_eq!(live.submitted_at, 900);
+        assert_eq!(live.elapsed_ms, Some(3_100));
+        assert!(live.running);
+
+        // 持久化的总耗时优先
+        let mut msgs2 = msgs.clone();
+        msgs2[0].created_at = 800;
+        msgs2[0].total_elapsed_ms = Some(4_200);
+        assert_eq!(request_total_elapsed_ms(&msgs2, 0), Some(4_200));
+        let t2 = request_timing(&msgs2, 0, Some(800), false, 9_999).unwrap();
+        assert_eq!(t2.submitted_at, 800);
+        assert_eq!(t2.elapsed_ms, Some(4_200));
+
+        // 单助手旧本地会话优先使用 stats.elapsed_ms
+        let mut u3 = Message::user("旧本地");
+        u3.created_at = 100;
+        let mut a3 = Message::assistant("回答");
+        a3.created_at = 110;
+        a3.stats = Some(MessageStats { elapsed_ms: Some(2_345), ..Default::default() });
+        let msgs3 = vec![u3, a3];
+        assert_eq!(request_total_elapsed_ms(&msgs3, 0), Some(2_345));
+
+        // DSH 工具时间戳也计入
+        let mut u4 = Message::user("工具");
+        u4.created_at = 100;
+        let mut a4 = Message::assistant("结果");
+        a4.created_at = 200;
+        a4.tool_calls = vec![ToolCallInfo {
+            name: "bash".into(),
+            started_at: Some(150),
+            finished_at: Some(900),
+            ..Default::default()
+        }];
+        let msgs4 = vec![u4, a4];
+        assert_eq!(request_total_elapsed_ms(&msgs4, 0), Some(800));
     }
 }

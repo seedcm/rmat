@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use chrono::{Local, TimeZone};
 use serde_json::json;
 
-use crate::config::{format_timestamp, write_private_atomic};
-use crate::model::{Message, Role};
+use crate::config::{format_duration_ms, format_timestamp, format_timestamp_secs, write_private_atomic};
+use crate::model::{Message, Role, request_total_elapsed_ms};
 use crate::util::truncate_display;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,13 +120,21 @@ pub fn render_markdown(
     }
     out.push_str(&format!("- 导出时间：{}\n", format_timestamp(now_ms)));
     out.push_str(&format!("- 消息数：{}\n\n---\n\n", messages.len()));
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         if msg.pending {
             continue;
         }
         match msg.role {
             Role::User => {
                 out.push_str("## 你\n\n");
+                let elapsed = request_total_elapsed_ms(messages, idx)
+                    .map(format_duration_ms)
+                    .unwrap_or_else(|| "—".to_string());
+                out.push_str(&format!(
+                    "_提交：{} · 总耗时：{}_\n\n",
+                    format_timestamp_secs(msg.created_at),
+                    elapsed
+                ));
                 out.push_str(msg.content.trim());
                 out.push_str("\n\n");
             }
@@ -197,12 +205,22 @@ pub fn render_plain(
     out.push_str(&format!("{title}\n后端：{backend} · 模型：{model}\n"));
     out.push_str(&"=".repeat(48));
     out.push('\n');
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         if msg.pending {
             continue;
         }
         match msg.role {
-            Role::User => out.push_str(&format!("\n[你]\n{}\n", msg.content.trim())),
+            Role::User => {
+                let elapsed = request_total_elapsed_ms(messages, idx)
+                    .map(format_duration_ms)
+                    .unwrap_or_else(|| "—".to_string());
+                out.push_str(&format!(
+                    "\n[你] (提交 {} · 总耗时 {})\n{}\n",
+                    format_timestamp_secs(msg.created_at),
+                    elapsed,
+                    msg.content.trim()
+                ));
+            }
             Role::Assistant => {
                 out.push_str("\n[MT]");
                 if let Some(m) = msg.model.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -317,6 +335,8 @@ mod tests {
         let md = render_markdown("测试会话", "本地 Strata", "demo-model", "s1", &msgs, &opts, now_millis());
         assert!(md.starts_with("# 测试会话"));
         assert!(md.contains("## 你"));
+        assert!(md.contains("提交："));
+        assert!(md.contains("总耗时："));
         assert!(md.contains("## MT"));
         assert!(md.contains("> **思考过程**"));
         assert!(md.contains("先思考"));
@@ -327,6 +347,7 @@ mod tests {
         assert!(!md2.contains("工具调用"));
         let plain = render_plain("t", "b", "m", &msgs, &opts);
         assert!(plain.contains("[你]"));
+        assert!(plain.contains("总耗时"));
         assert!(plain.contains("[工具] bash"));
         assert!(plain.contains("先思考"));
         let json = render_json("t", "b", "m", "s1", &msgs, &opts, 1);

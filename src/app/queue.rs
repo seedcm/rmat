@@ -93,11 +93,13 @@ impl App {
         self.current_request_text = Some(item.text.clone());
         self.scroll = 0;
         self.think_scroll = 0;
+        self.pending_submission_at = Some(item.created_at);
         let sent = match &self.backend {
             BackendKind::Dsh => self.send_dsh(item.text.clone()),
             BackendKind::Strata | BackendKind::Provider(_) => self.send_openai_like(item.text.clone()),
         };
         if !sent {
+            self.pending_submission_at = None;
             self.current_request_text = None;
             self.queue.insert(0, item);
             self.queue_selected = 0;

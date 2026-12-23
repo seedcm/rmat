@@ -9,8 +9,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::span_width;
 use crate::app::{App, COMMANDS, ConfirmMode, DshConnStatus, LoginField, PickerEntry};
-use crate::config::{BackendKind, ProviderKind, format_clock, is_loopback_url, parse_login_target};
-use crate::model::{Message, Role};
+use crate::config::{
+    BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
+    now_millis, parse_login_target,
+};
+use crate::model::{Message, Role, request_timing};
 use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
 use crate::theme::Palette;
@@ -284,6 +287,18 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 从 F3 历史记录打开历史会话（本地、DSH 缓存或在线 DSH）时，也会自动定位并展开/高亮该会话最开始的思考项；窄屏合并模式同样遵循折叠规则（可用 Alt+T / Alt+H 展开）。",
         "• 思考过程窗格下方新增「模型调用工具」区域：显示当前会话所有工具调用的名称、状态（执行中 / 等待审批 / 已完成 / 失败 / 未完成）、进度条与百分比、耗时，以及参数摘要与结果/错误摘要（过长省略）；有工具进行中时边框和状态会实时动画。",
         "• DSH 的 tool/call 与 tool/result 事件会还原工具调用的开始/结束时间、状态与输出摘要；旧缓存或本地模型没有工具调用时显示「暂无工具调用」。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "需求提交时间与总耗时", p);
+    for text in [
+        "• 每条用户需求头部显示「提交于 MM-DD HH:MM:SS · 总耗时 X」：生成/工具执行期间实时刷新（标注「进行中」），完成后记录并持久化到会话的 total_elapsed_ms 字段（重启/历史会话仍保留）。",
+        "• 总耗时按需求提交时间到最终完成（含排队等待）计算：排队期间提交的需求在真正执行时沿用原始提交时间；排队固定区显示「提交 HH:MM:SS · 等待 X」，队列管理详情显示完整提交时间与已等待时长；取消/失败也会记录截至结束的耗时。",
+        "• 思考过程卡片头同样显示提交时间（HH:MM:SS）与总耗时；历史对话选择器（Alt+H / /rounds）左侧与右侧显示每轮需求的提交时间、总耗时与思考项数；F3 历史预览每条需求显示「提交 … · 总耗时 …」。",
+        "• 导出 Markdown / 纯文本会在每条需求下写入提交时间与总耗时元信息；JSON 保留 created_at 与 total_elapsed_ms 字段。旧会话缺少持久化耗时时，会按助手统计或事件时间戳推导。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -985,10 +1000,24 @@ fn build_preview_lines(messages: &[Message], width: usize, p: &Palette) -> Vec<L
         }
         match msg.role {
             Role::User => {
-                out.push(Line::from(Span::styled(
+                let mut head = vec![Span::styled(
                     " 你",
                     Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD),
-                )));
+                )];
+                if let Some(timing) = request_timing(messages, idx, None, false, now_millis()) {
+                    head.push(Span::styled(
+                        format!(" · 提交 {}", format_timestamp_secs(timing.submitted_at)),
+                        Style::default().fg(p.muted).bg(p.panel),
+                    ));
+                    head.push(Span::styled(
+                        match timing.elapsed_ms {
+                            Some(ms) => format!(" · 总耗时 {}", format_duration_ms(ms)),
+                            None => " · 总耗时 —".to_string(),
+                        },
+                        Style::default().fg(p.accent2).bg(p.panel),
+                    ));
+                }
+                out.push(Line::from(head));
                 for raw in msg.content.split('\n') {
                     for part in wrap_line(raw, content_w) {
                         out.push(Line::from(vec![
@@ -2221,8 +2250,15 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &mut App, p: &Palette) {
         format!("第 {} 项 / 共 {} 项", selected + 1, app.queue.len()),
         Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
     )));
+    let now = now_millis();
+    let waited = now.saturating_sub(item.created_at).max(0) as u64;
     detail.push(Line::from(Span::styled(
-        format!("{} · 排队于 {}", item.backend.label(), crate::config::format_clock(item.created_at)),
+        format!(
+            "{} · 提交 {} · 已等待 {}",
+            item.backend.label(),
+            format_timestamp_secs(item.created_at),
+            format_duration_ms(waited)
+        ),
         Style::default().fg(p.muted).bg(p.panel),
     )));
     detail.push(Line::from(""));
@@ -2949,33 +2985,42 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
             ];
             fill_row_bg(&mut first, list_w, base_bg);
             left_lines.push(Line::from(first));
-            let mut second: Vec<Span<'static>> = vec![
-                Span::styled("   ", Style::default().bg(base_bg)),
-                Span::styled(
+            let timing = request_timing(
+                app.active_messages(),
+                round.user_index,
+                app.active_request_submitted_at,
+                app.any_generating(),
+                now_millis(),
+            );
+            let elapsed = timing
+                .and_then(|t| t.elapsed_ms)
+                .map(|ms| {
                     format!(
-                        "{} · {}",
-                        if round.created_at > 0 {
-                            format_clock(round.created_at)
-                        } else {
-                            "--:--".to_string()
-                        },
-                        if has_thinking {
-                            format!("{} 项思考", round.thinking_ids.len())
-                        } else {
-                            "无思考过程".to_string()
-                        }
-                    ),
-                    Style::default().fg(if has_thinking { p.accent2 } else { p.muted }).bg(base_bg),
-                ),
-            ];
+                        " · 耗时 {}{}",
+                        format_duration_ms(ms),
+                        if timing.is_some_and(|t| t.running) { "…" } else { "" }
+                    )
+                })
+                .unwrap_or_default();
+            let mut meta = format!(
+                "{} · {}{}",
+                format_clock_secs(timing.map(|t| t.submitted_at).unwrap_or(round.created_at)),
+                if has_thinking {
+                    format!("{} 项思考", round.thinking_ids.len())
+                } else {
+                    "无思考过程".to_string()
+                },
+                elapsed,
+            );
             if let Some(model) = &round.model
                 && !model.trim().is_empty()
             {
-                second.push(Span::styled(
-                    format!(" · {}", truncate_display(model, 18)),
-                    Style::default().fg(p.muted).bg(base_bg),
-                ));
+                meta.push_str(&format!(" · {}", truncate_display(model, 18)));
             }
+            let mut second: Vec<Span<'static>> = vec![Span::styled(
+                format!("   {}", truncate_display(&meta, list_w.saturating_sub(3))),
+                Style::default().fg(if has_thinking { p.accent2 } else { p.muted }).bg(base_bg),
+            )];
             fill_row_bg(&mut second, list_w, base_bg);
             left_lines.push(Line::from(second));
         }
@@ -2991,17 +3036,34 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     if let Some(round) = app.rounds_entries.get(app.rounds_selected).cloned() {
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let messages = app.active_messages();
+        let timing = request_timing(
+            messages,
+            round.user_index,
+            app.active_request_submitted_at,
+            app.any_generating(),
+            now_millis(),
+        );
+        let submitted_at = timing.map(|t| t.submitted_at).unwrap_or(round.created_at);
         lines.push(Line::from(vec![
             Span::styled(" 历史需求 ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD)),
             Span::styled(
-                format!(
-                    "  {}  ·  {} 项思考",
-                    if round.created_at > 0 { format_clock(round.created_at) } else { "--:--".to_string() },
-                    round.thinking_ids.len()
-                ),
+                format!("  提交于 {}", format_timestamp_secs(submitted_at)),
                 Style::default().fg(p.muted).bg(p.panel),
             ),
         ]));
+        let mut info = format!(
+            " 总耗时：{}",
+            timing.and_then(|t| t.elapsed_ms).map(format_duration_ms).unwrap_or_else(|| "—".to_string())
+        );
+        if timing.is_some_and(|t| t.running) {
+            info.push_str("（进行中）");
+        }
+        info.push_str(&format!(" · {} 项思考", round.thinking_ids.len()));
+        lines.push(Line::from(Span::styled(
+            info,
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
         for part in wrap_line(&round.demand, preview_w) {
             lines.push(Line::from(Span::styled(
                 part,
@@ -3027,7 +3089,6 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
                 format!("思考项：共 {} 项（Enter 展开并定位最开始的思考项）", round.thinking_ids.len()),
                 Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
             )));
-            let messages = app.active_messages();
             if let Some(first_id) = round.thinking_ids.first()
                 && let Some(msg) = messages.iter().find(|m| &m.id == first_id)
             {

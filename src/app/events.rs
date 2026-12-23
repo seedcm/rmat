@@ -143,6 +143,8 @@ impl App {
                 }
                 // 思考完成后自动折叠（若生成期间被历史对话选择临时展开，也在此收回）。
                 self.expanded_thinking.remove(&assistant_id);
+                let submitted = self.active_request_submitted_at.take();
+                let _ = record_request_elapsed(&mut self.local_session.messages, submitted, now_millis());
                 self.local_session.touch();
                 self.save_local_session();
                 self.on_request_finished();
@@ -327,6 +329,11 @@ impl App {
                 }
                 let had_pending = !self.dsh_run_state.pending_input.is_empty();
                 self.dsh_messages = update.messages;
+                if let Some(start) = self.active_request_submitted_at
+                    && let Some(user) = self.dsh_messages.iter_mut().rev().find(|m| m.role == Role::User)
+                {
+                    user.created_at = start;
+                }
                 self.dsh_run_state = update.state;
                 if !had_pending && !self.dsh_run_state.pending_input.is_empty() {
                     self.toast(
@@ -367,6 +374,9 @@ impl App {
                     }
                     self.spawn_refresh_dsh_sessions();
                 }
+                let submitted = self.active_request_submitted_at.take();
+                let _ = record_request_elapsed(&mut self.dsh_messages, submitted, now_millis());
+                self.pending_cancel_timing = None;
                 self.save_dsh_cache();
                 self.clear_pending_approvals();
                 if self.overlay == Some(OverlayKind::Sessions) {
@@ -399,9 +409,18 @@ impl App {
                     return;
                 }
                 self.clear_pending_approvals();
+                let timing = self.pending_cancel_timing.take();
+                self.active_request_submitted_at = None;
                 match result {
                     Ok(loaded) => {
                         self.dsh_messages = loaded.messages;
+                        if let Some((start, elapsed)) = timing
+                            && let Some(user) =
+                                self.dsh_messages.iter_mut().rev().find(|m| m.role == Role::User)
+                        {
+                            user.created_at = start;
+                            user.total_elapsed_ms = Some(elapsed);
+                        }
                         self.dsh_messages.push(Message::system("已取消当前回合"));
                         self.dsh_run_state = loaded.state;
                         self.dsh_run_state.running = false;

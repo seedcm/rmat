@@ -37,7 +37,7 @@ impl App {
     pub(crate) fn rebuild_rounds_entries(&mut self) {
         let messages = self.active_messages().to_vec();
         let mut rounds: Vec<RoundEntry> = Vec::new();
-        for msg in &messages {
+        for (msg_index, msg) in messages.iter().enumerate() {
             match msg.role {
                 Role::User => {
                     let demand = msg.content.trim().to_string();
@@ -47,6 +47,7 @@ impl App {
                     rounds.push(RoundEntry {
                         demand,
                         created_at: msg.created_at,
+                        user_index: msg_index,
                         thinking_ids: Vec::new(),
                         model: None,
                     });

@@ -357,6 +357,7 @@ pub struct HistoryEntry {
 pub struct RoundEntry {
     pub demand: String,
     pub created_at: i64,
+    pub user_index: usize,
     pub thinking_ids: Vec<String>,
     pub model: Option<String>,
 }
@@ -525,6 +526,23 @@ pub enum AppEvent {
     QuitAfterStop,
 }
 
+/// 将最后一个用户需求的提交时间/总耗时写回消息（结束或取消请求时调用）。
+pub(crate) fn record_request_elapsed(
+    messages: &mut [Message],
+    submitted_at: Option<i64>,
+    finished_at: i64,
+) -> Option<(i64, u64)> {
+    let idx = messages.iter().rposition(|m| m.role == Role::User)?;
+    let user = &mut messages[idx];
+    let start = submitted_at.filter(|t| *t > 0).unwrap_or(user.created_at);
+    if start > 0 {
+        user.created_at = start;
+    }
+    let elapsed = finished_at.saturating_sub(start).max(0) as u64;
+    user.total_elapsed_ms = Some(elapsed);
+    Some((start, elapsed))
+}
+
 pub const HARDWARE_SOURCE_GPU_FALLBACK: &str = "strata";
 
 pub struct App {
@@ -642,6 +660,12 @@ pub struct App {
     pub confirm_mode: ConfirmMode,
     pub confirm_editor: InputEditor,
     pub current_request_text: Option<String>,
+    /// 当前正在执行的请求提交时间（毫秒时间戳；包含排队等待时间）
+    pub active_request_submitted_at: Option<i64>,
+    /// 队列派发时暂存的原始提交时间，由 send_* 创建用户消息时消费
+    pending_submission_at: Option<i64>,
+    /// 取消 DSH 请求时记录的 (提交时间, 总耗时)，用于 DshCancelDone 重新载入消息后回填
+    pending_cancel_timing: Option<(i64, u64)>,
     pub dsh_forward_task: Option<JoinHandle<()>>,
     pub dsh_forward_client_id: Option<String>,
     /// 事件流专用 API Cookie：$events/result 必须由同一 Peer（同 Cookie）回传。
@@ -827,6 +851,9 @@ impl App {
             confirm_mode: ConfirmMode::Menu,
             confirm_editor: InputEditor::new(Vec::new()),
             current_request_text: None,
+            active_request_submitted_at: None,
+            pending_submission_at: None,
+            pending_cancel_timing: None,
             dsh_forward_task: None,
             dsh_forward_client_id: None,
             dsh_forward_cookie: None,
@@ -1789,6 +1816,15 @@ impl App {
 
     // ───────────────────────────── OpenAI 兼容对话 ─────────────────────────────
 
+    /// 创建带提交时间的用户消息：队列派发沿用原始提交时间，否则使用当前时间。
+    pub(crate) fn next_user_message(&mut self, text: String) -> Message {
+        let submitted_at = self.pending_submission_at.take().unwrap_or_else(now_millis);
+        self.active_request_submitted_at = Some(submitted_at);
+        let mut msg = Message::user(text);
+        msg.created_at = submitted_at;
+        msg
+    }
+
     pub(crate) fn send_openai_like(&mut self, text: String) -> bool {
         if text.trim().is_empty() {
             return false;
@@ -1852,7 +1888,8 @@ impl App {
         if self.local_session.messages.is_empty() && self.local_session.model.trim().is_empty() {
             self.local_session.model = endpoint.model.clone();
         }
-        self.local_session.messages.push(Message::user(text));
+        let user_msg = self.next_user_message(text);
+        self.local_session.messages.push(user_msg);
         self.local_session.model = endpoint.model.clone();
         self.local_session.refresh_title();
         let assistant = Message::assistant_pending(endpoint.model.clone());
@@ -1907,6 +1944,8 @@ impl App {
                 "已取消".to_string()
             });
         }
+        let submitted = self.active_request_submitted_at.take();
+        let _ = record_request_elapsed(&mut self.local_session.messages, submitted, now_millis());
         self.save_local_session();
         self.current_request_text = None;
         let paused = self.pause_queue_for_cancel();
@@ -2223,6 +2262,8 @@ impl App {
         self.current_request_text = None;
         self.dsh_run_state.running = false;
         self.clear_pending_approvals();
+        let submitted = self.active_request_submitted_at.take();
+        self.pending_cancel_timing = record_request_elapsed(&mut self.dsh_messages, submitted, now_millis());
         self.dsh_messages.push(Message::system("已请求取消当前回合…"));
         if let Some(client) = self.dsh_client.clone() {
             let tx = self.tx.clone();
@@ -2292,7 +2333,8 @@ impl App {
         let turn_seq = self.dsh_turn_seq;
         self.dsh_polling = true;
         self.dsh_run_state = DshRunState { running: true, ..Default::default() };
-        self.dsh_messages.push(Message::user(text.clone()));
+        let user_msg = self.next_user_message(text.clone());
+        self.dsh_messages.push(user_msg);
         self.scroll = 0;
         self.think_scroll = 0;
 
@@ -3766,6 +3808,36 @@ mod tests {
         assert_eq!(app.highlight_thinking.as_deref(), Some(id1.as_str()));
         assert!(app.expanded_thinking.contains(&id1));
         assert!(app.think_scroll_to_focus);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_done_records_request_total_elapsed() {
+        let (mut app, root) = test_app();
+        let submitted = now_millis() - 5_000;
+        let mut user = Message::user("计时需求");
+        user.created_at = submitted;
+        app.local_session.messages.push(user);
+        let mut assistant = Message::assistant_pending("demo");
+        assistant.created_at = now_millis();
+        let assistant_id = assistant.id.clone();
+        app.local_session.messages.push(assistant);
+        app.local_session.touch();
+        app.local_generating = true;
+        app.local_seq = 1;
+        app.active_request_submitted_at = Some(submitted);
+        let session_id = app.local_session.id.clone();
+        app.handle_event(AppEvent::LocalDone {
+            seq: 1,
+            session_id,
+            assistant_id,
+            result: Err("测试结束".into()),
+        });
+        let saved = app.store.load(&app.local_session.id).unwrap().unwrap();
+        let user = saved.messages.iter().find(|m| m.role == Role::User).unwrap();
+        assert_eq!(user.created_at, submitted);
+        assert!(user.total_elapsed_ms.unwrap() >= 4_900);
+        assert!(app.active_request_submitted_at.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -169,6 +169,13 @@ src/
 - 工具模型：`ToolCallInfo`（`name/summary/is_error/call_id/status/args/output/started_at/finished_at`）与 `ToolCallStatus`（Running/WaitingApproval/Completed/Failed）；`messages_from_dsh_events` 解析 assistant tool-call 块（id/name/arguments）、tool/call（callId/name/arguments/time）、tool/result（toolCallId/isError/error.reason/content/time），合并到所属消息，孤立 tool/call 挂到最后助手消息。`collect_tool_views` 结合 `approval_queue` 匹配 call_id/工具名推导「等待审批」，回合已结束但状态仍为 Running 标记「未完成」；状态进度为等待审批 35%、执行中 65%、完成/失败 100%，耗时用事件时间戳与 `now_millis` 计算。`build_tool_lines` 每工具两行（名称/状态/进度条/百分比/耗时 + 参数与结果/错误摘要），`draw_tools_pane` 自动滚动到最新调用。
 - UI 弹层：`OverlayKind::Rounds`（`draw_rounds`）为左右两栏历史对话选择器（左侧需求/时间/思考数/模型，右侧需求全文与首项思考节选），Enter 调用 `apply_rounds_selection`；`Alt+H` / `/rounds` 打开。帮助弹层新增「思考过程折叠、历史定位与工具调用」章节。
 
+### 5.15 需求提交时间与总耗时
+
+- 模型：`Message` 新增 `total_elapsed_ms: Option<u64>`（仅用户需求消息写入；旧数据缺省）。`RequestTiming { submitted_at, elapsed_ms, running }` 与 `request_timing / request_total_elapsed_ms` 统一计算展示：优先持久化值；进行中的最后一条用户需求按 `active_started_at`（或 created_at）到 `now_millis()` 实时计算；旧会话单助手使用 `stats.elapsed_ms`，步骤级会话使用该需求之后到下一需求前的助手/工具最大时间戳差。
+- 提交与排队：`App.active_request_submitted_at` 记录当前请求原始提交时间（含排队等待）；`pending_submission_at` 由 `dispatch_next_queued` 在派发队列项时设为 `QueueItem.created_at`，`next_user_message` 消费并生成带原始提交时间的用户消息；普通提交使用 `now_millis()`。`QueueItem.created_at` 为入队提交时间，固定区与队列弹层实时显示已等待时长。
+- 完成与取消：`LocalDone` 与 `DshTurnFinished` 调用 `record_request_elapsed` 将最后一个用户消息的 created_at 对齐提交时间并写入 total_elapsed_ms，同时清空 active 计时；`cancel_local` 立即记录；`cancel_dsh` 先记录并把 (提交时间, 耗时) 暂存 `pending_cancel_timing`，`DshCancelDone` 用服务器重新载入的消息替换后回填到最后一个用户消息；`DshTurnUpdate` 每次替换 dsh_messages 后把活跃需求的用户消息 created_at 对齐 active 提交时间，避免被服务器事件时间覆盖。
+- 展示：`build_user_message` 头部显示 `提交于 MM-DD HH:MM:SS · 总耗时 X`（进行中标注「（进行中）」）；思考卡片头显示 HH:MM:SS 与总耗时；历史对话选择器左列/右侧预览、F3 历史预览显示提交时间与耗时；队列固定区每行右侧显示提交时间/等待（窄屏降级为仅时间），队列管理详情显示完整提交时间与已等待；Markdown/纯文本导出在用户需求前/后写入提交时间与总耗时，JSON 保留 created_at/total_elapsed_ms。时间格式 `format_clock_secs / format_timestamp_secs` 与耗时格式 `format_duration_ms` 位于 config.rs。
+
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。主区垂直约束依次为：头部 3 行、对话区（Min 3）、排队固定区（仅队列非空：min(队列长度,4)+2 行）、输入框（1–6 行 + 边框）、状态栏 1 行。命令菜单向上覆盖于输入框上方。
@@ -191,6 +198,6 @@ src/
 
 ## 8. 测试策略
 
-- **82 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **85 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

@@ -13,8 +13,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, DshConnStatus, OverlayKind, ToastLevel};
-use crate::config::{BackendKind, format_clock, now_millis};
-use crate::model::{Message, MessageStats, Role, ToolCallStatus};
+use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
+use crate::model::{Message, MessageStats, RequestTiming, Role, ToolCallStatus, request_timing};
 use crate::strata::StrataLifecycle;
 use crate::sysmon;
 use crate::theme::Palette;
@@ -856,7 +856,7 @@ fn build_transcript(
 ) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut first = true;
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         let visible = match mode {
             TranscriptMode::Combined => match msg.role {
                 Role::User | Role::System => !msg.content.trim().is_empty(),
@@ -881,12 +881,16 @@ fn build_transcript(
         first = false;
         match mode {
             TranscriptMode::ProcessOnly => match msg.role {
-                Role::User => build_user_message(&mut out, msg, width, p),
+                Role::User => {
+                    build_user_message(&mut out, msg, width, p, request_timing_for(messages, idx, app))
+                }
                 Role::Assistant => build_assistant_message(&mut out, msg, width, app, p, false),
                 Role::System => build_system_message(&mut out, msg, width, p),
             },
             TranscriptMode::Combined => match msg.role {
-                Role::User => build_user_message(&mut out, msg, width, p),
+                Role::User => {
+                    build_user_message(&mut out, msg, width, p, request_timing_for(messages, idx, app))
+                }
                 Role::Assistant => build_assistant_message(&mut out, msg, width, app, p, true),
                 Role::System => build_system_message(&mut out, msg, width, p),
             },
@@ -1161,6 +1165,7 @@ struct ThinkingCard<'a> {
     msg: &'a Message,
     demand: String,
     demand_time: i64,
+    timing: Option<RequestTiming>,
     step: usize,
     total: usize,
     active: bool,
@@ -1184,18 +1189,20 @@ fn build_thinking_transcript(
     p: &Palette,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let mut last_user: Option<&Message> = None;
-    let mut raw: Vec<(&Message, Option<&Message>)> = Vec::new();
-    for msg in messages {
+    let mut last_user_index: Option<usize> = None;
+    let mut raw: Vec<(&Message, Option<&Message>, Option<usize>)> = Vec::new();
+    for (msg_index, msg) in messages.iter().enumerate() {
         match msg.role {
             Role::User => {
                 if !msg.content.trim().is_empty() {
                     last_user = Some(msg);
+                    last_user_index = Some(msg_index);
                 }
             }
             Role::Assistant => {
                 let has_reasoning = msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
                 if has_reasoning || msg.pending {
-                    raw.push((msg, last_user));
+                    raw.push((msg, last_user, last_user_index));
                 }
             }
             Role::System => {}
@@ -1205,13 +1212,13 @@ fn build_thinking_transcript(
         return (Vec::new(), None);
     }
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for (msg, user) in &raw {
+    for (msg, user, _) in &raw {
         let key = user.map(|u| u.id.clone()).unwrap_or_else(|| format!("__msg_{}", msg.id));
         *counts.entry(key).or_insert(0) += 1;
     }
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut cards: Vec<ThinkingCard<'_>> = Vec::new();
-    for (msg, user) in raw {
+    for (msg, user, user_index) in raw {
         let key = user.map(|u| u.id.clone()).unwrap_or_else(|| format!("__msg_{}", msg.id));
         let total = *counts.get(&key).unwrap_or(&1);
         let step = {
@@ -1223,11 +1230,28 @@ fn build_thinking_transcript(
             .map(|u| u.content.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "（未关联到需求）".to_string());
-        let demand_time = user.map(|u| u.created_at).filter(|t| *t > 0).unwrap_or(msg.created_at);
+        let timing = user_index.and_then(|ui| {
+            request_timing(messages, ui, app.active_request_submitted_at, app.any_generating(), now_millis())
+        });
+        let demand_time = timing
+            .map(|t| t.submitted_at)
+            .or_else(|| user.map(|u| u.created_at))
+            .filter(|t| *t > 0)
+            .unwrap_or(msg.created_at);
         let active = msg.pending;
         let expanded = active || app.expanded_thinking.contains(&msg.id);
         let highlighted = app.highlight_thinking.as_deref() == Some(msg.id.as_str());
-        cards.push(ThinkingCard { msg, demand, demand_time, step, total, active, expanded, highlighted });
+        cards.push(ThinkingCard {
+            msg,
+            demand,
+            demand_time,
+            timing,
+            step,
+            total,
+            active,
+            expanded,
+            highlighted,
+        });
     }
 
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -1274,10 +1298,21 @@ fn build_thinking_transcript(
                 Style::default().fg(status_color).bg(card_bg).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  {}", format_clock(card.demand_time)),
+                format!("  {}", format_clock_secs(card.demand_time)),
                 Style::default().fg(p.muted).bg(card_bg),
             ),
         ];
+        if let Some(timing) = card.timing
+            && let Some(ms) = timing.elapsed_ms
+        {
+            head.push(Span::styled(
+                format!("  · 总耗时 {}{}", format_duration_ms(ms), if timing.running { "…" } else { "" }),
+                Style::default()
+                    .fg(if timing.running { p.accent } else { p.green })
+                    .bg(card_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         if let Some(model) = &card.msg.model
             && !model.trim().is_empty()
         {
@@ -1353,12 +1388,43 @@ fn build_thinking_transcript(
     (out, highlight_start)
 }
 
-fn build_user_message(out: &mut Vec<Line<'static>>, msg: &Message, width: usize, p: &Palette) {
+fn request_timing_for(messages: &[Message], idx: usize, app: &App) -> Option<RequestTiming> {
+    request_timing(messages, idx, app.active_request_submitted_at, app.any_generating(), now_millis())
+}
+
+fn build_user_message(
+    out: &mut Vec<Line<'static>>,
+    msg: &Message,
+    width: usize,
+    p: &Palette,
+    timing: Option<RequestTiming>,
+) {
     let badge = Span::styled(" 你 ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD));
-    let mut head = vec![
-        badge,
-        Span::styled(format!("  {}", format_clock(msg.created_at)), Style::default().fg(p.muted)),
-    ];
+    let mut head = vec![badge];
+    if let Some(timing) = timing {
+        head.push(Span::styled(
+            format!("  提交于 {}", format_timestamp_secs(timing.submitted_at)),
+            Style::default().fg(p.muted),
+        ));
+        if let Some(ms) = timing.elapsed_ms {
+            let color = if timing.running { p.accent } else { p.green };
+            head.push(Span::styled(
+                format!(
+                    "  ·  总耗时 {}{}",
+                    format_duration_ms(ms),
+                    if timing.running { "（进行中）" } else { "" }
+                ),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            head.push(Span::styled("  ·  总耗时 —", Style::default().fg(p.muted)));
+        }
+    } else {
+        head.push(Span::styled(
+            format!("  {}", format_timestamp_secs(msg.created_at)),
+            Style::default().fg(p.muted),
+        ));
+    }
     if msg.pending {
         head.push(Span::styled("  · 发送中", Style::default().fg(p.accent)));
     }
@@ -2227,7 +2293,21 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         let marker = if is_sel { " ▸ " } else { "   " };
         let number = format!("{:>2}. ", idx + 1);
         let prefix_w = UnicodeWidthStr::width(marker) + UnicodeWidthStr::width(number.as_str());
-        let text_w = width.saturating_sub(prefix_w + 1);
+        let now = now_millis();
+        let waited = now.saturating_sub(item.created_at).max(0) as u64;
+        let stats_full =
+            format!("提交 {} · 等待 {}", format_clock_secs(item.created_at), format_duration_ms(waited));
+        let stats_compact = format_clock_secs(item.created_at);
+        let stats = if width >= prefix_w + UnicodeWidthStr::width(stats_full.as_str()) + 18 {
+            stats_full
+        } else if width >= prefix_w + UnicodeWidthStr::width(stats_compact.as_str()) + 12 {
+            stats_compact
+        } else {
+            String::new()
+        };
+        let stats_w = UnicodeWidthStr::width(stats.as_str());
+        let reserve = if stats_w > 0 { stats_w + 2 } else { 1 };
+        let text_w = width.saturating_sub(prefix_w + reserve);
         let text = item.text.replace(['\r', '\n'], " ");
         let mut spans = vec![
             Span::styled(
@@ -2243,6 +2323,15 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             ),
             Span::styled(truncate_display(&text, text_w), Style::default().fg(fg).bg(bg)),
         ];
+        if !stats.is_empty() {
+            let used: usize = spans.iter().map(span_width).sum();
+            let gap = width.saturating_sub(used + stats_w);
+            if gap > 0 {
+                spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bg)));
+            }
+            spans
+                .push(Span::styled(stats, Style::default().fg(if is_sel { p.bg } else { p.accent2 }).bg(bg)));
+        }
         let used: usize = spans.iter().map(span_width).sum();
         if used < width {
             spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(bg)));
