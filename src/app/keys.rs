@@ -1,7 +1,5 @@
 //! 键盘与粘贴处理：全局键、输入编辑、六个原有弹层以及参数/用量/后端/历史弹层。
 
-use std::time::{Duration, Instant};
-
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::*;
@@ -25,6 +23,7 @@ impl App {
                 OverlayKind::Permissions => self.handle_permissions_key(key),
                 OverlayKind::Queue => self.handle_queue_key(key),
                 OverlayKind::Confirm => self.handle_confirm_key(key),
+                OverlayKind::Quit => self.handle_quit_key(key),
                 OverlayKind::Rename => self.handle_rename_key(key),
                 OverlayKind::Save => self.handle_save_key(key),
             }
@@ -168,11 +167,13 @@ impl App {
                 self.menu_selected = 0;
             }
             KeyCode::Char('c') if ctrl => self.handle_ctrl_c(),
-            KeyCode::Char('q') if ctrl => self.should_quit = true,
+            KeyCode::Char('q') if ctrl => {
+                self.toast(ToastLevel::Info, "退出快捷键已禁用：请在命令行输入 /quit 退出 MT");
+            }
             KeyCode::Char('n') if ctrl => self.new_session(),
             KeyCode::Char('d') if ctrl => {
-                if self.editor.is_empty() && !self.active_generating() {
-                    self.should_quit = true;
+                if self.editor.is_empty() {
+                    self.toast(ToastLevel::Info, "退出快捷键已禁用：请在命令行输入 /quit 退出 MT");
                 } else if self.editor.delete() {
                     self.menu_selected = 0;
                 }
@@ -395,21 +396,37 @@ impl App {
                 BackendKind::Dsh => self.cancel_dsh(),
                 BackendKind::Strata | BackendKind::Provider(_) => self.cancel_local(),
             }
-            self.last_ctrl_c = None;
             return;
         }
         if !self.editor.is_empty() {
             self.editor.clear();
             self.menu_selected = 0;
-            self.last_ctrl_c = None;
             return;
         }
-        let now = Instant::now();
-        if self.last_ctrl_c.is_some_and(|t| now.duration_since(t) <= Duration::from_millis(1500)) {
-            self.should_quit = true;
-        } else {
-            self.last_ctrl_c = Some(now);
-            self.toast(ToastLevel::Info, "再按一次 Ctrl+C 退出 MT（Ctrl+Q 立即退出）");
+        self.toast(ToastLevel::Info, "Ctrl+C 不再退出 MT：请在命令行输入 /quit 退出");
+    }
+
+    // ───────────────────────────── 退出确认弹层 ─────────────────────────────
+
+    pub(crate) fn handle_quit_key(&mut self, key: KeyEvent) {
+        if self.quit_waiting {
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.quit_confirm_choice(2),
+            KeyCode::Char('c') if ctrl => self.quit_confirm_choice(2),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.quit_selected = (self.quit_selected + 2) % 3;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.quit_selected = (self.quit_selected + 1) % 3;
+            }
+            KeyCode::Char('1') => self.quit_confirm_choice(0),
+            KeyCode::Char('2') => self.quit_confirm_choice(1),
+            KeyCode::Char('3') => self.quit_confirm_choice(2),
+            KeyCode::Enter => self.quit_confirm_choice(self.quit_selected),
+            _ => {}
         }
     }
 

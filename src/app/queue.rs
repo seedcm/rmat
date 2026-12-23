@@ -520,4 +520,92 @@ impl App {
             self.show_next_approval();
         }
     }
+
+    // ───────────────────────────── 退出确认（仅 /quit 命令） ─────────────────────────────
+
+    /// 退出应用：空闲时直接退出；模型运行中、有待确认审批或队列非空时弹出确认菜单。
+    pub(crate) fn request_quit(&mut self) {
+        let running = self.any_generating();
+        let queued = !self.queue.is_empty();
+        let pending_approval = !self.approval_queue.is_empty();
+        if !(running || queued || pending_approval) {
+            self.should_quit = true;
+            return;
+        }
+        self.quit_selected = 0;
+        self.quit_waiting = false;
+        self.quit_prev_queue_paused = self.queue_paused;
+        if queued {
+            // 退出确认期间暂停队列，避免当前请求结束后又自动启动下一条。
+            self.queue_paused = true;
+        }
+        self.overlay = Some(OverlayKind::Quit);
+    }
+
+    /// 处理退出确认菜单：0=停止模型并退出（队列待执行时为清空队列并退出），1=直接退出，2=取消。
+    pub(crate) fn quit_confirm_choice(&mut self, choice: usize) {
+        if self.quit_waiting {
+            return;
+        }
+        match choice {
+            0 => {
+                self.clear_pending_approvals();
+                self.queue.clear();
+                self.queue_editor = None;
+                self.queue_selected = 0;
+                self.queue_paused = false;
+                self.overlay = None;
+                if self.local_generating {
+                    self.cancel_local();
+                    self.should_quit = true;
+                } else if self.dsh_polling {
+                    self.stop_dsh_for_exit();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            1 => {
+                // 直接退出：不发送取消请求；本地流由 shutdown 中断，DSH 远端回合可能继续运行。
+                self.should_quit = true;
+            }
+            _ => {
+                self.overlay = None;
+                self.quit_waiting = false;
+                self.queue_paused = self.quit_prev_queue_paused;
+                if !self.approval_queue.is_empty() {
+                    self.show_next_approval();
+                } else if !self.queue_paused && !self.any_generating() {
+                    self.dispatch_next_queued();
+                }
+            }
+        }
+    }
+
+    /// 选择「停止模型并退出」时中止在线 DSH 当前回合：最多等待 2 秒取消结果，然后触发退出。
+    fn stop_dsh_for_exit(&mut self) {
+        if let Some(task) = self.dsh_task.take() {
+            task.abort();
+        }
+        self.dsh_turn_seq += 1;
+        self.dsh_polling = false;
+        self.dsh_run_state.running = false;
+        self.current_request_text = None;
+        let Some(client) = self.dsh_client.clone() else {
+            self.should_quit = true;
+            return;
+        };
+        let Some(sid) = self.dsh_active_session.clone() else {
+            self.should_quit = true;
+            return;
+        };
+        self.save_dsh_cache();
+        self.quit_waiting = true;
+        self.overlay = Some(OverlayKind::Quit);
+        self.toast(ToastLevel::Info, "正在请求在线 DSH 取消当前回合并退出…");
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.cancel(&sid)).await;
+            let _ = tx.send(AppEvent::QuitAfterStop);
+        });
+    }
 }

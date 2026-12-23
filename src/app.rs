@@ -73,6 +73,7 @@ pub enum OverlayKind {
     Permissions,
     Queue,
     Confirm,
+    Quit,
     Rename,
     Save,
 }
@@ -279,7 +280,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec { name: "sidebar", usage: "/sidebar", desc: "显示/隐藏侧栏" },
     CommandSpec { name: "theme", usage: "/theme", desc: "切换主题（极光 / 余烬 / 单色）" },
-    CommandSpec { name: "quit", usage: "/quit", desc: "退出 MT" },
+    CommandSpec {
+        name: "quit",
+        usage: "/quit",
+        desc: "退出 MT（唯一退出方式；模型运行或队列非空时弹出确认）",
+    },
 ];
 
 pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
@@ -481,6 +486,7 @@ pub enum AppEvent {
         previous: String,
     },
     Exported(Result<PathBuf, String>),
+    QuitAfterStop,
 }
 
 pub const HARDWARE_SOURCE_GPU_FALLBACK: &str = "strata";
@@ -579,7 +585,11 @@ pub struct App {
     pub backend_scroll: usize,
 
     pub help_scroll: usize,
-    pub last_ctrl_c: Option<Instant>,
+
+    // 退出确认（仅 /quit 命令可退出）
+    pub quit_selected: usize,
+    pub quit_waiting: bool,
+    quit_prev_queue_paused: bool,
 
     // 实时硬件使用率
     pub metrics: SystemMetrics,
@@ -744,7 +754,9 @@ impl App {
             backend_selected: 0,
             backend_scroll: 0,
             help_scroll: 0,
-            last_ctrl_c: None,
+            quit_selected: 0,
+            quit_waiting: false,
+            quit_prev_queue_paused: false,
             metrics: SystemMetrics::default(),
             monitor_task: None,
             queue: Vec::new(),
@@ -2871,7 +2883,7 @@ impl App {
                 self.persist_config();
                 self.toast(ToastLevel::Info, format!("主题：{}", self.theme.label()));
             }
-            "quit" => self.should_quit = true,
+            "quit" => self.request_quit(),
             _ => self.toast(ToastLevel::Warn, format!("未知命令：/{name}")),
         }
     }
@@ -3305,6 +3317,135 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(value["title"], "保存测试");
         assert_eq!(value["messages"][1]["reasoning"], "内部思考");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quit_requires_command_and_confirms_when_running() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (mut app, root) = test_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("/quit")));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        assert!(app.editor.is_empty());
+
+        // 空闲时 /quit 直接退出
+        let (mut idle, root2) = test_app();
+        idle.execute_command("quit", "");
+        assert!(idle.should_quit);
+
+        // 生成中 /quit 弹出确认；取消后恢复队列状态；直接退出立即置位
+        let (mut running, root3) = test_app();
+        running.local_generating = true;
+        running.local_session.messages.push(Message::assistant_pending("demo"));
+        running.enqueue_request("排队需求".into());
+        running.execute_command("quit", "");
+        assert_eq!(running.overlay, Some(OverlayKind::Quit));
+        assert!(!running.should_quit);
+        assert!(running.queue_paused);
+        running.quit_confirm_choice(2);
+        assert_eq!(running.overlay, None);
+        assert!(!running.queue_paused);
+        assert!(!running.should_quit);
+        running.execute_command("quit", "");
+        running.quit_confirm_choice(1);
+        assert!(running.should_quit);
+
+        // 停止模型并退出：取消本地生成、清空队列并退出
+        let (mut stop, root4) = test_app();
+        stop.local_generating = true;
+        stop.local_session.messages.push(Message::assistant_pending("demo"));
+        stop.enqueue_request("排队需求".into());
+        stop.execute_command("quit", "");
+        stop.quit_confirm_choice(0);
+        assert!(stop.should_quit);
+        assert!(!stop.local_generating);
+        assert!(stop.queue.is_empty());
+        assert!(stop.local_session.messages.iter().all(|m| !m.pending));
+
+        // 仅队列非空时也会确认，选择清空队列并退出
+        let (mut queued, root5) = test_app();
+        queued.local_generating = true;
+        queued.enqueue_request("仅排队".into());
+        queued.local_generating = false;
+        queued.execute_command("quit", "");
+        assert_eq!(queued.overlay, Some(OverlayKind::Quit));
+        queued.quit_confirm_choice(0);
+        assert!(queued.should_quit);
+        assert!(queued.queue.is_empty());
+
+        // DSH 运行中停止并退出（无 client 时直接退出）
+        let (mut dsh, root6) = test_app();
+        dsh.backend = BackendKind::Dsh;
+        dsh.dsh_polling = true;
+        dsh.dsh_active_session = Some("sid".into());
+        dsh.dsh_client = None;
+        dsh.execute_command("quit", "");
+        assert_eq!(dsh.overlay, Some(OverlayKind::Quit));
+        dsh.quit_confirm_choice(0);
+        assert!(dsh.should_quit);
+        assert!(!dsh.dsh_polling);
+
+        // Ctrl+C 生成中只取消当前生成并暂停队列，不退出应用
+        let (mut cancel, root7) = test_app();
+        cancel.local_generating = true;
+        cancel.local_session.messages.push(Message::assistant_pending("demo"));
+        cancel.enqueue_request("排队需求".into());
+        cancel.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!cancel.should_quit);
+        assert!(!cancel.local_generating);
+        assert!(cancel.queue_paused);
+        assert_eq!(cancel.queue.len(), 1);
+
+        // 等待停止 DSH 的事件到达后才退出
+        let (mut waiting, root8) = test_app();
+        waiting.quit_waiting = true;
+        waiting.overlay = Some(OverlayKind::Quit);
+        waiting.handle_event(AppEvent::QuitAfterStop);
+        assert!(waiting.should_quit);
+        assert!(!waiting.quit_waiting);
+
+        for r in [root, root2, root3, root4, root5, root6, root7, root8] {
+            let _ = std::fs::remove_dir_all(r);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_dsh_for_exit_requests_cancel_then_quits_on_event() {
+        let root = std::env::temp_dir().join(format!("mt-app-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        app.http = reqwest::Client::new();
+        let account = DshAccount {
+            url: "http://127.0.0.1:9".into(),
+            username: String::new(),
+            password: String::new(),
+            token: "tok".into(),
+            saved_at: 0,
+        };
+        app.backend = BackendKind::Dsh;
+        app.dsh_client = Some(DshClient::new(&account, 5).unwrap());
+        app.dsh_active_session = Some("sid".into());
+        app.dsh_polling = true;
+        app.dsh_messages.push(Message::user("测试"));
+        app.execute_command("quit", "");
+        assert_eq!(app.overlay, Some(OverlayKind::Quit));
+        app.quit_confirm_choice(0);
+        assert!(app.quit_waiting);
+        assert!(!app.dsh_polling);
+        assert_eq!(app.overlay, Some(OverlayKind::Quit));
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, AppEvent::QuitAfterStop));
+        app.handle_event(event);
+        assert!(app.should_quit);
+        assert!(!app.quit_waiting);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

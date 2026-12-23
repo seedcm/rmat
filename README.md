@@ -101,6 +101,7 @@
   - `F2` 打开「后端与模型提供方」选择器；`F5` 模型选择器（DSH 模型可用 `←→/Tab` 切换思考档位）。
 - **类 dsh-tui 的 TUI 体验**：全屏圆角界面、MT Logo、Markdown 子集渲染、流式统计（tokens / tok/s / 耗时 / 缓存命中率）、自动生成标题、命令菜单（`/` 触发、`Tab` 补全）、toast 状态提示、多行输入框与 200 条输入历史。
 - **单二进制 + 脚本化 CLI**：Rust 2024 + `ratatui 0.30` + `tokio` + `reqwest (rustls)` + `tokio-tungstenite`；另提供 `mt doctor`、`mt login`、`mt ask`。
+- **安全退出**：所有退出快捷键（`Ctrl+Q` / `Ctrl+C` / `Ctrl+D`）已禁用，只能通过命令行输入 `/quit` 退出；模型运行中、待确认审批或队列非空时弹出确认菜单：**停止模型并退出**（本地生成标记为已取消；在线 DSH 请求 `session/cancel` 并最多等待 2 秒）/ **直接退出** / **取消**。
 
 ## 环境要求
 
@@ -118,7 +119,7 @@ cd mt-ai-tui
 cargo test
 cargo build --release
 make install            # install -Dm755 target/release/mt ~/.local/bin/mt
-mt --version            # mt 0.3.0
+mt --version            # mt 0.3.1
 ```
 
 ## 快速开始
@@ -194,6 +195,7 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 - **输入框**：1–6 行自适应高度、Unicode 安全光标、粘贴规整、显示字数；生成中或队列非空时标题与占位提示会提示「Enter 加入排队」。
 - **状态栏**：按键提示、toast（成功/警告/错误）与当前后端/模型。
 - **命令菜单**：输入以 `/` 开头时弹出，随输入过滤；`Tab` 补全、`↑↓` 选择、`Enter` 执行。
+- **退出方式**：仅命令行输入 `/quit` 可退出（命令菜单选择亦可）。快捷键不再退出应用：模型运行或队列非空/待审批时弹出「退出 MT」确认菜单，默认选项为停止模型并退出；Esc/3 取消会恢复之前的队列状态。
 
 ### 快捷键
 
@@ -204,10 +206,10 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 | `Tab` | 补全选中的斜杠命令为 `/name ` |
 | `↑ / ↓` | 命令菜单打开时选择命令；否则浏览输入历史 |
 | `Esc` | 取消当前生成并暂停队列（如有排队）→ 关闭弹层 → 清空输入 |
-| `Ctrl+C` | 生成中=取消并暂停队列；有输入=清空；空闲空输入连按两次=退出 |
-| `Ctrl+Q` | 立即退出 MT |
+| `Ctrl+C` | 生成中=取消并暂停队列；有输入=清空；空闲不再退出（仅提示用 /quit） |
+| `Ctrl+Q` | 已禁用：不会退出 MT，提示使用 `/quit` |
 | `Ctrl+N` | 新建当前后端的会话（请求/队列未完成时会被阻止） |
-| `Ctrl+D` | 空闲且输入为空时退出；否则删除光标处字符 |
+| `Ctrl+D` | 删除光标处字符；输入为空时也不会退出（仅提示用 /quit） |
 | `Ctrl+U / Ctrl+K / Ctrl+W` | 删除到行首 / 删除到行尾 / 删除前一个词 |
 | `Ctrl+A / Ctrl+E`、`Home / End` | 逻辑行首 / 行尾 |
 | `Ctrl+← / Ctrl+→` | 按词移动光标 |
@@ -246,6 +248,7 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 | 权限控制 | `↑↓` 选择；`←→` 切换预设/审批策略或开关工具类别；`Enter / Space` 同上或编辑工作区；`R` 刷新 DSH 权限目录与会话；`Esc` 关闭；编辑工作区时 `Enter` 保存、`Esc` 取消 |
 | 排队请求 | `↑↓ / j k` 选择；`K / J` 或 `Shift+↑↓` 上移/下移；`Enter / E` 编辑（`Enter` 保存、`Shift+Enter` 换行、`Esc` 取消编辑）；`D / Delete` 删除；`P` 暂停/恢复；`R` 立即执行下一条；`Esc` 关闭 |
 | 审批确认 | 菜单：`↑↓` 选择、`Enter` 确认选择、`1` 允许 / `2` 拒绝 / `3` 补充要求、`Y/N` 快捷、`Esc` 拒绝并关闭；补充输入：`Enter` 提交补充并重试、`Shift+Enter` 换行、`Esc` 返回菜单 |
+| 退出确认 | `↑↓` 选择、`Enter` 确认、`1` 停止模型并退出（队列待处理时为清空队列并退出）/ `2` 直接退出 / `3` 或 `Esc` 取消；等待 DSH 取消时请稍候（最多 2 秒） |
 | 重命名 | `Enter` 保存、`Esc` 取消；支持光标移动、粘贴与 `Ctrl+U` 清空 |
 | 保存聊天记录 | `↑↓ / Tab / Shift+Tab` 切换行；行 0 直接编辑路径（`Enter` 保存、`Ctrl+U` 清空、`Ctrl+S` 也可保存）；行 1/2 `Space / Enter` 切换包含思考过程/工具调用摘要；行 3 `Enter` 保存；`Esc` 取消 |
 | 用量与余额 | `R` 刷新用量与余额；`Esc` 关闭 |
@@ -274,7 +277,8 @@ mt login --url http://127.0.0.1:39123 --token "$TOKEN"
 | `/clear` | 清空当前会话内容；DSH 下开始新会话 |
 | `/reasoning` | 显示/隐藏思考过程窗格（写入配置） |
 | `/usage` | 用量与余额（同 `F8`） |
-| `/sidebar` / `/theme` / `/quit` | 侧栏 / 主题（极光→余烬→单色）/ 退出 |
+| `/sidebar` / `/theme` | 侧栏 / 主题（极光→余烬→单色） |
+| `/quit` | **唯一退出方式**：空闲直接退出；模型运行/队列非空/待审批时弹出确认菜单（停止模型并退出 / 直接退出 / 取消） |
 
 ## 模型参数与硬件自适应
 
@@ -540,7 +544,7 @@ mt ask [--backend strata|dsh|provider:<id>] [--model M] [--session SID] "问题.
 ├── src/
 │   ├── main.rs  cli.rs  tui.rs
 │   ├── app.rs                 状态、启动/关闭、后台任务派发、命令与弹层入口
-│   ├── app/keys.rs            全局键、编辑框、队列快捷键与 14 个弹层按键
+│   ├── app/keys.rs            全局键、编辑框、队列快捷键与 15 个弹层按键
 │   ├── app/events.rs          后台事件处理（本地流/DSH/审批/导出/监控）
 │   ├── app/queue.rs           排队、自动续跑、编辑/排序/删除、DSH 审批弹窗逻辑
 │   ├── app/perm.rs            权限弹层（预设、审批策略、工具类别、工作区）
@@ -553,12 +557,12 @@ mt ask [--backend strata|dsh|provider:<id>] [--model M] [--session SID] "问题.
 │   ├── providers.rs           提供方探测、模型合并与余额查询
 │   ├── input.rs  theme.rs  config.rs  session.rs  model.rs  util.rs
 │   ├── strata.rs  openai.rs  dsh.rs
-│   └── ui/ (mod.rs, overlays.rs)   分栏主界面、监控侧栏、排队固定区 + 14 个弹层
+│   └── ui/ (mod.rs, overlays.rs)   分栏主界面、监控侧栏、排队固定区 + 15 个弹层
 └── tests/integration.rs
 ```
 
 - **事件循环**：终端 `EventStream` + 后台任务 `mpsc` 通道 + 120ms tick；渲染与输入处理在同一 `tokio::select!` 循环中完成；任务通过序号与 `session_id` 丢弃过期事件。
-- **弹层**：帮助、登录、Strata 控制台、历史聊天记录、模型选择、DSH 面板、模型参数、权限控制、排队请求、审批确认、重命名、保存聊天记录、用量与余额、后端与提供方选择（共 14 个）。
+- **弹层**：帮助、登录、Strata 控制台、历史聊天记录、模型选择、DSH 面板、模型参数、权限控制、排队请求、审批确认、退出确认、重命名、保存聊天记录、用量与余额、后端与提供方选择（共 15 个）。
 - 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/DSH-PROTOCOL.md](docs/DSH-PROTOCOL.md)。
 
 ## 测试与验证
@@ -568,7 +572,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **75 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器与历史、配置/凭据权限与脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析、提供方探测与余额解析、工具分类与权限判断、系统监控解析（CPU 差分、meminfo、nvidia-smi CSV、磁盘格式化）、聊天导出（Markdown/JSON/纯文本、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑、审批弹窗/补充要求/自动策略、权限弹层持久化、会话重命名、App 调参/多提供方会话隔离/历史条目/命令菜单等。
+- **77 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器与历史、配置/凭据权限与脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析、提供方探测与余额解析、工具分类与权限判断、系统监控解析（CPU 差分、meminfo、nvidia-smi CSV、磁盘格式化）、聊天导出（Markdown/JSON/纯文本、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑、审批弹窗/补充要求/自动策略、权限弹层持久化、会话重命名、退出确认（快捷键禁用/空闲 /quit/运行中确认/停止模型/直接退出/取消）、App 调参/多提供方会话隔离/历史条目/命令菜单等。
 - **8 个集成测试**（`tests/integration.rs`，进程内 HTTP Mock）：
   - 本地 SSE 流式对话（含参数透传）+ `/v1/models`/`/v1/status` 探测 + API key 错误提示；
   - DSH Basic Auth 握手 + 模型目录/会话列表 + 错误令牌/密码；
@@ -605,6 +609,7 @@ cargo clippy --all-targets -- -D warnings
 - 自定义提供方仅支持 OpenAI 兼容的 `/v1/chat/completions`（SSE）与 `/v1/models`；非 OpenAI 协议需经网关转换。
 - 参数中的温度/top_p 等为全局共享（不按模型分别保存）；DSH 采样参数由服务端决定；辅助模型生成会话标题的请求也可能计入提供方用量。
 - 导出格式：DSH 在线导出最多拉取 200 条消息，超出部分不包含；导出的 JSON/MD 不做加密；`/rename` 对离线 DSH 缓存仅改本地标题，重新连接远端后可能被远端标题覆盖。
+- 退出只能通过 `/quit` 命令；快捷键（Ctrl+Q / Ctrl+C / Ctrl+D）不会退出。停止在线 DSH 模型并退出时最多等待 2 秒 session/cancel 结果，超时也会退出；直接退出不会取消远端 DSH 回合。
 - 不提供鼠标操作（保留终端原生选择复制）；无系统 keyring（DSH 凭据为 0600 明文）。
 
 ## 开发

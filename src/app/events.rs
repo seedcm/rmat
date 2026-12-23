@@ -534,6 +534,10 @@ impl App {
                 Ok(path) => self.toast(ToastLevel::Success, format!("聊天记录已保存：{}", path.display())),
                 Err(e) => self.toast(ToastLevel::Error, format!("保存聊天记录失败：{e}")),
             },
+            AppEvent::QuitAfterStop => {
+                self.quit_waiting = false;
+                self.should_quit = true;
+            }
         }
     }
 }

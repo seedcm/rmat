@@ -156,8 +156,19 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "Shift+Enter / Ctrl+J", "插入换行（Alt+Enter 亦可）", p);
     help_pair(&mut lines, "Tab", "补全 / 命令；↑↓ 在命令菜单或输入历史中移动", p);
     help_pair(&mut lines, "Esc", "取消当前生成 → 关闭弹层 → 清空输入（按序优先）", p);
-    help_pair(&mut lines, "Ctrl+C", "生成中=取消；有输入=清空；空输入连按两次=退出", p);
-    help_pair(&mut lines, "Ctrl+Q / Ctrl+D", "立即退出 MT（Ctrl+D 仅在空闲空输入时）", p);
+    help_pair(&mut lines, "Ctrl+C", "生成中=取消当前生成并暂停队列；有输入=清空；空闲不再退出", p);
+    help_pair(
+        &mut lines,
+        "Ctrl+Q / Ctrl+D",
+        "退出快捷键已禁用（Ctrl+D 仅删除光标处字符）；请使用 /quit 退出",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "/quit（命令行）",
+        "唯一退出方式：空闲直接退出；模型运行/队列非空时弹出确认（停止模型并退出 / 直接退出 / 取消）",
+        p,
+    );
     help_pair(&mut lines, "Ctrl+N", "新建当前后端的会话", p);
     help_pair(&mut lines, "Ctrl+U / K / W", "删除到行首 / 行尾 / 前一个词", p);
     help_pair(&mut lines, "Ctrl+A / E · Home / End", "行首 / 行尾（逻辑行）", p);
@@ -2495,6 +2506,145 @@ pub(super) fn draw_save(frame: &mut Frame, app: &mut App, p: &Palette) {
     frame.render_widget(
         Paragraph::new(footer_keys(
             &[("↑↓/Tab", "选择"), ("Space", "切换"), ("Enter", "保存"), ("Esc", "取消")],
+            p,
+        )),
+        footer_rect,
+    );
+}
+
+// ───────────────────────────── 退出确认 ─────────────────────────────
+
+pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let running = app.any_generating();
+    let title = if app.quit_waiting {
+        "退出 MT · 正在停止模型".to_string()
+    } else if running {
+        "退出 MT · 模型正在运行".to_string()
+    } else if !app.queue.is_empty() {
+        "退出 MT · 有排队请求待处理".to_string()
+    } else {
+        "退出 MT · 待确认审批".to_string()
+    };
+    let modal = draw_modal(frame, p, 90, 18, &title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 5 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if app.quit_waiting {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  {} 正在请求在线 DSH 取消当前回合并保存缓存…", spinner_frame(app.tick)),
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            "  最多等待 2 秒；随后 MT 将退出。请稍候…",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+        let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+        render_window(frame, content_rect, wrap_fit_lines(lines, width), p);
+        let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(" 请稍候…", Style::default().fg(p.muted).bg(p.panel)))),
+            footer_rect,
+        );
+        return;
+    }
+
+    let badge_color = match &app.backend {
+        BackendKind::Strata => p.accent,
+        BackendKind::Dsh => p.purple,
+        BackendKind::Provider(_) => p.accent2,
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {} ", app.backend_display_name()),
+            Style::default().fg(p.bg).bg(badge_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}  ·  {}", app.active_model_label(), app.active_title()),
+            Style::default().fg(p.text).bg(p.panel),
+        ),
+    ]));
+    let running_text = if app.local_generating {
+        "本地模型正在生成回复".to_string()
+    } else if app.dsh_polling {
+        "在线 DSH 回合正在运行".to_string()
+    } else {
+        "当前没有正在运行的模型".to_string()
+    };
+    let mut state_parts = vec![running_text];
+    if !app.queue.is_empty() {
+        state_parts.push(format!("{} 项排队请求待执行", app.queue.len()));
+    }
+    if !app.approval_queue.is_empty() {
+        state_parts.push(format!("{} 项待确认审批", app.approval_queue.len()));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(" 状态：{}", state_parts.join(" · ")),
+        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+    )));
+    for part in wrap_line(
+        "退出只能通过命令行输入 /quit 触发；快捷键（Ctrl+Q / Ctrl+C / Ctrl+D）不再退出应用。请选择退出方式：",
+        width,
+    ) {
+        lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+    }
+    lines.push(Line::from(""));
+
+    let stop_label = if running { "停止模型并退出" } else { "清空队列并退出" };
+    let stop_desc = if app.local_generating {
+        "中止本地生成（标记为已取消），清空排队请求后退出"
+    } else if app.dsh_polling {
+        "向 DSH 请求取消当前回合（最多等待 2 秒），清空排队请求后退出"
+    } else {
+        "清空排队请求并退出 MT"
+    };
+    let direct_desc = if app.dsh_polling {
+        "立即退出；在线 DSH 回合可能继续在远端运行"
+    } else if app.local_generating {
+        "立即退出；本地生成会被中断"
+    } else {
+        "立即退出，不执行排队请求"
+    };
+    let options: [(&str, &str); 3] = [
+        (stop_label, stop_desc),
+        ("直接退出", direct_desc),
+        ("取消", "返回 MT 继续使用（恢复之前的队列状态）"),
+    ];
+    for (idx, (label, desc)) in options.iter().enumerate() {
+        let selected = idx == app.quit_selected;
+        let bg = if selected { p.accent2 } else { p.panel_alt };
+        let fg = if selected { p.bg } else { p.text };
+        let desc_fg = if selected { p.bg } else { p.muted };
+        let mut spans = vec![
+            Span::styled(
+                if selected { " ▸ " } else { "   " },
+                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}. {}", idx + 1, label),
+                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(bg)),
+            Span::styled(
+                truncate_display(desc, width.saturating_sub(34)),
+                Style::default().fg(desc_fg).bg(bg),
+            ),
+        ];
+        fill_row_bg(&mut spans, width, bg);
+        lines.push(Line::from(spans));
+    }
+
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    render_window(frame, content_rect, wrap_fit_lines(lines, width), p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(footer_keys(
+            &[("↑↓", "选择"), ("Enter", "确认"), ("1/2/3", "快捷"), ("Esc", "取消")],
             p,
         )),
         footer_rect,

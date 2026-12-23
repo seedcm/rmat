@@ -86,6 +86,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(OverlayKind::Permissions) => overlays::draw_permissions(frame, app, &p),
         Some(OverlayKind::Queue) => overlays::draw_queue(frame, app, &p),
         Some(OverlayKind::Confirm) => overlays::draw_confirm(frame, app, &p),
+        Some(OverlayKind::Quit) => overlays::draw_quit(frame, app, &p),
         Some(OverlayKind::Rename) => overlays::draw_rename(frame, app, &p),
         Some(OverlayKind::Save) => overlays::draw_save(frame, app, &p),
         None => {}
@@ -105,7 +106,7 @@ fn draw_too_small(frame: &mut Frame, area: Rect, p: &Palette, app: &App) {
             Style::default().fg(p.muted),
         )),
         Line::from(""),
-        Line::from(Span::styled("Ctrl+Q 退出", Style::default().fg(p.muted))),
+        Line::from(Span::styled("输入 /quit 退出", Style::default().fg(p.muted))),
     ];
     let _ = app;
     let inner =
