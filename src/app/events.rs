@@ -192,6 +192,9 @@ impl App {
                         && cached.has_conversation()
                     {
                         self.dsh_title = Some(cached.title.clone());
+                        if !cached.project_path.trim().is_empty() {
+                            self.dsh_project_path = cached.project_path.clone();
+                        }
                         self.dsh_messages = cached.messages.clone();
                         self.dsh_run_state = DshRunState::default();
                     } else {
@@ -239,9 +242,17 @@ impl App {
                         && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
                     {
                         self.dsh_title = Some(found.title.clone());
+                        if self.dsh_project_path.trim().is_empty()
+                            && let Some(cwd) = found.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty())
+                        {
+                            self.dsh_project_path = cwd.to_string();
+                        }
                         if !self.dsh_messages.is_empty() {
                             self.save_dsh_cache();
                         }
+                    }
+                    if self.overlay == Some(OverlayKind::Projects) {
+                        self.refresh_projects_view();
                     }
                     if self.overlay == Some(OverlayKind::Sessions) && self.backend == BackendKind::Dsh
                         || self.overlay == Some(OverlayKind::Sessions)

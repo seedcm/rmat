@@ -23,6 +23,9 @@ pub struct Session {
     pub remote_id: Option<String>,
     #[serde(default)]
     pub model: String,
+    /// 会话所属项目地址（本地路径；DSH 会话创建时作为远端 cwd，也支持本地项目分组）。
+    #[serde(default)]
+    pub project_path: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -48,6 +51,7 @@ impl Session {
             backend: backend.into(),
             remote_id: None,
             model: model.into(),
+            project_path: String::new(),
             created_at: now,
             updated_at: now,
             messages: Vec::new(),
@@ -59,6 +63,7 @@ impl Session {
         session_id: &str,
         title: &str,
         model: &str,
+        project_path: &str,
         messages: Vec<Message>,
         existing: Option<&Session>,
     ) -> Self {
@@ -70,6 +75,11 @@ impl Session {
             backend: "dsh".to_string(),
             remote_id: Some(session_id.to_string()),
             model: model.to_string(),
+            project_path: if project_path.trim().is_empty() {
+                existing.map(|s| s.project_path.clone()).unwrap_or_default()
+            } else {
+                project_path.trim().to_string()
+            },
             created_at,
             updated_at: now,
             messages,
@@ -113,6 +123,7 @@ pub struct SessionMeta {
     pub title: String,
     pub backend: String,
     pub model: String,
+    pub project_path: String,
     pub updated_at: i64,
     pub message_count: usize,
     pub preview: String,
@@ -209,6 +220,7 @@ impl SessionStore {
                     title: session.title,
                     backend: session.backend,
                     model: session.model,
+                    project_path: session.project_path,
                     updated_at: session.updated_at,
                     message_count,
                     preview,
@@ -259,6 +271,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mt-session-test-{}", uuid::Uuid::new_v4()));
         let store = SessionStore::new(root.join("sessions"));
         let mut s = Session::new("strata", "qwen4");
+        s.project_path = "/tmp/demo-project".to_string();
         assert!(!s.has_conversation());
         s.messages.push(Message::user("帮我看看 Rust 项目里的测试情况如何"));
         s.messages.push(Message::assistant("好的"));
@@ -268,9 +281,29 @@ mod tests {
         store.save(&s).unwrap();
         let loaded = store.load(&s.id).unwrap().unwrap();
         assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.project_path, "/tmp/demo-project");
         let list = store.list();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, s.id);
+        assert_eq!(list[0].project_path, "/tmp/demo-project");
+        let cached = Session::dsh_cache(
+            "remote-1",
+            "远程会话",
+            "demo/m",
+            "/remote/project",
+            vec![Message::user("hi")],
+            None,
+        );
+        assert_eq!(cached.project_path, "/remote/project");
+        let updated = Session::dsh_cache(
+            "remote-1",
+            "远程会话",
+            "demo/m",
+            "",
+            vec![Message::user("hi")],
+            Some(&cached),
+        );
+        assert_eq!(updated.project_path, "/remote/project");
         assert!(store.load("../../etc/passwd").unwrap().is_none());
         store.delete(&s.id).unwrap();
         assert!(store.list().is_empty());

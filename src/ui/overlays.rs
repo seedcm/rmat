@@ -14,7 +14,10 @@ use crate::model::{Message, Role};
 use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
 use crate::theme::Palette;
-use crate::util::{format_amount, human_tokens, plain_title, spinner_frame, truncate_display, wrap_line};
+use crate::util::{
+    format_amount, human_tokens, plain_title, relative_time, spinner_frame, truncate_display, truncate_path,
+    wrap_line,
+};
 
 struct Modal {
     inner: Rect,
@@ -261,6 +264,19 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• /rename [新名称]：不带参数弹出重命名输入框，带参数直接修改当前会话名；本地/提供方会话立即保存，DSH 会话通过 session/rename 同步远端（离线时仅更新本地缓存）。",
         "• /save [路径]：不带参数弹出保存弹窗（路径可编辑，可选包含思考过程与工具调用摘要）；带路径直接保存。支持 ~、相对/绝对路径、已有目录或以 / 结尾（自动追加文件名）；无扩展名自动补 .md；.json 导出完整结构化消息，.txt 纯文本，其余为 Markdown。",
         "• 默认保存到 ~/mt-exports；文件以 0600 权限原子写入；DSH 在线时会先从远端拉取最多 200 条消息再导出。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "项目地址与项目会话", p);
+    for text in [
+        "• /project [项目路径]：不带参数打开项目选择器；带路径直接设置当前会话的项目地址（自动去除首尾空白与末尾 /），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中。",
+        "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，显示会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；R 刷新；Esc 关闭。",
+        "• 历史记录（F3）：每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除筛选显示全部会话与新建入口。",
+        "• 本地 Strata / 自定义提供方：项目地址是本地元数据，用于项目分组、筛选与当前后端新建会话继承；发送消息后随会话保存。",
+        "• 在线 DSH：新会话当前项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话的工作目录由创建时固定，修改项目地址仅更新本地项目标记与缓存；连接后远端 cwd 会自动同步到项目列表。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -708,7 +724,12 @@ fn wrap_fit_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>>
 
 pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let count = app.history_entries.iter().filter(|e| !e.is_new).count();
-    let title = format!("历史聊天记录 · 共 {count} 条 · Enter 打开");
+    let title = if let Some(filter) = &app.history_project_filter {
+        let label = if filter.is_empty() { "（未设置项目）".to_string() } else { filter.clone() };
+        format!("历史聊天记录 · 项目 {} · 共 {count} 条 · P 切换项目", truncate_display(&label, 42))
+    } else {
+        format!("历史聊天记录 · 共 {count} 条 · Enter 打开")
+    };
     let modal = draw_modal(frame, p, 124, 32, &title, p.accent);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 40 {
@@ -724,8 +745,13 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
 
     if app.history_entries.is_empty() {
+        let empty_msg = if app.history_project_filter.is_some() {
+            "该项目下暂无历史会话；按 P 切换项目或 R 刷新。"
+        } else {
+            "暂无历史记录。"
+        };
         frame.render_widget(
-            Paragraph::new(Span::styled("暂无历史记录。", Style::default().fg(p.muted).bg(p.panel))),
+            Paragraph::new(Span::styled(empty_msg, Style::default().fg(p.muted).bg(p.panel))),
             list_rect,
         );
     } else {
@@ -818,6 +844,17 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
         for part in wrap_line(&entry.detail, preview_w) {
             lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
         }
+        let project_label = if entry.project_path.trim().is_empty() {
+            "（未设置项目）".to_string()
+        } else {
+            entry.project_path.clone()
+        };
+        for part in wrap_line(&format!("项目：{project_label}"), preview_w) {
+            lines.push(Line::from(Span::styled(
+                part,
+                Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+            )));
+        }
         lines.push(Line::from(""));
         if entry.is_new {
             lines.extend(wrapped_line(
@@ -878,6 +915,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("PgUp/PgDn", "预览"),
             ("Enter", "打开/新建"),
             ("N", "新建"),
+            ("P", "项目"),
             ("R", "刷新"),
             ("Esc", "关闭"),
         ],
@@ -2649,4 +2687,183 @@ pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
         )),
         footer_rect,
     );
+}
+
+// ───────────────────────────── 项目会话选择 ─────────────────────────────
+
+pub(super) fn draw_projects(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 108, 30, "项目会话 · 按项目地址查看与选择", p.accent2);
+    let inner = modal.inner;
+    if inner.height < 5 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    let badge_color = match &app.backend {
+        BackendKind::Strata => p.accent,
+        BackendKind::Dsh => p.purple,
+        BackendKind::Provider(_) => p.accent2,
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {} ", app.backend_display_name()),
+            Style::default().fg(p.bg).bg(badge_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}  ·  {}", app.active_model_label(), app.active_title()),
+            Style::default().fg(p.text).bg(p.panel),
+        ),
+    ]));
+    let current = app.current_project_path();
+    let current_label = if current.is_empty() { "（未设置）".to_string() } else { current.clone() };
+    for part in wrap_line(&format!(" 当前会话项目：{current_label}"), width) {
+        lines.push(Line::from(Span::styled(
+            part,
+            Style::default()
+                .fg(if current.is_empty() { p.muted } else { p.accent })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if let Some(editor) = &app.projects_editor {
+        for part in wrap_line(&format!(" 编辑项目地址：{}", editor_with_cursor(editor)), width) {
+            lines.push(Line::from(Span::styled(
+                part,
+                Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            " Enter 保存 · Esc 取消 · 留空清除项目地址 · 支持粘贴（建议使用绝对路径）",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else if app.backend == BackendKind::Dsh && app.dsh_active_session.is_some() {
+        lines.push(Line::from(Span::styled(
+            " DSH 已有会话的远端工作目录由创建时确定；此处修改仅作本地项目标记与项目分组。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else if app.backend == BackendKind::Dsh {
+        lines.push(Line::from(Span::styled(
+            " 新 DSH 会话的项目地址将作为远端会话的工作目录（cwd）。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            " 项目地址用于将会话按项目分组与筛选；本地 Strata / 提供方会话仅作本地标记。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " 项目列表 · Enter 查看该项目会话 · S 设为当前会话项目 · E 编辑当前项目地址",
+        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+    )));
+
+    let len = app.project_entries.len();
+    if len == 0 {
+        lines.push(Line::from(Span::styled(
+            " 暂无项目记录：按 E 为当前会话设置项目地址。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        let list_top = lines.len();
+        let visible = content_h.saturating_sub(list_top).max(1);
+        let sel = app.projects_selected.min(len - 1);
+        let mut start = app.projects_scroll.min(len.saturating_sub(1));
+        if sel < start {
+            start = sel;
+        } else if sel >= start + visible {
+            start = sel + 1 - visible;
+        }
+        app.projects_scroll = start;
+        for idx in start..(start + visible).min(len) {
+            let entry = &app.project_entries[idx];
+            let selected = idx == sel;
+            let bg = if selected { p.panel_alt } else { p.panel };
+            let marker_color = if selected { p.accent } else { p.border };
+            let filter_active = match &app.history_project_filter {
+                None => entry.all,
+                Some(filter) => !entry.all && entry.path == *filter,
+            };
+            let mut stats = format!("{} 个会话", entry.count);
+            if entry.count > 0 && entry.latest > 0 {
+                stats.push_str(&format!(" · {}", relative_time(entry.latest)));
+            }
+            if entry.current {
+                stats.push_str(" · 当前会话");
+            }
+            if filter_active && !entry.all {
+                stats.push_str(" · 筛选中");
+            }
+            let stats_shown = truncate_display(&stats, 31);
+            let stats_w = UnicodeWidthStr::width(stats_shown.as_str());
+            let name_budget = width.saturating_sub(2 + stats_w + 2);
+            let name = if entry.all {
+                "全部项目".to_string()
+            } else if entry.path.is_empty() {
+                "（未设置项目）".to_string()
+            } else {
+                truncate_path(&entry.path, name_budget)
+            };
+            let name_shown =
+                if entry.all || entry.path.is_empty() { truncate_display(&name, name_budget) } else { name };
+            let mut spans = vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default().fg(marker_color).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    name_shown,
+                    Style::default()
+                        .fg(if selected { p.accent } else { p.text })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            let used: usize = spans.iter().map(span_width).sum();
+            let gap = width.saturating_sub(used + stats_w);
+            if gap > 0 {
+                spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bg)));
+            }
+            spans.push(Span::styled(
+                stats_shown,
+                Style::default()
+                    .fg(if filter_active {
+                        p.accent2
+                    } else if entry.current {
+                        p.green
+                    } else {
+                        p.muted
+                    })
+                    .bg(bg),
+            ));
+            fill_row_bg(&mut spans, width, bg);
+            lines.push(Line::from(spans));
+        }
+    }
+
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines.into_iter().take(content_h).collect::<Vec<_>>()))
+            .style(Style::default().bg(p.panel)),
+        content_rect,
+    );
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = if app.projects_editor.is_some() {
+        footer_keys(&[("Enter", "保存"), ("Esc", "取消编辑")], p)
+    } else {
+        footer_keys(
+            &[
+                ("↑↓", "选择"),
+                ("Enter", "查看会话"),
+                ("E", "编辑项目"),
+                ("S", "设为当前"),
+                ("R", "刷新"),
+                ("Esc", "关闭"),
+            ],
+            p,
+        )
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
 }

@@ -26,6 +26,7 @@ impl App {
                 OverlayKind::Quit => self.handle_quit_key(key),
                 OverlayKind::Rename => self.handle_rename_key(key),
                 OverlayKind::Save => self.handle_save_key(key),
+                OverlayKind::Projects => self.handle_projects_key(key),
             }
             return;
         }
@@ -110,6 +111,12 @@ impl App {
                     && state.focus == 0
                 {
                     state.path.insert_str(&text.replace(['\r', '\n'], " "));
+                }
+                return;
+            }
+            Some(OverlayKind::Projects) if self.projects_editor.is_some() => {
+                if let Some(ed) = self.projects_editor.as_mut() {
+                    ed.insert_str(&text.replace(['\r', '\n'], " "));
                 }
                 return;
             }
@@ -563,6 +570,53 @@ impl App {
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => self.new_session(),
+            KeyCode::Char('p') | KeyCode::Char('P') => self.open_project_overlay(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_projects_key(&mut self, key: KeyEvent) {
+        if self.projects_editor.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.projects_editor = None;
+                }
+                KeyCode::Enter => self.save_project_edit(),
+                _ => {
+                    if let Some(ed) = self.projects_editor.as_mut() {
+                        let _ = edit_buffer(ed, key, false);
+                    }
+                }
+            }
+            return;
+        }
+        let len = self.project_entries.len().max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.projects_editor = None;
+                self.overlay = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.projects_selected = self.projects_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.projects_selected = (self.projects_selected + 1).min(len - 1);
+            }
+            KeyCode::PageUp => self.projects_selected = self.projects_selected.saturating_sub(8),
+            KeyCode::PageDown => self.projects_selected = (self.projects_selected + 8).min(len - 1),
+            KeyCode::Home => self.projects_selected = 0,
+            KeyCode::End => self.projects_selected = len - 1,
+            KeyCode::Enter => self.open_selected_project_sessions(),
+            KeyCode::Char('e') | KeyCode::Char('E') => self.open_project_edit(),
+            KeyCode::Char('s') | KeyCode::Char('S') => self.apply_selected_project_as_current(),
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.refresh_local_sessions();
+                if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
+                    self.spawn_refresh_dsh_sessions();
+                }
+                self.refresh_projects_view();
+                self.toast(ToastLevel::Info, "正在刷新项目会话列表…");
+            }
             _ => {}
         }
     }

@@ -121,6 +121,8 @@ MT 校验 `type`、`rpcId` 与 `result.ok`，并将 `error.code/message` 包装�
 
 `session/list` 中 `origin == "subagent"` 或带 `parentSessionId` 的子代理会话会被过滤掉。
 
+MT 创建新 DSH 会话时，将当前会话的项目地址（`[project_path]`；未设置时回退 `[permissions].workspace` / `[dsh].default_cwd`）作为 `session/create` 的 `cwd`；`session/list` 返回的 `cwd` 会自动补入 MT 的项目列表与会话项目地址。已有 DSH 会话的工作目录创建后固定，MT 中修改项目地址只更新本地项目标记。
+
 `session/list` 的 `projections.values.tokenUsage` 给出会话累计用量（`uncachedInputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`），MT 将其解析到 `DshSessionSummary.token_usage`，用于头部 Σ token、F3 历史详情与 F8 用量面板。
 
 `session/list` 的 `projections.values.permissions.currentValue` 给出当前会话的权限预设（例如 `read-only` / `workspace-write` / `danger-full-access` / 主机自定义预设 / `custom`），MT 将其解析到 `DshSessionSummary.permission` 用于权限面板展示与发送前比较。

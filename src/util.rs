@@ -166,6 +166,33 @@ pub fn plain_title(text: &str) -> String {
     if cleaned.is_empty() { "未命名会话".to_string() } else { cleaned }
 }
 
+/// 路径的紧凑展示：超宽时保留末尾（项目名在末尾更易辨认），前面加省略号。
+pub fn truncate_path(path: &str, max_width: usize) -> String {
+    let path = path.trim();
+    if max_width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(path) <= max_width {
+        return path.to_string();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let budget = max_width - 1;
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in path.chars().rev() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        tail.push(ch);
+    }
+    tail.reverse();
+    format!("…{}", tail.into_iter().collect::<String>())
+}
+
 /// 金额字符串的展示规整：最多保留 4 位小数并去掉末尾多余的 0（解析失败时原样返回）。
 pub fn format_amount(raw: &str) -> String {
     match raw.trim().parse::<f64>() {
@@ -216,6 +243,10 @@ mod tests {
         assert_eq!(format_amount("42.50"), "42.5");
         assert_eq!(format_amount("abc"), "abc");
         assert_eq!(plain_title("**你好** `世界`\n# 标题"), "你好 世界  标题");
+        assert_eq!(truncate_path("/home/user/projects/demo", 25), "/home/user/projects/demo");
+        assert_eq!(truncate_path("/home/user/projects/demo", 12), "…ojects/demo");
+        assert_eq!(truncate_path("/abcdef", 1), "…");
+        assert_eq!(truncate_path("/abcdef", 0), "");
         assert_eq!(plain_title("   "), "未命名会话");
         assert_eq!(human_tokens(6_245_071_563), "6.25B");
         assert_eq!(human_tokens(2_500_000), "2.5M");

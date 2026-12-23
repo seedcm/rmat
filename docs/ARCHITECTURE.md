@@ -17,11 +17,12 @@ src/
 ├── tui.rs         终端初始化、EventStream + mpsc + tick 循环、清理
 ├── app.rs         App 状态、构造、硬件/参数、提供方、Strata、DSH、历史、命令入口
 ├── app/
-│   ├── keys.rs    所有键位处理、输入编辑与 15 个弹层交互
+│   ├── keys.rs    所有键位处理、输入编辑与 16 个弹层交互
 │   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名）
 │   ├── queue.rs   排队、自动续跑、编辑/排序/删除、DSH 审批弹窗与回传
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
-│   └── session_ops.rs  重命名当前会话与导出聊天记录
+│   ├── session_ops.rs  重命名当前会话与导出聊天记录
+│   └── project.rs      会话项目地址、项目分组与按项目筛选会话
 ├── permissions.rs 工具类别分类、权限预设展示与范围判断
 ├── dsh_stream.rs  $events WebSocket 客户端、mux 帧与 waterfall 解析
 ├── sysmon.rs      CPU/GPU/显存/内存/磁盘与温度实时采样
@@ -31,7 +32,7 @@ src/
 ├── config.rs      配置、路径、DshAccount、BackendKind、ModelParams、ProviderConfig、PermissionsConfig
 ├── theme.rs       aurora / ember / mono 三套配色
 ├── model.rs       Message / MessageStats / TokenTotals、DSH 事件→消息、上下文预算裁剪
-├── session.rs     会话持久化（backend 标记、DSH 缓存）、输入历史
+├── session.rs     会话持久化（backend 标记、project_path、DSH 缓存）、输入历史
 ├── strata.rs      Strata CLI 发现、/v1 探测、runtime start/stop/restart/verify
 ├── openai.rs      OpenAI 兼容流式客户端：SSE 解析、请求参数构造、stream_options 重试
 ├── dsh.rs         DSH /connect 握手、RPC 信封、session/*、commands/execute、permissionPresets/*、account/*
@@ -39,7 +40,7 @@ src/
 ├── util.rs        折行、截断、标题清理、金额与 token 格式
 └── ui/
     ├── mod.rs     主布局：侧栏（含实时监控）、头部、左右分栏对话区、排队固定区、输入区、状态栏、命令菜单
-    └── overlays.rs 帮助/登录/Strata/历史/模型/DSH/参数/权限/队列/审批/退出确认/重命名/保存/用量余额/后端提供方
+    └── overlays.rs 帮助/登录/Strata/历史/项目会话/模型/DSH/参数/权限/队列/审批/退出确认/重命名/保存/用量余额/后端提供方
 ```
 
 ## 3. 后端模型
@@ -148,12 +149,21 @@ src/
   3. **取消**：关闭弹层，恢复原队列暂停状态与待确认审批（必要时自动派发下一条）。
 - `tui.rs` 检测到 `should_quit` 后调用 `App::shutdown` 退出；外部 shell 命令/kill 仍可结束进程（非应用内退出路径）。
 
+### 5.13 项目地址与项目会话
+
+- 数据：`Session.project_path`（本地会话与 DSH 缓存持久化，旧数据缺省为空）；App 维护 `dsh_project_path`（当前/待创建 DSH 会话项目）、`history_project_filter: Option<String>`（None=全部；Some(path) 精确筛选，Some("") 表示未设置项目）、`project_entries`（全部项目 + 各项目分组）、`projects_selected/scroll` 与 `projects_editor`。
+- 设置：`/project <路径>` 调用 `set_current_project_path`（规整空白、非根路径去末尾 /）；本地会话更新 `local_session.project_path` 并在有内容时保存；DSH 更新 `dsh_project_path`，有活动会话时保存本地缓存；新 DSH 会话发送首条消息时若 `dsh_project_path` 非空则作为 `session/create` 的 `cwd`（否则回退 permissions.workspace/dsh.default_cwd）；已有 DSH 会话加载时从缓存或 summary.cwd 恢复项目；`DshSessionsRefreshed` 在项目为空时补入远端 cwd，不覆盖非空本地标记。
+- 分组与筛选：`rebuild_history_entries` 为每条 HistoryEntry 写入 `project_path`（本地缓存、DSH 缓存/远端 cwd、新建行），同时按非 new 条目统计 `project_entries`（All 行 + 各项目 count/latest/current，当前项目若无会话也保留 count=0）；若 `history_project_filter` 为 Some，则 `history_entries` 仅保留精确匹配的非 new 条目。`open_history_overlay`（F3）清空筛选；项目选择器 Enter 调用 `open_history_overlay_for_project` 设置筛选；历史界面 P 调用 `open_project_overlay` 切换项目。
+- 项目选择器（`OverlayKind::Projects`）：`draw_projects` 显示当前会话项目 + 编辑态 + 项目列表（truncate_path 保留路径末尾）；按键 ↑↓/PgUp/PgDn/Home/End 选择、Enter 查看筛选历史、E 编辑当前项目、S 设为当前项目、R 刷新（本地会话 + DSH 会话列表重建）、Esc 关闭。项目编辑态使用单行 InputEditor（禁止换行，支持粘贴）。
+- 继承：`new_local_session` 继承当前 `local_session.project_path`；`new_dsh_session` 保留 `dsh_project_path`；`clear_local` 只清对话保留项目；`Session::dsh_cache` 空项目参数时保留已有缓存项目路径。
+- UI：侧栏高度 ≥34 时显示「项目 · <当前项目或未设置>」（`truncate_path` 保留末尾）；历史预览显示 `项目：<路径>`；项目选择器列表显示会话数/最近时间/当前会话/筛选中；`/status` 输出当前项目。
+
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。主区垂直约束依次为：头部 3 行、对话区（Min 3）、排队固定区（仅队列非空：min(队列长度,4)+2 行）、输入框（1–6 行 + 边框）、状态栏 1 行。命令菜单向上覆盖于输入框上方。
 - 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 60% 执行过程与结果、右思考过程），各自独立滚动（`scroll` / `think_scroll`）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
 - 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、状态和快捷键提示；行内容为选中标记 + 编号 + 摘要文本，选中行反色。
-- 弹层共 15 个：帮助、登录、Strata、历史、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
+- 弹层共 16 个：帮助、登录、Strata、历史、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
 - 系统监控侧栏与欢迎页信息（硬件/参数/权限/队列/导出提示）均实时读取 App 状态。
 
 ## 7. 持久化
@@ -170,6 +180,6 @@ src/
 
 ## 8. 测试策略
 
-- **79 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **80 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

@@ -16,7 +16,7 @@ use crate::model::{Message, MessageStats, Role};
 use crate::strata::StrataLifecycle;
 use crate::sysmon;
 use crate::theme::Palette;
-use crate::util::{human_tokens, plain_title, spinner_frame, truncate_display, wrap_line};
+use crate::util::{human_tokens, plain_title, spinner_frame, truncate_display, truncate_path, wrap_line};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let p = app.theme.palette();
@@ -89,6 +89,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(OverlayKind::Quit) => overlays::draw_quit(frame, app, &p),
         Some(OverlayKind::Rename) => overlays::draw_rename(frame, app, &p),
         Some(OverlayKind::Save) => overlays::draw_save(frame, app, &p),
+        Some(OverlayKind::Projects) => overlays::draw_projects(frame, app, &p),
         None => {}
     }
 }
@@ -166,6 +167,21 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
     )));
     lines.extend(monitor_lines(app, p, w));
+    if area.height >= 34 {
+        let project = app.current_project_path();
+        let line = if project.is_empty() {
+            Line::from(Span::styled("项目 · 未设置", Style::default().fg(p.muted)))
+        } else {
+            Line::from(vec![
+                Span::styled("项目 · ", Style::default().fg(p.muted)),
+                Span::styled(
+                    truncate_path(&project, w.saturating_sub(7)),
+                    Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
+                ),
+            ])
+        };
+        lines.push(line);
+    }
     lines.push(Line::from(""));
 
     // 后端卡片

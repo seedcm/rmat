@@ -5,6 +5,7 @@
 mod events;
 mod keys;
 pub(crate) mod perm;
+mod project;
 mod queue;
 mod session_ops;
 
@@ -76,6 +77,7 @@ pub enum OverlayKind {
     Quit,
     Rename,
     Save,
+    Projects,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +273,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/permissions",
         desc: "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围（F9）",
     },
+    CommandSpec {
+        name: "project",
+        usage: "/project [项目路径]",
+        desc: "设置当前会话项目地址；不带参数打开项目会话选择器（按项目查看/选择会话）",
+    },
     CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
     CommandSpec {
@@ -333,7 +340,20 @@ pub struct HistoryEntry {
     pub messages: Vec<Message>,
     pub current: bool,
     pub remote_only: bool,
+    /// 该会话所属项目地址（本地路径 / DSH 工作目录）。
+    pub project_path: String,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectEntry {
+    /// true 表示「全部项目」聚合行。
+    pub all: bool,
+    pub path: String,
+    pub count: usize,
+    pub latest: i64,
+    /// 当前会话的项目地址等于该行路径。
+    pub current: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -618,6 +638,14 @@ pub struct App {
     pub permissions_editor: Option<InputEditor>,
     pub rename_editor: InputEditor,
     pub save_state: Option<SaveState>,
+
+    // 会话项目地址与项目会话选择
+    pub dsh_project_path: String,
+    pub history_project_filter: Option<String>,
+    pub project_entries: Vec<ProjectEntry>,
+    pub projects_selected: usize,
+    pub projects_scroll: usize,
+    pub projects_editor: Option<InputEditor>,
 }
 
 impl App {
@@ -678,6 +706,11 @@ impl App {
         let dsh_selected_model = DshModelSelection::parse_config(&config.dsh.model);
         let show_sidebar = config.ui.show_sidebar;
         let show_reasoning = config.ui.show_reasoning;
+        let initial_dsh_project = if !config.permissions.workspace.trim().is_empty() {
+            config.permissions.workspace.trim().to_string()
+        } else {
+            config.dsh.default_cwd.trim().to_string()
+        };
 
         Self {
             http,
@@ -778,6 +811,12 @@ impl App {
             permissions_editor: None,
             rename_editor: InputEditor::new(Vec::new()),
             save_state: None,
+            dsh_project_path: initial_dsh_project,
+            history_project_filter: None,
+            project_entries: Vec::new(),
+            projects_selected: 0,
+            projects_scroll: 0,
+            projects_editor: None,
         }
     }
 
@@ -1134,9 +1173,20 @@ impl App {
             .filter(|t| !t.trim().is_empty() && t != "未命名会话")
             .unwrap_or_else(|| title_for_messages(&self.dsh_messages));
         let model = self.dsh_selected_model.as_ref().map(|m| m.to_config_string()).unwrap_or_default();
+        let project = if !self.dsh_project_path.trim().is_empty() {
+            self.dsh_project_path.trim().to_string()
+        } else {
+            self.dsh_sessions.iter().find(|s| s.id == active).and_then(|s| s.cwd.clone()).unwrap_or_default()
+        };
         let existing = self.store.load(&active).ok().flatten();
-        let session =
-            Session::dsh_cache(&active, &title, &model, self.dsh_messages.clone(), existing.as_ref());
+        let session = Session::dsh_cache(
+            &active,
+            &title,
+            &model,
+            &project,
+            self.dsh_messages.clone(),
+            existing.as_ref(),
+        );
         if let Err(e) = self.store.save(&session) {
             self.toast(ToastLevel::Warn, format!("保存 DSH 历史缓存失败：{e}"));
         }
@@ -1842,7 +1892,9 @@ impl App {
         }
         let kind = self.backend.clone();
         let model = self.default_model_for_backend(&kind);
+        let project = self.local_session.project_path.clone();
         self.local_session = Session::new(kind.key(), model);
+        self.local_session.project_path = project;
         self.scroll = 0;
         self.think_scroll = 0;
         self.refresh_local_sessions();
@@ -2090,10 +2142,13 @@ impl App {
         };
         self.dsh_active_session = Some(session_id.clone());
         let summary = self.dsh_sessions.iter().find(|s| s.id == session_id).cloned();
-        let title = summary.as_ref().map(|s| s.title.clone()).or_else(|| {
-            self.store.load(&session_id).ok().flatten().filter(|s| s.has_conversation()).map(|s| s.title)
-        });
+        let cached = self.store.load(&session_id).ok().flatten().filter(|s| s.has_conversation());
+        let title =
+            summary.as_ref().map(|s| s.title.clone()).or_else(|| cached.as_ref().map(|s| s.title.clone()));
         let model = summary.as_ref().and_then(|s| s.model.clone());
+        let cached_project = cached.as_ref().map(|s| s.project_path.clone()).unwrap_or_default();
+        let remote_cwd = summary.as_ref().and_then(|s| s.cwd.clone()).unwrap_or_default();
+        self.dsh_project_path = if !cached_project.trim().is_empty() { cached_project } else { remote_cwd };
         self.dsh_title = title.clone();
         self.dsh_loading_session = true;
         self.dsh_messages = vec![Message::system("正在载入 DSH 会话…")];
@@ -2167,18 +2222,30 @@ impl App {
         }
         let Some(client) = self.dsh_client.clone() else { return false };
         let request_text = text.trim().to_string();
-        // 工作区范围：权限设置里的工作区优先，其次兼容旧的 dsh.default_cwd。
-        let workspace = if !self.config.permissions.workspace.trim().is_empty() {
+        let existing = self.dsh_active_session.clone();
+        // 会话项目地址（新 DSH 会话作为 cwd）：优先当前会话项目地址，其次权限工作区/旧 default_cwd。
+        let fallback_project = if !self.config.permissions.workspace.trim().is_empty() {
             self.config.permissions.workspace.trim().to_string()
         } else {
             self.config.dsh.default_cwd.trim().to_string()
         };
-        let cwd = (!workspace.is_empty()).then_some(workspace);
+        let project_for_session = if !self.dsh_project_path.trim().is_empty() {
+            self.dsh_project_path.trim().to_string()
+        } else {
+            fallback_project
+        };
+        if existing.is_none() && self.dsh_project_path.trim().is_empty() && !project_for_session.is_empty() {
+            self.dsh_project_path = project_for_session.clone();
+        }
+        let cwd = if existing.is_none() && !project_for_session.is_empty() {
+            Some(project_for_session)
+        } else {
+            None
+        };
         let permission_preset = self.config.permissions.dsh_preset.trim().to_string();
         let existing_permission = self.current_dsh_permission();
         let selected_model = self.dsh_selected_model.clone();
         let catalog_default = self.dsh_catalog.as_ref().and_then(|c| c.default_selection());
-        let existing = self.dsh_active_session.clone();
         let poll_interval = Duration::from_millis(self.config.dsh.poll_interval_ms.clamp(100, 5000));
         let wait_timeout = Duration::from_secs(self.config.dsh.wait_timeout_secs.clamp(30, 7200));
 
@@ -2320,6 +2387,7 @@ impl App {
     // ───────────────────────────── 历史聊天记录 ─────────────────────────────
 
     pub(crate) fn open_history_overlay(&mut self) {
+        self.history_project_filter = None;
         if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
             self.spawn_refresh_dsh_sessions();
         }
@@ -2336,6 +2404,7 @@ impl App {
     }
 
     pub(crate) fn rebuild_history_entries(&mut self) {
+        let current_project = self.current_project_path();
         let mut entries: Vec<HistoryEntry> = Vec::new();
         let new_entry = HistoryEntry {
             is_new: true,
@@ -2351,6 +2420,7 @@ impl App {
             messages: Vec::new(),
             current: false,
             remote_only: false,
+            project_path: current_project.clone(),
             updated_at: i64::MAX,
         };
         let cached = self.store.list_sessions();
@@ -2376,6 +2446,7 @@ impl App {
                 relative_time(session.updated_at)
             );
             let preview = session.preview();
+            let project_path = session.project_path.clone();
             entries.push(HistoryEntry {
                 is_new: false,
                 backend,
@@ -2386,6 +2457,7 @@ impl App {
                 messages: session.messages,
                 current: is_current,
                 remote_only: false,
+                project_path,
                 updated_at: session.updated_at,
             });
         }
@@ -2396,6 +2468,11 @@ impl App {
                     .iter_mut()
                     .find(|e| !e.is_new && e.backend == BackendKind::Dsh && e.key == remote.id)
                 {
+                    if existing.project_path.trim().is_empty()
+                        && let Some(cwd) = remote.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty())
+                    {
+                        existing.project_path = cwd.to_string();
+                    }
                     if (!remote.title.trim().is_empty() && remote.title != "未命名会话")
                         || existing.title.is_empty()
                     {
@@ -2436,6 +2513,7 @@ impl App {
                         messages: Vec::new(),
                         current: self.dsh_active_session.as_deref() == Some(remote.id.as_str()),
                         remote_only: true,
+                        project_path: remote.cwd.clone().unwrap_or_default(),
                         updated_at: remote.updated_at,
                     });
                 }
@@ -2457,7 +2535,54 @@ impl App {
         entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
         let mut all = vec![new_entry];
         all.extend(entries);
-        self.history_entries = all;
+
+        // 项目分组统计（含远端未缓存 DSH 会话的 cwd），用于项目会话选择器。
+        let total = all.iter().filter(|e| !e.is_new).count();
+        let latest_all = all.iter().filter(|e| !e.is_new).map(|e| e.updated_at).max().unwrap_or(0);
+        let mut groups: HashMap<String, (usize, i64)> = HashMap::new();
+        for e in all.iter().filter(|e| !e.is_new) {
+            let slot = groups.entry(e.project_path.clone()).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 = slot.1.max(e.updated_at);
+        }
+        if !current_project.is_empty() {
+            groups.entry(current_project.clone()).or_insert((0, now_millis()));
+        }
+        let mut project_entries = vec![ProjectEntry {
+            all: true,
+            path: String::new(),
+            count: total,
+            latest: latest_all,
+            current: false,
+        }];
+        let mut rows: Vec<ProjectEntry> = groups
+            .into_iter()
+            .map(|(path, (count, latest))| ProjectEntry {
+                all: false,
+                current: !current_project.is_empty() && path == current_project,
+                path,
+                count,
+                latest,
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let a_empty = a.path.is_empty();
+            let b_empty = b.path.is_empty();
+            a_empty.cmp(&b_empty).then_with(|| b.latest.cmp(&a.latest)).then_with(|| a.path.cmp(&b.path))
+        });
+        project_entries.extend(rows);
+        self.project_entries = project_entries;
+        if self.projects_selected >= self.project_entries.len() {
+            self.projects_selected = self.project_entries.len().saturating_sub(1);
+        }
+
+        // 按项目筛选历史记录（筛选时不显示「新建会话」行）。
+        let visible: Vec<HistoryEntry> = if let Some(filter) = &self.history_project_filter {
+            all.into_iter().filter(|e| !e.is_new && e.project_path == *filter).collect()
+        } else {
+            all
+        };
+        self.history_entries = visible;
         if self.history_selected >= self.history_entries.len() {
             self.history_selected = self.history_entries.len().saturating_sub(1);
         }
@@ -2518,6 +2643,7 @@ impl App {
                     self.backend = BackendKind::Dsh;
                     self.dsh_active_session = Some(entry.key.clone());
                     self.dsh_title = Some(entry.title.clone());
+                    self.dsh_project_path = entry.project_path.clone();
                     self.dsh_messages = entry.messages.clone();
                     self.dsh_run_state = DshRunState::default();
                     self.dsh_polling = false;
@@ -2867,6 +2993,15 @@ impl App {
             "reasoning" => self.toggle_reasoning(),
             "usage" => self.open_usage_overlay(),
             "permissions" | "perm" => self.open_permissions_overlay(),
+            "project" | "projects" => {
+                let arg = args.trim();
+                if arg.is_empty() {
+                    self.open_project_overlay();
+                } else {
+                    self.set_current_project_path(arg);
+                    self.refresh_projects_view();
+                }
+            }
             "queue" => self.open_queue_overlay(),
             "rename" => {
                 let arg = args.trim();
@@ -2918,6 +3053,11 @@ impl App {
             self.providers.iter().filter(|p| p.config.kind == ProviderKind::Local).count(),
             self.config.params.summary(),
             if self.config.params.auto { "自动" } else { "手动" }
+        ));
+        let project = self.current_project_path();
+        lines.push(format!(
+            "• 当前会话项目：{}（/project 修改；F3/项目选择器可按项目查看会话）",
+            if project.is_empty() { "未设置".to_string() } else { project }
         ));
         lines.push(format!(
             "• 权限范围：{}；当前 DSH 会话权限：{}（F9 调整）",
@@ -3119,7 +3259,8 @@ mod tests {
         answer.model = Some("demo/m1".into());
         answer.reasoning = Some("思考内容".into());
         dsh_msgs.push(answer);
-        let dsh = Session::dsh_cache("session-test-1", "DSH 对话", "demo/m1", dsh_msgs, None);
+        let dsh =
+            Session::dsh_cache("session-test-1", "DSH 对话", "demo/m1", "/tmp/dsh-proj", dsh_msgs, None);
         app.store.save(&dsh).unwrap();
         app.dsh_active_session = Some("session-test-1".into());
         app.refresh_local_sessions();
@@ -3447,5 +3588,89 @@ mod tests {
         assert!(app.should_quit);
         assert!(!app.quit_waiting);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_path_settings_group_and_filter_sessions() {
+        let (mut app, root) = test_app();
+        // 当前会话设置项目地址（带尾部斜杠会被规整）并保存
+        app.local_session.messages.push(Message::user("项目 A 的问题"));
+        app.local_session.messages.push(Message::assistant("项目 A 的回答"));
+        app.execute_command("project", "/home/user/projA/");
+        assert_eq!(app.current_project_path(), "/home/user/projA");
+        let loaded = app.store.load(&app.local_session.id).unwrap().unwrap();
+        assert_eq!(loaded.project_path, "/home/user/projA");
+
+        // 新建同后端会话继承项目地址；再改为项目 B
+        app.local_generating = true;
+        app.enqueue_request("排队".into());
+        app.local_generating = false;
+        app.queue.clear();
+        app.new_local_session();
+        assert_eq!(app.local_session.project_path, "/home/user/projA");
+        app.local_session.messages.push(Message::user("项目 B 的问题"));
+        app.local_session.messages.push(Message::assistant("项目 B 的回答"));
+        app.execute_command("project", "/home/user/projB");
+        assert_eq!(app.current_project_path(), "/home/user/projB");
+        let saved_b = app.store.load(&app.local_session.id).unwrap().unwrap();
+        assert_eq!(saved_b.project_path, "/home/user/projB");
+
+        // 缓存一个同属项目 B 的 DSH 会话
+        let mut dsh_msgs = vec![Message::user("远程问题")];
+        dsh_msgs.push(Message::assistant("远程回答"));
+        let dsh =
+            Session::dsh_cache("session-proj-b", "远程项目 B", "demo/m", "/home/user/projB", dsh_msgs, None);
+        app.store.save(&dsh).unwrap();
+        app.refresh_local_sessions();
+        app.rebuild_history_entries();
+
+        assert_eq!(app.project_entries.len(), 3);
+        assert!(app.project_entries[0].all);
+        assert_eq!(app.project_entries[0].count, 3);
+        let a = app.project_entries.iter().find(|e| !e.all && e.path == "/home/user/projA").unwrap();
+        assert_eq!(a.count, 1);
+        assert!(!a.current);
+        let b = app.project_entries.iter().find(|e| !e.all && e.path == "/home/user/projB").unwrap();
+        assert_eq!(b.count, 2);
+        assert!(b.current);
+
+        // 项目选择器 → 按项目筛选历史（排除新建行）
+        app.open_project_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Projects));
+        app.projects_selected =
+            app.project_entries.iter().position(|e| !e.all && e.path == "/home/user/projA").unwrap();
+        app.open_selected_project_sessions();
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert_eq!(app.history_project_filter.as_deref(), Some("/home/user/projA"));
+        assert_eq!(app.history_entries.len(), 1);
+        assert_eq!(app.history_entries[0].project_path, "/home/user/projA");
+
+        // F3 普通打开会清除项目筛选
+        app.open_history_overlay();
+        assert_eq!(app.history_project_filter, None);
+        assert!(app.history_entries.iter().any(|e| e.is_new));
+        assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 3);
+
+        // 在项目选择器中按 S 将项目设为当前会话项目
+        app.open_project_overlay();
+        app.projects_selected =
+            app.project_entries.iter().position(|e| !e.all && e.path == "/home/user/projB").unwrap();
+        app.apply_selected_project_as_current();
+        assert_eq!(app.current_project_path(), "/home/user/projB");
+
+        // DSH 项目地址写入本地缓存
+        let (mut dsh_app, root2) = test_app();
+        dsh_app.backend = BackendKind::Dsh;
+        dsh_app.dsh_active_session = Some("sid-p".into());
+        dsh_app.dsh_messages.push(Message::user("你好"));
+        dsh_app.dsh_project_path = "/remote/old".into();
+        dsh_app.save_dsh_cache();
+        let cached = dsh_app.store.load("sid-p").unwrap().unwrap();
+        assert_eq!(cached.project_path, "/remote/old");
+        dsh_app.execute_command("project", "/remote/new");
+        let cached = dsh_app.store.load("sid-p").unwrap().unwrap();
+        assert_eq!(cached.project_path, "/remote/new");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }
