@@ -7,7 +7,6 @@ use anyhow::Result;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
@@ -84,22 +83,7 @@ async fn event_loop(
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut key_release_mode = false;
-
     loop {
-        // 仅在语音录音期间临时启用按键释放事件（Kitty REPORT_EVENT_TYPES），用于“松开 Alt 结束采集”；
-        // 其余时间保持 legacy UTF-8 输入通道，兼容中文输入法。
-        let want_release_mode = app.voice.recording;
-        if want_release_mode != key_release_mode {
-            let mut out = io::stdout();
-            if want_release_mode {
-                let _ =
-                    execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES));
-            } else {
-                let _ = execute!(out, PopKeyboardEnhancementFlags);
-            }
-            key_release_mode = want_release_mode;
-        }
         if app.needs_clear {
             terminal.clear()?;
             app.needs_clear = false;
@@ -138,9 +122,6 @@ async fn event_loop(
                 }
             }
         }
-    }
-    if key_release_mode {
-        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
     Ok(())
 }

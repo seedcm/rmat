@@ -25,6 +25,7 @@ pub struct VoiceState {
     pub last_partial: Instant,
     pub started_at: Instant,
     pub processing_started_at: Option<Instant>,
+    pub key_release_mode: bool,
     pub last_error: Option<String>,
     child: Option<Child>,
 }
@@ -45,9 +46,31 @@ impl VoiceState {
             last_partial: Instant::now(),
             started_at: Instant::now(),
             processing_started_at: None,
+            key_release_mode: false,
             last_error: None,
             child: None,
         }
+    }
+
+    fn set_key_release_mode(&mut self, enabled: bool) {
+        if self.key_release_mode == enabled {
+            return;
+        }
+        use crossterm::event::{
+            KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        };
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            if enabled {
+                let _ = crossterm::execute!(
+                    std::io::stdout(),
+                    PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+                );
+            } else {
+                let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+            }
+        }
+        self.key_release_mode = enabled;
     }
 
     fn stop_recorder(&mut self) {
@@ -64,6 +87,7 @@ impl VoiceState {
     }
 
     pub fn shutdown(&mut self) {
+        self.set_key_release_mode(false);
         self.stop_recorder();
         self.recording = false;
         self.processing = false;
@@ -75,6 +99,7 @@ impl VoiceState {
 
 impl Drop for VoiceState {
     fn drop(&mut self) {
+        self.set_key_release_mode(false);
         self.stop_recorder();
         if !self.raw_path.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.raw_path);
@@ -619,6 +644,7 @@ impl App {
         self.voice.recording = true;
         self.voice.processing = false;
         self.voice.processing_started_at = None;
+        self.voice.set_key_release_mode(true);
         self.voice.raw_path = raw_path;
         self.voice.recorder_label = recorder.label;
         self.voice.backend_label = backend_label;
@@ -650,6 +676,7 @@ impl App {
         }
         self.voice.stop_recorder();
         self.voice.recording = false;
+        self.voice.set_key_release_mode(false);
         self.voice.partial_inflight = false;
         let cfg = self.config.voice.clone();
         let raw = self.voice.raw_path.clone();
@@ -687,6 +714,7 @@ impl App {
             return;
         }
         self.voice.stop_recorder();
+        self.voice.set_key_release_mode(false);
         self.voice.seq = self.voice.seq.saturating_add(1);
         self.voice.recording = false;
         self.voice.processing = false;
@@ -795,6 +823,13 @@ mod tests {
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(paths, Config::default(), tx);
+        // 按住期间的 Repeat 事件不得提前结束录音
+        app.voice.recording = true;
+        app.voice.join_prefix = "保留前缀".into();
+        app.editor.set_text("保留前缀");
+        app.voice.raw_path = root.join("missing.raw");
+        app.handle_key(KeyEvent::new_with_kind(KeyCode::Left, KeyModifiers::ALT, KeyEventKind::Repeat));
+        assert!(app.voice.recording, "Repeat 事件不应误停止录音");
         for (code, mods) in [
             (KeyCode::Modifier(ModifierKeyCode::LeftAlt), KeyModifiers::NONE),
             (KeyCode::Left, KeyModifiers::ALT),

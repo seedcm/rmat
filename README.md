@@ -10,7 +10,7 @@
  ██ █ █   █ █   █  █       │╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
                            │ ╭ 执行过程与结果 ──────────────────────────────────────────────────────╮╭ 思考过程 ────────────────────────────────────╮
                            │ │ 你   22:22                                                           ││ ⋯ 思考   demo-strata-model  22:22  ⠧ 思考中… │
-  RUST-MY-AI-TUI v0.13.0   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
+  RUST-MY-AI-TUI v0.13.1   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
                            │ │                                                                      │││ 力，再附上一段可执行的命令。                │
  系统监控 · 实时           │ │ ✦ RMAT   demo-strata-model  ⠧ 生成中…                                  ││                                              │
  CPU  ░░░░░░░░ 2% 22核     │ │  本地优先的 AI 工作台                                                ││                                              │
@@ -49,7 +49,7 @@
   F9  权限   F10  队列     │  ℹ 已加入排队：第 2 项（共 2 项）                                                          ● Strata · demo-strata-model
 ```
 
-> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.13.0 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
+> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.13.1 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
 
 ---
 
@@ -103,7 +103,7 @@
 - **权限控制（`F9`）**：为模型执行操作设定范围——DSH 权限预设（只读 / 工作区可写 / 完全访问，来自主机 `permissionPresets/catalog`）、审批策略（每次弹窗询问 / 自动批准 / 自动拒绝）、工具类别开关（写入、命令、网络、其他；读取始终允许）与工作区范围（新 DSH 会话 cwd）。权限预设立即应用到当前 DSH 会话，并在每次 DSH 发送/新会话时强制生效；越权工具在审批阶段自动拒绝。本地 Strata 与自定义提供方也可调用本地工具：读取/列目录按读取处理，写入/修改文件与执行命令在执行前按本面板的审批策略与工具类别弹窗请求授权、自动批准或自动拒绝；本地文件操作严格限制在当前项目真实目录内。
 - **本地模型真实落盘工具**：交互式本地 Strata / 自定义 OpenAI 兼容模型会收到工具定义与当前项目真实绝对路径系统提示；工具包括 `list_dir` / `read_file` / `write_file` / `edit_file` / `run_command` / `update_plan`，创建项目/文件时模型调用写入/命令工具真正写入硬盘并执行，不再只是输出代码文本。写入/修改与命令执行前弹出「本地模型工具审批」确认框（确认 / 拒绝 / 补充要求后重试）；补充要求直接作为工具结果回传给模型调整重试，无需重新排队。工具调用、参数、耗时与结果同步显示在「模型调用工具」面板并随会话保存；普通模式最多 16 轮、Agent 模式最多 32 轮工具调用，单次命令输出最多 20000 字符。若提供方不支持 OpenAI `tools` 字段会自动回退为纯对话（无法落盘）。
 - **附件上传（文件/图片/音频）**：输入框聚焦按 `Alt+→` 打开上传面板：选择 文件 / 图像 / 音频 → Enter → 输入路径和文件名（支持绝对路径、`~` 与相对项目根目录；每行一个，可一次添加多个）→ Enter 加入待发送暂存区；也可使用 `/attach <路径>` 添加（图片 png/jpg/jpeg/gif/webp/bmp、音频 mp3/wav/ogg/flac/m4a/aac、文本/代码内联、其他二进制），单文件上限 12 MiB、最多 8 个；`/attach` 查看列表、`/attach remove <序号>` 移除、`/attach clear` 清空。输入框标题显示附件数量、用户消息下方显示附件摘要；随下一条消息上传（忙碌时随排队项一起排队）。本地模型按 OpenAI 多模态 content parts 发送：图片 `image_url` data URL、mp3/wav 音频 `input_audio`、文本文件文本片段、其他二进制 `file` data URL；在线 DSH 文本接口发送文本附件内容与二进制说明。会话 JSON 保存附件数据，导出 Markdown/纯文本列附件摘要、JSON 保留附件字段。
-- **语音输入（Alt+←）**：输入框聚焦**按住 Alt+← 开始录音，松开 Alt（或 ←）立即结束采集并转写**（录音/转写期间终端临时启用 Kitty REPORT_EVENT_TYPES 获取按键释放；不支持按键释放的终端可再次按 Alt+← 或 Esc 结束；Esc 取消并恢复录音前输入）；录音标题与转写标题实时显示计时。使用系统默认麦克风或 `[voice].device` 指定设备（`arecord` / `pw-record` / `ffmpeg` 自动检测，也可自定义 `record_command`），默认 16kHz 单声道。录音期间按 `partial_interval_ms` 定时生成 WAV 快照并**实时转写写入输入框**，松开/停止后最终转写。转写后端 `auto` 依次选择自定义 `[voice].command`、Superwhisper CLI（使用系统配置的模型与语言，调用 `transcribe` 不触发自动粘贴/剪贴板）、`whisper-cli` / `whisper`（需 `[voice].model`）；支持 `[voice].backend` = auto / superwhisper / whisper / command，以及 `language`、`sample_rate`、`channels`、`timeout_secs`、`enabled` 配置。
+- **语音输入（Alt+←）**：输入框聚焦**按住 Alt+← 开始录音，松开 Alt（或 ←）立即结束采集并转写**（录音开始时立即启用 Kitty REPORT_EVENT_TYPES 获取按键释放；按住期间终端自动重复事件被忽略，不会误提前结束录音；不支持按键释放的终端可再次按 Alt+← 或 Esc 结束；Esc 取消并恢复录音前输入）；录音标题与转写标题实时显示计时。使用系统默认麦克风或 `[voice].device` 指定设备（`arecord` / `pw-record` / `ffmpeg` 自动检测，也可自定义 `record_command`），默认 16kHz 单声道。录音期间按 `partial_interval_ms` 定时生成 WAV 快照并**实时转写写入输入框**，松开/停止后最终转写。转写后端 `auto` 依次选择自定义 `[voice].command`、Superwhisper CLI（使用系统配置的模型与语言，调用 `transcribe` 不触发自动粘贴/剪贴板）、`whisper-cli` / `whisper`（需 `[voice].model`）；支持 `[voice].backend` = auto / superwhisper / whisper / command，以及 `language`、`sample_rate`、`channels`、`timeout_secs`、`enabled` 配置。
 - **实时上下文用量与压缩**：顶部状态栏实时显示 `ctx 已用/设定 (百分比)`（70% 黄色、90% 红色），用量按系统提示、工具定义、会话消息、思考/工具调用与附件估算并随生成/工具执行实时更新；`/context`（/ctx）输出已用、设定（`[params].context_budget`、max_tokens）、使用率、剩余、消息数与附件数。`/compact`（/compress）把较早消息压缩为「【上下文压缩摘要】」并保留最近 6 条消息（摘要含较早需求/助手结论/工具调用摘要，压缩后保证比原早期消息更小，并作为 system 消息继续发送给本地模型）；仅空闲时可执行，消息 ≤6 条时提示无需压缩；DSH 后端压缩本地显示/缓存历史。
 - **多模型并行与模型状态面板**：主界面顶部「模型状态」面板实时展示本地 Strata、在线 DSH、全部已启用自定义提供方的连接与运行状态、当前任务、实时 token、tok/s、耗时与本地 ctx 已用/设定；左列顶部新增「模型列表」展示所有已连接/运行中的模型。`/parallel <任务>`（别名 /multi、/broadcast）同时向所有已连接模型发起后台并行运行，每个模型的结果写入其自己的模型工作区会话（不再混入当前会话）；支持 `/parallel status`、`/parallel clear`、`/parallel stop`。
 - **项目对话明细文件夹**：每个项目自动维护 `<项目>/.rmat/conversations/<会话ID>/` 文件夹，包含 `conversation.md`（全部轮次汇总与逐轮索引）与 `round-NNN-<需求摘要>.md`（每轮单独文件）；详细记录用户每次需求（提交时间/总耗时/附件元数据）、完整模型思考过程、工具调用名称/状态/call_id/摘要/参数/结果/起止时间/耗时、执行结果/错误、系统提示与 token/耗时统计。启动恢复、保存会话、工具执行、上下文压缩、项目切换时自动更新；`/detail` 立即写入并显示路径；单轮文件可直接查看或用 `/attach` 附加给模型精简提炼/优化。未设置项目时保存到数据目录 `conversations/`；不嵌入附件二进制。
@@ -153,7 +153,7 @@ cd rmat
 cargo test
 cargo build --release
 make install            # 安装 rmat（及演示工具 rmat-demo）到 ~/.local/bin
-rmat --version            # rmat 0.13.0
+rmat --version            # rmat 0.13.1
 ```
 
 ## 快速开始
@@ -1081,7 +1081,7 @@ cargo clippy --all-targets -- -D warnings
 - 鼠标捕获开启后终端原生文本选择通常需按住 Shift 拖拽；点击输入框仅切换焦点不定位光标；弹层内支持滚轮滚动，点击列表项仍使用键盘（↑↓ + Enter）。
 - 中文输入依赖终端/输入法提交 UTF-8 文本；已禁用键盘增强协议以保证 IME 兼容，部分终端上的 Shift+Enter 可能退化为 Enter（可用 Ctrl+J 或 Alt+Enter 换行）；终端自身不支持输入法时请使用粘贴。
 - 附件上传：单文件 12 MiB、最多 8 个；图片/音频/二进制以 base64 存入会话 JSON（文件会变大）；已用上下文按图片/音频各 512 tokens 粗估；本地模型/提供方必须支持对应的 OpenAI 多模态 content part，否则请求会返回错误；DSH 接口不发送原始图片/音频字节；文本附件内联上限 20 万字符。
-- 语音输入依赖系统录音工具（arecord / pw-record / ffmpeg）和转写程序（Superwhisper / whisper-cli / whisper / 自定义命令）；未安装或模型未就绪时会提示错误；Superwhisper 实时分片转写会在其历史中留下对应条目；默认使用系统默认麦克风，可在 [voice].device 或 record_command 指定外接设备。按住 Alt+← 松开结束依赖终端支持 Kitty 按键释放报告（仅在录音期间临时启用，其他时间保持 legacy 输入以兼容中文 IME）；tmux/旧终端不支持时可再次按 Alt+← 或 Esc 结束。
+- 语音输入依赖系统录音工具（arecord / pw-record / ffmpeg）和转写程序（Superwhisper / whisper-cli / whisper / 自定义命令）；未安装或模型未就绪时会提示错误；Superwhisper 实时分片转写会在其历史中留下对应条目；默认使用系统默认麦克风，可在 [voice].device 或 record_command 指定外接设备。按住 Alt+← 松开结束依赖终端支持 Kitty 按键释放报告（按下瞬间立即启用、松开后立即恢复，其他时间保持 legacy 输入以兼容中文 IME）；按住时方向键自动重复（Repeat）会被忽略，避免误停止；tmux/旧终端不支持按键释放时可再次按 Alt+← 或 Esc 结束。
 - 凭据加密依赖主密钥：优先 gnome-keyring/Secret Service；无桌面/密钥环不可用时自动回退 systemd-creds(host+tpm2) 或 0600 master.key；也可设置 RMAT_MASTER_KEY（32 字节 base64/64 位 hex）。迁移旧明文后原文件只保留密文字段；密钥丢失无法恢复密文。
 - 上下文压缩为确定性提取式摘要（需求/结论/工具调用短摘要），不调用模型做语义摘要；仅保留最近 6 条消息；若最近消息本身极长，压缩收益有限（可先裁剪或新建会话）；DSH 服务端上下文无法由 RMAT 压缩。
 - 多模型状态面板受终端高度限制最多显示 2–4 行（其余用 /parallel status 查看）；左列模型列表最多显示 6 行，其余提示切换；后台模型生成/运行中的切换会将该模型放到后台继续运行，但后台返回交互式工具调用时跳过工具执行并提示切回重发（前台模型保留完整工具/Agent 循环）；/parallel 并行任务状态不跨重启，结果记录写入各自模型会话并持久化；流式阶段 token 与 tok/s 在没有 usage 时为估算值（带 ≈）；在线 DSH 并行任务会创建新的远端会话，不会复用/写入主 DSH 会话；自动发现但没有可用模型的提供方会被 /parallel 跳过。

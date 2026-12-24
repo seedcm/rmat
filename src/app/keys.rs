@@ -10,6 +10,11 @@ impl App {
             self.handle_voice_key_release(&key);
             return;
         }
+        // 录音期间开启按键释放报告后，终端会把按住方向键产生的自动重复编码为 Repeat；
+        // 忽略 Repeat，避免 Alt+← 的重复事件被误当成“再按一次停止”而提前结束录音。
+        if key.kind == KeyEventKind::Repeat {
+            return;
+        }
         // 模型切换：Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（以及 Alt+]）随时切换活动模型。
         let ctrl_tab = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
