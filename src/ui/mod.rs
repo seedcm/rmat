@@ -93,6 +93,7 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::RecentCommands) => overlays::draw_recent_commands(frame, app, p),
         Some(OverlayKind::UploadPicker) => overlays::draw_upload_picker(frame, app, p),
         Some(OverlayKind::AttachPath) => overlays::draw_attach_path(frame, app, p),
+        Some(OverlayKind::StagedAttachments) => overlays::draw_staged_attachments(frame, app, p),
         None => {}
     }
 }
@@ -2673,7 +2674,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     lines.push(Line::from(vec![
         Span::styled(" 权限控制 ", Style::default().fg(p.panel).bg(p.purple).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("  {}  · F9 调整", crate::permissions::summary(&app.config.permissions)),
+            format!("  {}  · F9 仅当前模型", crate::permissions::summary(app.current_permissions())),
             Style::default().fg(p.muted),
         ),
     ]));
@@ -2817,7 +2818,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
     let title = if app.pending_attachments.is_empty() {
         title
     } else {
-        format!("{} · 附件 {} ", title.trim_end(), app.pending_attachments.len())
+        format!("{} · 附件 {} · Alt+U 列表 ", title.trim_end(), app.pending_attachments.len())
     };
     let title = if app.voice.recording {
         let secs = app.voice.started_at.elapsed().as_secs_f64();

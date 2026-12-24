@@ -81,6 +81,7 @@ impl App {
                 OverlayKind::QueueQuick => self.handle_queue_picker_key(key),
                 OverlayKind::RecentCommands => self.handle_recent_commands_key(key),
                 OverlayKind::UploadPicker => self.handle_upload_picker_key(key),
+                OverlayKind::StagedAttachments => self.handle_staged_attachments_key(key),
                 OverlayKind::AttachPath => self.handle_attach_path_key(key),
             }
             return;
@@ -155,6 +156,11 @@ impl App {
             KeyCode::Down if alt && !ctrl && !shift => Some(OverlayShortcut::RecentCommands),
             KeyCode::Down if shift && !ctrl && !alt => Some(OverlayShortcut::Commands),
             KeyCode::Right if alt && !ctrl && !shift => Some(OverlayShortcut::Upload),
+            KeyCode::Char('u') | KeyCode::Char('U')
+                if alt && !ctrl && !shift && self.pane_focus == PaneFocus::Input =>
+            {
+                Some(OverlayShortcut::StagedAttachments)
+            }
             _ => None,
         }
     }
@@ -177,6 +183,7 @@ impl App {
             OverlayShortcut::RecentCommands => overlay == OverlayKind::RecentCommands,
             OverlayShortcut::Commands => overlay == OverlayKind::Commands,
             OverlayShortcut::Upload => matches!(overlay, OverlayKind::UploadPicker | OverlayKind::AttachPath),
+            OverlayShortcut::StagedAttachments => overlay == OverlayKind::StagedAttachments,
         }
     }
 
@@ -220,6 +227,7 @@ impl App {
                 }
                 return;
             }
+            Some(OverlayKind::StagedAttachments) => return,
             Some(OverlayKind::DeepSeekKey) => {
                 self.handle_deepseek_key_paste(text);
                 return;
@@ -324,6 +332,10 @@ impl App {
                 }
                 KeyCode::Right => {
                     self.open_upload_picker_overlay();
+                    return;
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') => {
+                    self.open_staged_attachments_overlay();
                     return;
                 }
                 _ => {}
@@ -1079,6 +1091,79 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn open_staged_attachments_overlay(&mut self) {
+        self.staged_selected = 0;
+        self.pane_focus = PaneFocus::Input;
+        self.overlay = Some(OverlayKind::StagedAttachments);
+    }
+
+    pub(crate) fn handle_staged_attachments_key(&mut self, key: KeyEvent) {
+        let len = self.pending_attachments.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                self.overlay = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if len > 0 {
+                    self.staged_selected =
+                        if self.staged_selected == 0 { len - 1 } else { self.staged_selected - 1 };
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if len > 0 {
+                    self.staged_selected = (self.staged_selected + 1) % len;
+                }
+            }
+            KeyCode::Home => self.staged_selected = 0,
+            KeyCode::End => {
+                if len > 0 {
+                    self.staged_selected = len - 1;
+                }
+            }
+            KeyCode::Delete
+            | KeyCode::Backspace
+            | KeyCode::Char('x')
+            | KeyCode::Char('X')
+            | KeyCode::Char('d')
+            | KeyCode::Char('D') => self.remove_selected_staged_attachment(),
+            KeyCode::Char('c') | KeyCode::Char('C') => self.clear_staged_attachments(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn remove_selected_staged_attachment(&mut self) {
+        if self.pending_attachments.is_empty() {
+            self.toast(ToastLevel::Info, "暂存附件列表为空：没有可删除的附件");
+            return;
+        }
+        let idx = self.staged_selected.min(self.pending_attachments.len() - 1);
+        let removed = self.pending_attachments.remove(idx);
+        if self.pending_attachments.is_empty() {
+            self.staged_selected = 0;
+        } else if self.staged_selected >= self.pending_attachments.len() {
+            self.staged_selected = self.pending_attachments.len() - 1;
+        }
+        self.toast(
+            ToastLevel::Success,
+            format!(
+                "已移除暂存附件：{}（剩余 {} 个；Alt+U 可再次查看）",
+                removed.name,
+                self.pending_attachments.len()
+            ),
+        );
+    }
+
+    pub(crate) fn clear_staged_attachments(&mut self) {
+        if self.pending_attachments.is_empty() {
+            self.toast(ToastLevel::Info, "暂存附件列表已为空");
+            return;
+        }
+        let count = self.pending_attachments.len();
+        self.pending_attachments.clear();
+        self.staged_selected = 0;
+        self.toast(ToastLevel::Info, format!("已清空 {count} 个暂存附件"));
     }
 
     pub(crate) fn open_upload_picker_overlay(&mut self) {

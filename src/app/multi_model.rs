@@ -400,6 +400,7 @@ impl App {
 
     fn build_workspace_for_target(&self, target: &ConnectedModel) -> ModelWorkspace {
         let link = self.model_workspace_links.get(&target.key).cloned().unwrap_or_default();
+        let target_workspace = self.config.permissions_for_model(&target.key).workspace.trim().to_string();
         let mut space = ModelWorkspace {
             key: target.key.clone(),
             backend: target.backend.clone(),
@@ -440,8 +441,8 @@ impl App {
                         space.dsh_project_path = link.dsh_project_path.clone();
                     } else if !self.dsh_project_path.trim().is_empty() {
                         space.dsh_project_path = self.dsh_project_path.clone();
-                    } else if !self.config.permissions.workspace.trim().is_empty() {
-                        space.dsh_project_path = self.config.permissions.workspace.trim().to_string();
+                    } else if !target_workspace.is_empty() {
+                        space.dsh_project_path = target_workspace.clone();
                     } else {
                         space.dsh_project_path = self.config.dsh.default_cwd.trim().to_string();
                     }

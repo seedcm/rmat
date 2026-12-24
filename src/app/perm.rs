@@ -17,13 +17,24 @@ impl App {
         self.overlay = Some(OverlayKind::Permissions);
     }
 
+    /// 当前使用模型（active_model_key）的权限设置；不同模型彼此独立。
+    pub(crate) fn current_permissions(&self) -> &PermissionsConfig {
+        self.config.permissions_for_model(&self.active_model_key())
+    }
+
+    /// 修改当前模型权限；首次修改时从全局默认 [permissions] 复制一份。
+    pub(crate) fn current_permissions_mut(&mut self) -> &mut PermissionsConfig {
+        let key = self.active_model_key();
+        self.config.permissions_for_model_mut(&key)
+    }
+
     /// 当前可选的 DSH 权限预设（目录优先；目录缺失时使用内置三个）。
     pub fn permission_options(&self) -> Vec<String> {
         let mut options =
             self.dsh_permission_catalog.as_ref().map(|c| c.option_values()).unwrap_or_else(|| {
                 PermissionsConfig::DEFAULT_PRESETS.iter().map(|s| s.to_string()).collect()
             });
-        let current = self.config.permissions.dsh_preset.trim().to_string();
+        let current = self.current_permissions().dsh_preset.trim().to_string();
         if !current.is_empty() && !options.iter().any(|o| o == &current) {
             options.insert(0, current);
         }
@@ -46,37 +57,54 @@ impl App {
                 if options.is_empty() {
                     return;
                 }
-                let current = self.config.permissions.dsh_preset.trim();
-                let idx = options.iter().position(|o| o == current).unwrap_or(0);
+                let current = self.current_permissions().dsh_preset.trim().to_string();
+                let idx = options.iter().position(|o| o == current.as_str()).unwrap_or(0);
                 let len = options.len() as i32;
                 let next = ((idx as i32 + delta) % len + len) % len;
                 let preset = options[next as usize].clone();
-                if preset == self.config.permissions.dsh_preset {
+                if preset == current {
                     return;
                 }
-                self.config.permissions.dsh_preset = preset.clone();
+                let model_label = self.active_model_label();
+                self.current_permissions_mut().dsh_preset = preset.clone();
                 self.persist_config();
-                self.apply_dsh_permission_preset(preset);
+                if matches!(self.backend, BackendKind::Dsh) {
+                    self.apply_dsh_permission_preset(preset);
+                } else {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!(
+                            "已保存当前模型（{model_label}）的 DSH 权限预设：{}（仅当前模型生效；切换到在线 DSH 时应用）",
+                            permissions::preset_label(&preset)
+                        ),
+                    );
+                }
             }
             1 => {
-                let idx = self.config.permissions.approval_index() as i32;
+                let idx = self.current_permissions().approval_index() as i32;
                 let len = PermissionsConfig::APPROVALS.len() as i32;
                 let next = ((idx + delta) % len + len) % len;
-                self.config.permissions.approval = PermissionsConfig::APPROVALS[next as usize].to_string();
+                self.current_permissions_mut().approval =
+                    PermissionsConfig::APPROVALS[next as usize].to_string();
                 self.persist_config();
-                self.toast(
-                    ToastLevel::Info,
-                    format!("审批策略：{}", self.config.permissions.approval_label()),
-                );
+                let label = self.current_permissions().approval_label().to_string();
+                self.toast(ToastLevel::Info, format!("当前模型审批策略：{label}（仅当前模型生效）"));
             }
             2..=5 => {
                 let Some(category) = permission_row_category(row) else { return };
-                let next = permissions::toggle_category(&mut self.config.permissions, category);
+                let next = {
+                    let perms = self.current_permissions_mut();
+                    permissions::toggle_category(perms, category)
+                };
                 self.persist_config();
                 if let Some(enabled) = next {
                     self.toast(
                         ToastLevel::Info,
-                        format!("{}：{}", category.label(), if enabled { "允许" } else { "禁止" }),
+                        format!(
+                            "当前模型 · {}：{}（仅当前模型生效）",
+                            category.label(),
+                            if enabled { "允许" } else { "禁止" }
+                        ),
                     );
                 }
             }
@@ -87,14 +115,14 @@ impl App {
 
     pub(crate) fn start_permission_workspace_edit(&mut self) {
         let mut editor = InputEditor::new(Vec::new());
-        editor.set_text(self.config.permissions.workspace.clone());
+        editor.set_text(self.current_permissions().workspace.clone());
         self.permissions_editor = Some(editor);
     }
 
     pub(crate) fn save_permission_workspace_edit(&mut self) {
         let Some(editor) = self.permissions_editor.take() else { return };
         let cleaned: String = editor.text.replace(['\r', '\n'], " ").trim().trim_end_matches('/').to_string();
-        self.config.permissions.workspace = cleaned.clone();
+        self.current_permissions_mut().workspace = cleaned.clone();
         self.persist_config();
         if cleaned.is_empty() {
             self.toast(ToastLevel::Info, "工作区范围已清空：新 DSH 会话使用服务端默认目录");
@@ -117,8 +145,18 @@ impl App {
         });
     }
 
-    /// 将配置中的权限预设应用到当前 DSH 会话（通过 /permission 命令）。
+    /// 将当前模型配置中的权限预设应用到当前 DSH 会话（通过 /permission 命令）。
     pub(crate) fn apply_dsh_permission_preset(&mut self, preset: String) {
+        if !matches!(self.backend, BackendKind::Dsh) {
+            self.toast(
+                ToastLevel::Info,
+                format!(
+                    "已保存当前模型的 DSH 权限预设：{}（仅当前模型生效；切换到在线 DSH 后应用）",
+                    permissions::preset_label(&preset)
+                ),
+            );
+            return;
+        }
         let connected = self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected);
         let Some(session_id) = self.dsh_active_session.clone().filter(|_| connected) else {
             self.toast(

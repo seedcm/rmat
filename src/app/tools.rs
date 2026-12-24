@@ -833,19 +833,27 @@ impl App {
             }
             let category = self.local_tool_category(&call.name);
             let root = self.local_project_root();
-            if !permissions::category_allowed(&self.config.permissions, category) {
-                let msg = format!("权限不足：当前权限设置不允许工具 {}（{}）。", call.name, category.label());
+            let (allowed, approval) = {
+                let perms = self.current_permissions();
+                (permissions::category_allowed(perms, category), perms.approval.clone())
+            };
+            if !allowed {
+                let msg =
+                    format!("权限不足：当前模型权限设置不允许工具 {}（{}）。", call.name, category.label());
                 self.record_local_tool_result(&mut turn, &call, msg, true);
                 continue;
             }
             if category != ToolCategory::Read {
-                if self.config.permissions.approval == "auto_deny" {
-                    let msg =
-                        format!("权限策略为自动拒绝：未执行工具 {}（{}）。", call.name, category.label());
+                if approval == "auto_deny" {
+                    let msg = format!(
+                        "当前模型权限策略为自动拒绝：未执行工具 {}（{}）。",
+                        call.name,
+                        category.label()
+                    );
                     self.record_local_tool_result(&mut turn, &call, msg, true);
                     continue;
                 }
-                if self.config.permissions.approval == "ask" {
+                if approval == "ask" {
                     self.update_local_tool_status(
                         &call.id,
                         ToolCallStatus::WaitingApproval,

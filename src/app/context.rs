@@ -314,7 +314,7 @@ impl App {
             self.attach_path_kind = None;
             self.attach_path_editor.clear();
             let mut msg = format!(
-                "已添加 {added} 个{label}到暂存区（共 {} 个，下一条消息上传）",
+                "已添加 {added} 个{label}到暂存区（共 {} 个，下一条消息上传；Alt+U 查看/删除）",
                 self.pending_attachments.len()
             );
             if let Some(first) = errors.first() {
@@ -1073,6 +1073,46 @@ mod tests {
         assert!(
             api.iter().any(|m| m["role"] == "assistant" && m["content"].as_str().unwrap().contains("回答 7"))
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_attachments_panel_alt_u_lists_deletes_and_clears() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let att = |id: &str, kind: AttachmentKind, name: &str| Attachment {
+            id: id.to_string(),
+            kind,
+            name: name.to_string(),
+            mime: "text/plain".to_string(),
+            size_bytes: 12,
+            path: Some(format!("/tmp/{name}")),
+            data_base64: String::new(),
+            text: Some("hello".to_string()),
+        };
+        app.pending_attachments.push(att("a", AttachmentKind::File, "a.txt"));
+        app.pending_attachments.push(att("b", AttachmentKind::Image, "b.png"));
+        app.pending_attachments.push(att("c", AttachmentKind::Audio, "c.wav"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::StagedAttachments));
+        assert_eq!(app.staged_selected, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.staged_selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.pending_attachments.len(), 2);
+        assert!(app.pending_attachments.iter().all(|a| a.name != "b.png"));
+        assert_eq!(app.overlay, Some(OverlayKind::StagedAttachments));
+        // Alt+U 作为开关再次按下关闭面板
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT));
+        assert_eq!(app.overlay, None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::StagedAttachments));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.pending_attachments.is_empty());
+        assert_eq!(app.overlay, Some(OverlayKind::StagedAttachments));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 

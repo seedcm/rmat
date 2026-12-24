@@ -378,9 +378,13 @@ pub struct Config {
     pub context: ContextConfig,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
-    /// 模型工具执行权限（DSH 权限预设、工作区范围、审批策略与工具类别开关）。
+    /// 模型工具执行权限默认值（DSH 权限预设、工作区范围、审批策略与工具类别开关）。
     #[serde(default)]
     pub permissions: PermissionsConfig,
+    /// 按模型隔离的权限设置（键为 active_model_key，如 strata::<model> / dsh::<model> / provider:<id>::<model>）；
+    /// 未在此表中的模型沿用 permissions 默认值。F9 只修改当前模型的配置。
+    #[serde(default)]
+    pub model_permissions: std::collections::BTreeMap<String, PermissionsConfig>,
     /// MCP（Model Context Protocol）外部工具服务器：通过 stdio 或 HTTP/SSE API 挂载。
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -730,6 +734,9 @@ impl Config {
                 let mut config: Config =
                     toml::from_str(&text).with_context(|| format!("解析配置文件失败：{}", path.display()))?;
                 config.permissions.normalize();
+                for perms in config.model_permissions.values_mut() {
+                    perms.normalize();
+                }
                 config.voice.normalize();
                 config.context.normalize();
                 for server in &mut config.mcp_servers {
@@ -757,6 +764,20 @@ impl Config {
         let text = toml::to_string_pretty(&stored).context("序列化配置失败")?;
         write_private_atomic(path, text.as_bytes(), 0o600)?;
         Ok(())
+    }
+
+    /// 某模型工作区键对应的权限设置；未单独设置时使用全局默认 permissions。
+    pub fn permissions_for_model(&self, key: &str) -> &PermissionsConfig {
+        self.model_permissions.get(key).unwrap_or(&self.permissions)
+    }
+
+    /// 取得某模型的可变权限设置；首次修改时从全局默认 permissions 复制一份。
+    pub fn permissions_for_model_mut(&mut self, key: &str) -> &mut PermissionsConfig {
+        if !self.model_permissions.contains_key(key) {
+            let defaults = self.permissions.clone();
+            self.model_permissions.insert(key.to_string(), defaults);
+        }
+        self.model_permissions.get_mut(key).expect("inserted model permissions")
     }
 
     /// Strata 实际使用的 API key：配置优先，其次环境变量。

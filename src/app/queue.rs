@@ -382,7 +382,7 @@ impl App {
         };
 
         // 1) 工具类别不允许 → 自动拒绝，不弹窗
-        if !permissions::category_allowed(&self.config.permissions, category) {
+        if !permissions::category_allowed(self.current_permissions(), category) {
             self.spawn_approval_decision(
                 &client_id,
                 &event_id,
@@ -393,7 +393,8 @@ impl App {
             return;
         }
         // 2) 审批策略
-        match self.config.permissions.approval.as_str() {
+        let approval = self.current_permissions().approval.clone();
+        match approval.as_str() {
             "auto_allow" => {
                 self.spawn_approval_decision(
                     &client_id,

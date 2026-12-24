@@ -239,6 +239,7 @@ pub enum OverlayKind {
     RecentCommands,
     UploadPicker,
     AttachPath,
+    StagedAttachments,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +260,7 @@ pub enum OverlayShortcut {
     RecentCommands,
     Commands,
     Upload,
+    StagedAttachments,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1134,6 +1136,7 @@ pub struct App {
     pub input_history_entries: Vec<String>,
     // Alt+→ 上传选择面板（文件/图像/音频）与路径输入
     pub upload_picker_selected: usize,
+    pub staged_selected: usize,
     pub attach_path_kind: Option<AttachmentKind>,
     pub attach_path_editor: InputEditor,
 }
@@ -1434,6 +1437,7 @@ impl App {
             recent_commands_selected: 0,
             input_history_entries: Vec::new(),
             upload_picker_selected: 0,
+            staged_selected: 0,
             attach_path_kind: None,
             attach_path_editor: InputEditor::new(Vec::new()),
         }
@@ -3110,8 +3114,8 @@ impl App {
         let request_text = text.trim().to_string();
         let existing = self.dsh_active_session.clone();
         // 会话项目地址（新 DSH 会话作为 cwd）：优先当前会话项目地址，其次权限工作区/旧 default_cwd。
-        let fallback_project = if !self.config.permissions.workspace.trim().is_empty() {
-            self.config.permissions.workspace.trim().to_string()
+        let fallback_project = if !self.current_permissions().workspace.trim().is_empty() {
+            self.current_permissions().workspace.trim().to_string()
         } else {
             self.config.dsh.default_cwd.trim().to_string()
         };
@@ -3128,7 +3132,7 @@ impl App {
         } else {
             None
         };
-        let permission_preset = self.config.permissions.dsh_preset.trim().to_string();
+        let permission_preset = self.current_permissions().dsh_preset.trim().to_string();
         let existing_permission = self.current_dsh_permission();
         let selected_model = self.dsh_selected_model.clone();
         let catalog_default = self.dsh_catalog.as_ref().and_then(|c| c.default_selection());
@@ -3992,8 +3996,8 @@ impl App {
             if project.is_empty() { "未设置".to_string() } else { project }
         ));
         lines.push(format!(
-            "• 权限范围：{}；当前 DSH 会话权限：{}（F9 调整）",
-            permissions::summary(&self.config.permissions),
+            "• 当前模型权限范围：{}（F9 仅调整当前模型）；当前 DSH 会话权限：{}",
+            permissions::summary(self.current_permissions()),
             self.current_dsh_permission()
                 .map(|p| permissions::preset_label(&p))
                 .unwrap_or_else(|| "—".to_string())
@@ -4326,31 +4330,66 @@ mod tests {
         let (mut app, root) = test_app();
         app.open_permissions_overlay();
         assert_eq!(app.overlay, Some(OverlayKind::Permissions));
-        let before = app.config.permissions.dsh_preset.clone();
+        let key = app.active_model_key();
+        let global = app.config.permissions.clone();
+        let before = app.current_permissions().dsh_preset.clone();
         app.adjust_permission_row(0, 1);
-        assert_ne!(app.config.permissions.dsh_preset, before);
+        assert_ne!(app.current_permissions().dsh_preset, before);
         app.adjust_permission_row(0, -1);
-        assert_eq!(app.config.permissions.dsh_preset, before);
+        assert_eq!(app.current_permissions().dsh_preset, before);
         app.adjust_permission_row(1, 1);
-        assert_eq!(app.config.permissions.approval, "auto_allow");
-        assert!(app.config.permissions.allow_write);
+        assert_eq!(app.current_permissions().approval, "auto_allow");
+        assert!(app.current_permissions().allow_write);
         app.adjust_permission_row(2, 1);
-        assert!(!app.config.permissions.allow_write);
+        assert!(!app.current_permissions().allow_write);
         app.adjust_permission_row(3, 1);
-        assert!(!app.config.permissions.allow_exec);
+        assert!(!app.current_permissions().allow_exec);
         app.adjust_permission_row(4, 1);
-        assert!(!app.config.permissions.allow_network);
+        assert!(!app.current_permissions().allow_network);
         app.adjust_permission_row(5, 1);
-        assert!(!app.config.permissions.allow_other);
+        assert!(!app.current_permissions().allow_other);
         app.start_permission_workspace_edit();
         app.permissions_editor.as_mut().unwrap().set_text(" /tmp/rmat-ws/ ".to_string());
         app.save_permission_workspace_edit();
-        assert_eq!(app.config.permissions.workspace, "/tmp/rmat-ws");
+        assert_eq!(app.current_permissions().workspace, "/tmp/rmat-ws");
+        // 全局默认权限不被 F9 修改
+        assert_eq!(app.config.permissions, global);
         let saved = Config::load(&app.paths.config_file()).unwrap();
-        assert_eq!(saved.permissions.dsh_preset, before);
-        assert_eq!(saved.permissions.approval, "auto_allow");
-        assert!(!saved.permissions.allow_write);
-        assert_eq!(saved.permissions.workspace, "/tmp/rmat-ws");
+        assert_eq!(saved.permissions, global);
+        let scoped = saved.model_permissions.get(&key).expect("当前模型权限应单独保存");
+        assert_eq!(scoped.dsh_preset, before);
+        assert_eq!(scoped.approval, "auto_allow");
+        assert!(!scoped.allow_write);
+        assert_eq!(scoped.workspace, "/tmp/rmat-ws");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f9_permissions_are_scoped_per_model_and_persisted() {
+        let (mut app, root) = test_app();
+        let key1 = app.active_model_key();
+        app.adjust_permission_row(2, 1);
+        assert!(!app.current_permissions().allow_write);
+        assert!(app.config.permissions.allow_write, "全局默认权限不应被 F9 修改");
+        let other_key = "provider:other::other-model";
+        assert!(app.config.permissions_for_model(other_key).allow_write, "其他模型应继续使用默认权限");
+        // 切换到另一个模型：应使用该模型自己的默认权限，并可独立修改
+        app.backend = BackendKind::Provider("other".to_string());
+        app.provider_choices.insert("other".to_string(), "other-model".to_string());
+        assert_eq!(app.active_model_key(), other_key);
+        assert!(app.current_permissions().allow_write);
+        app.adjust_permission_row(3, 1);
+        assert!(!app.current_permissions().allow_exec);
+        assert!(app.current_permissions().allow_write);
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        let first = saved.model_permissions.get(&key1).expect("第一个模型权限");
+        assert!(!first.allow_write);
+        assert!(first.allow_exec);
+        let second = saved.model_permissions.get(other_key).expect("第二个模型权限");
+        assert!(second.allow_write);
+        assert!(!second.allow_exec);
+        assert!(saved.permissions.allow_write && saved.permissions.allow_exec);
+        assert_eq!(saved.model_permissions.len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

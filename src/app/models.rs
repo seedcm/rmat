@@ -134,6 +134,7 @@ impl App {
         }
 
         // 在线 DSH（已连接）：后台创建独立会话运行，避免干扰当前主会话
+        let current_perms = self.current_permissions().clone();
         let dsh_connected = self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected);
         if dsh_connected {
             if let Some(client) = self.dsh_client.clone() {
@@ -142,8 +143,8 @@ impl App {
                     selected_model.as_ref().map(|m| m.display()).unwrap_or_else(|| "默认模型".to_string());
                 let cwd = if !self.dsh_project_path.trim().is_empty() {
                     Some(self.dsh_project_path.trim().to_string())
-                } else if !self.config.permissions.workspace.trim().is_empty() {
-                    Some(self.config.permissions.workspace.trim().to_string())
+                } else if !current_perms.workspace.trim().is_empty() {
+                    Some(current_perms.workspace.trim().to_string())
                 } else if !self.config.dsh.default_cwd.trim().is_empty() {
                     Some(self.config.dsh.default_cwd.trim().to_string())
                 } else {
@@ -156,7 +157,7 @@ impl App {
                     spec: ParallelSpec::Dsh {
                         client,
                         selected_model,
-                        permission_preset: self.config.permissions.dsh_preset.trim().to_string(),
+                        permission_preset: current_perms.dsh_preset.trim().to_string(),
                         cwd,
                         poll_interval: Duration::from_millis(
                             self.config.dsh.poll_interval_ms.clamp(100, 5000),
