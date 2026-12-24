@@ -6,6 +6,9 @@ impl App {
     pub fn handle_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::ProviderQuickChecked(state) => self.handle_provider_quick_checked(*state),
+            AppEvent::NetworkAuthChecked { seq, result } => {
+                self.handle_network_auth_checked(seq, result);
+            }
             AppEvent::DshAccountAuthStarted { seq, authorize_url } => {
                 self.handle_account_auth_started(seq, authorize_url);
             }

@@ -1,6 +1,6 @@
 //! Agent 模式、编程助手斜杠命令与 MCP 外部工具管理与执行。
 
-use super::tools::local_tool_schemas;
+use super::tools::{local_network_tool_schemas, local_tool_schemas};
 use super::*;
 
 pub(crate) fn sanitize_mcp_part(raw: &str) -> String {
@@ -190,6 +190,9 @@ impl App {
 
     pub(crate) fn local_tools_with_mcp(&self) -> Vec<Value> {
         let mut tools = local_tool_schemas();
+        if self.network_enabled {
+            tools.extend(local_network_tool_schemas());
+        }
         for state in &self.mcp_servers {
             if state.status != McpStatus::Ready {
                 continue;

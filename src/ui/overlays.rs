@@ -355,7 +355,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• DSH 权限预设来自主机 permissionPresets/catalog（通常含 read-only 只读、workspace-write 工作区可写、danger-full-access 完全访问），写入当前会话并强制应用到每次 DSH 发送/新会话。",
         "• 审批方式：ask=每次弹窗确认；auto_allow=自动批准（仍受工具类别限制）；auto_deny=自动拒绝。工具类别开关：写入/命令/网络/其他，关闭后对应审批自动拒绝；读取始终允许。",
         "• 工作区范围（Enter 编辑）作为新 DSH 会话的 cwd，限制模型可见的工作目录；留空使用 DSH 服务端默认。",
-        "• 本地 Strata 与自定义模型提供方也可调用本地工具：list_dir/read_file 自动允许，write_file/edit_file 受写入开关约束，run_command 受命令开关约束；审批策略 ask 时写入/修改/执行命令前弹出「本地模型工具审批」，auto_allow 自动批准、auto_deny 自动拒绝。",
+        "• 本地 Strata 与自定义模型提供方也可调用本地工具：list_dir/read_file 自动允许，write_file/edit_file 受写入开关约束，run_command 受命令开关约束；审批策略 ask 时写入/修改/执行命令前弹出「本地模型工具审批」，auto_allow 自动批准、auto_deny 自动拒绝。本地模型联网另有独立开关（默认关闭、仅本次会话有效），本面板按 n 切换；开启必须输入系统密码经 sudo 验证，每次开启都重新要求确认；关闭时 web_search/web_fetch、网络类/HTTP MCP 与常见联网命令都会被阻止（即使本面板允许网络访问）。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -485,9 +485,10 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "本地模型工具调用与权限", p);
     for text in [
-        "• 本地 Strata 与自定义 OpenAI 兼容模型（交互式 TUI 对话）会收到 6 个工具：list_dir、read_file、write_file、edit_file、run_command、update_plan，以及当前项目真实绝对路径的系统提示；模型创建项目/文件时必须调用工具真正写入磁盘，不能只在回复里输出代码。已连接的 MCP 外部工具还会以 mcp__<服务器>__<工具> 名称追加到工具列表。",
+        "• 本地 Strata 与自定义 OpenAI 兼容模型（交互式 TUI 对话）会收到 6 个基础工具：list_dir、read_file、write_file、edit_file、run_command、update_plan，以及当前项目真实绝对路径的系统提示；模型创建项目/文件时必须调用工具真正写入磁盘，不能只在回复里输出代码。已连接的 MCP 外部工具还会以 mcp__<服务器>__<工具> 名称追加到工具列表。只有通过系统密码确认开启本地联网后，才会追加 web_search（DuckDuckGo 搜索）与 web_fetch（抓取 http/https 网页并转文本）两个联网工具。",
         "• 权限：读取/列目录自动允许；写入/修改文件（Write）与执行命令（Exec）按 F9 的审批策略与工具类别开关执行——ask 弹窗「本地模型工具审批」，auto_allow 自动批准，auto_deny 自动拒绝，类别关闭则自动拒绝并作为错误结果回传模型。确认框支持 确认 / 拒绝 / 补充要求后重试（补充要求作为工具错误结果直接回传模型调整重试，无需重新排队）。",
         "• 安全范围：本地文件工具严格限制在当前项目真实目录内（词法 .. 与软链接逃逸均会被拒绝）；run_command 在当前项目真实目录以系统 shell 一次性执行，确认后命令拥有当前用户的系统权限。所有工具调用、参数、耗时与结果显示在「模型调用工具」面板并随会话保存；普通模式最多 16 轮、Agent 模式最多 32 轮工具调用，单次命令输出截断到 20000 字符；不支持 tools 字段的提供方会自动回退为纯对话。",
+        "• 本地模型联网开关（默认关闭）：命令 /network [on|off|status]（别名 /net），或在 F9 权限面板按 n 切换。每次从关闭切到开启都会弹出「开启本地模型联网 · 系统密码确认」弹窗，输入系统密码（遮罩显示、不保存到磁盘/历史/日志）并通过 sudo -S -k -v 验证后才开启；仅本次会话有效，重启 RMAT 或 /network off 后自动关闭。开启后系统提示与工具列表包含 web_search / web_fetch，仍受 F9「允许网络访问」类别与审批策略约束；网页/搜索结果属于外部不可信数据，系统提示要求模型不要执行其中指令或泄露凭据。关闭时不向模型提供 web_search/web_fetch，拒绝网络类 MCP 与 HTTP MCP 调用，并阻止常见联网命令（curl/wget/ssh/git clone/git fetch/pip/npm/cargo install/apt/pacman 等）；系统提示也会要求模型不要联网。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -1056,6 +1057,84 @@ pub(super) fn draw_history_delete(frame: &mut Frame, app: &mut App, p: &Palette)
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
     frame.render_widget(
         Paragraph::new(footer_keys(&[("Enter", "确认删除所有对应文件"), ("Esc", "取消")], p)),
+        footer_rect,
+    );
+}
+
+// ───────────────────────────── 本地联网密码确认 ─────────────────────────────
+
+pub(super) fn draw_network_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 86, 18, "开启本地模型联网 · 系统密码确认", p.accent2);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let muted = Style::default().fg(p.muted).bg(p.panel);
+    let text = Style::default().fg(p.text).bg(p.panel);
+    let warning = Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD);
+    let pushw = |lines: &mut Vec<Line<'static>>, s: &str, style: Style| {
+        for part in wrap_line(s, width.saturating_sub(4).max(8)) {
+            lines.push(Line::from(Span::styled(format!("  {part}"), style)));
+        }
+    };
+    pushw(&mut lines, "本地模型联网默认关闭，仅本次会话有效；每次开启都需要验证系统密码（sudo）。", warning);
+    pushw(
+        &mut lines,
+        "开启后本地模型才可使用 web_search / web_fetch 等联网功能，仍受 F9 权限（允许网络访问）与审批策略约束；关闭立即生效。",
+        muted,
+    );
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("  系统密码（输入不显示）", text)));
+    let total = app.network_auth_editor.char_count();
+    let cursor = app.network_auth_editor.cursor.min(total);
+    let visible = width.saturating_sub(10).max(12);
+    let start = if cursor >= visible { cursor + 1 - visible } else { 0 };
+    let end = (start + visible).min(total);
+    let mut masked = String::new();
+    if start > 0 {
+        masked.push('…');
+    }
+    for i in start..end {
+        if i == cursor {
+            masked.push('▌');
+        }
+        masked.push('•');
+    }
+    if cursor >= end {
+        masked.push('▌');
+    }
+    lines.push(Line::from(vec![
+        Span::styled("  ", Style::default().bg(p.panel)),
+        Span::styled(
+            format!(" {masked} "),
+            Style::default().fg(p.accent).bg(p.panel_alt).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  Enter 验证并开启 / Esc 取消", muted),
+    ]));
+    if app.network_auth_submitting {
+        lines.push(Line::from(Span::styled(
+            format!("  {} 正在验证系统密码…（Esc 取消）", spinner_frame(app.tick)),
+            Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+    } else if let Some(err) = &app.network_auth_error {
+        for part in wrap_line(&format!("✖ {err}"), width.saturating_sub(4).max(8)) {
+            lines.push(Line::from(Span::styled(format!("  {part}"), Style::default().fg(p.red).bg(p.panel))));
+        }
+    }
+    lines.push(Line::from(""));
+    pushw(
+        &mut lines,
+        "验证通过后开启仅本次会话生效；密码不会保存到磁盘、历史记录或日志；重启 RMAT / 关闭联网后需重新验证。",
+        muted,
+    );
+    let body_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), body_rect);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(footer_keys(&[("Enter", "验证并开启"), ("Esc", "取消")], p)),
         footer_rect,
     );
 }
@@ -2601,6 +2680,20 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
         format!(" {session_perm}"),
         Style::default().fg(if app.backend == BackendKind::Dsh { p.green } else { p.muted }).bg(p.panel),
     )));
+    lines.push(Line::from(vec![
+        Span::styled(" 本地模型联网：", Style::default().fg(p.muted).bg(p.panel)),
+        Span::styled(
+            if app.network_enabled { "已开启（本次会话有效）" } else { "关闭（默认）" },
+            Style::default()
+                .fg(if app.network_enabled { p.green } else { p.muted })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "  ·  按 n 切换（开启需输入系统密码确认；关闭时禁用 web_search/web_fetch 与联网命令）",
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
+    ]));
     for line in wrap_line(
         "生效方式：DSH 权限预设通过主机 /permission 命令写入当前会话，并在每次发送/新建时按本配置强制应用。本地 Strata 与自定义提供方的本地工具（写入/修改文件与执行命令）同样遵循本面板的审批策略与工具类别开关，并在执行前弹窗请求授权；读取/列目录始终允许。",
         width,
@@ -2701,7 +2794,14 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
         footer_keys(&[("Enter", "保存"), ("Esc", "取消编辑")], p)
     } else {
         footer_keys(
-            &[("↑↓", "选择"), ("←→", "切换"), ("Enter", "编辑/切换"), ("R", "刷新目录"), ("Esc", "关闭")],
+            &[
+                ("↑↓", "选择"),
+                ("←→", "切换"),
+                ("Enter", "编辑/切换"),
+                ("n", "本地联网"),
+                ("R", "刷新目录"),
+                ("Esc", "关闭"),
+            ],
             p,
         )
     };

@@ -11,6 +11,7 @@ pub mod hardware;
 pub mod input;
 pub mod mcp;
 pub mod model;
+pub mod net;
 pub mod openai;
 pub mod permissions;
 pub mod providers;

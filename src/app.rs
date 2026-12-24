@@ -20,6 +20,7 @@ pub use self::multi_model::{ConnectedModel, ModelRuntime, ModelWorkspace};
 mod progress;
 pub use self::progress::ProgressInfo;
 mod history_delete;
+mod network;
 mod quick_config;
 mod terminal;
 pub use self::terminal::TerminalPane;
@@ -213,6 +214,7 @@ pub enum OverlayKind {
     Login,
     DeepSeekKey,
     AccountAuth,
+    NetworkAuth,
     Strata,
     Sessions,
     Models,
@@ -515,6 +517,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         desc: "本地模型上下文自动压缩：开关、触发阈值、保留条数与状态（保存到 [context]）",
     },
     CommandSpec {
+        name: "network",
+        usage: "/network [on|off|status]",
+        desc: "本地模型联网开关（默认关闭，仅本次会话有效；开启需输入系统密码确认；别名 /net）",
+    },
+    CommandSpec {
         name: "parallel",
         usage: "/parallel <任务>|status|clear|stop",
         desc: "多模型并行：同时向所有已连接模型发任务，实时显示状态与 token",
@@ -546,6 +553,7 @@ pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
         "compress" => "compact",
         "auto-compact" | "auto_compact" => "autocompact",
         "ctx" => "context",
+        "net" => "network",
         "multi" | "broadcast" | "parallel-run" => "parallel",
         "details" | "conversations" => "detail",
         other => other,
@@ -772,6 +780,10 @@ pub enum AppEvent {
         result: Result<String, String>,
     },
     ProviderQuickChecked(Box<ProviderState>),
+    NetworkAuthChecked {
+        seq: u64,
+        result: Result<(), String>,
+    },
     DshAccountAuthStarted {
         seq: u64,
         authorize_url: String,
@@ -977,6 +989,14 @@ pub struct App {
     pub account_auth_task: Option<JoinHandle<()>>,
     pub account_auth_seq: u64,
     pub dsh_switch_after_connect: bool,
+    // 本地模型联网开关（默认关闭，仅本次会话有效；开启需系统密码确认）
+    pub network_enabled: bool,
+    pub network_auth_editor: InputEditor,
+    pub network_auth_error: Option<String>,
+    pub network_auth_submitting: bool,
+    pub network_auth_task: Option<JoinHandle<()>>,
+    pub network_auth_seq: u64,
+    pub network_auth_return: Option<OverlayKind>,
 
     // 模型选择弹层
     pub picker_entries: Vec<PickerEntry>,
@@ -1318,6 +1338,13 @@ impl App {
             account_auth_task: None,
             account_auth_seq: 0,
             dsh_switch_after_connect: false,
+            network_enabled: false,
+            network_auth_editor: InputEditor::new(Vec::new()),
+            network_auth_error: None,
+            network_auth_submitting: false,
+            network_auth_task: None,
+            network_auth_seq: 0,
+            network_auth_return: None,
             picker_entries: Vec::new(),
             picker_selected: 0,
             picker_scroll: 0,
@@ -1472,6 +1499,11 @@ impl App {
         if let Some(task) = self.dsh_forward_task.take() {
             task.abort();
         }
+        if let Some(task) = self.network_auth_task.take() {
+            task.abort();
+        }
+        self.network_auth_editor.clear();
+        self.network_enabled = false;
         for (_, task) in self.model_run_tasks.drain() {
             task.abort();
         }
@@ -2602,6 +2634,7 @@ impl App {
         // 文件/命令执行前按 F9 权限设置弹窗请求授权。
         let root = self.local_project_root();
         let mut system_prompt = local_tool_system_prompt(&root, self.agent_mode);
+        system_prompt.push_str(&network::local_network_prompt(self.network_enabled));
         let mcp_names = self.mcp_ready_tool_names();
         if !mcp_names.is_empty() {
             system_prompt.push_str(&format!(
@@ -3898,6 +3931,7 @@ impl App {
             "context" | "ctx" => self.execute_context_command(),
             "compact" | "compress" => self.compact_context(args),
             "autocompact" | "auto-compact" => self.execute_autocompact_command(args),
+            "network" | "net" => self.execute_network_command(args),
             "parallel" | "multi" | "broadcast" | "parallel-run" => self.execute_parallel_command(args),
             "detail" | "details" | "conversations" => self.execute_detail_command(),
             "queue" => self.open_queue_overlay(),

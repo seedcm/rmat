@@ -58,6 +58,7 @@ impl App {
                 OverlayKind::Login => self.handle_login_key(key),
                 OverlayKind::DeepSeekKey => self.handle_deepseek_key_key(key),
                 OverlayKind::AccountAuth => self.handle_account_auth_key(key),
+                OverlayKind::NetworkAuth => self.handle_network_auth_key(key),
                 OverlayKind::Strata => self.handle_strata_overlay_key(key),
                 OverlayKind::Sessions => self.handle_history_key(key),
                 OverlayKind::Models => self.handle_models_key(key),
@@ -194,6 +195,10 @@ impl App {
             self.deepseek_key_error = None;
             self.deepseek_key_field.clear();
         }
+        if matches!(self.overlay, Some(OverlayKind::NetworkAuth)) {
+            self.abort_network_auth_state();
+            self.network_auth_return = None;
+        }
         if matches!(self.overlay, Some(OverlayKind::HistoryDelete)) {
             self.history_delete = None;
         }
@@ -217,6 +222,13 @@ impl App {
             }
             Some(OverlayKind::DeepSeekKey) => {
                 self.handle_deepseek_key_paste(text);
+                return;
+            }
+            Some(OverlayKind::NetworkAuth) => {
+                if !self.network_auth_submitting {
+                    self.network_auth_editor.insert_str(&text.replace(['\r', '\n'], ""));
+                    self.network_auth_error = None;
+                }
                 return;
             }
             Some(OverlayKind::Rename) => {
@@ -1528,6 +1540,7 @@ impl App {
                     self.adjust_permission_row(self.permissions_selected, 1);
                 }
             }
+            KeyCode::Char('n') | KeyCode::Char('N') => self.toggle_local_network_from_ui(),
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
                     self.spawn_fetch_permission_catalog();
@@ -1732,7 +1745,7 @@ impl App {
 }
 
 /// 输入缓冲区通用编辑（不处理 Enter/Esc 与上下选择等弹层语义）。
-fn edit_buffer(editor: &mut InputEditor, key: KeyEvent, allow_newline: bool) -> bool {
+pub(crate) fn edit_buffer(editor: &mut InputEditor, key: KeyEvent, allow_newline: bool) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {

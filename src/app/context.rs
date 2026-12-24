@@ -341,7 +341,8 @@ impl App {
         let mut used = 0usize;
         if !matches!(self.backend, BackendKind::Dsh) {
             let root = self.local_project_root();
-            let system_prompt = local_tool_system_prompt(&root, self.agent_mode);
+            let mut system_prompt = local_tool_system_prompt(&root, self.agent_mode);
+            system_prompt.push_str(&super::network::local_network_prompt(self.network_enabled));
             used += estimate_tokens(&system_prompt);
             let tools = self.local_tools_with_mcp();
             if let Ok(json) = serde_json::to_string(&tools) {
