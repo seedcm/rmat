@@ -275,7 +275,7 @@ impl DshConnStatus {
             DshConnStatus::Disconnected => "未登录".to_string(),
             DshConnStatus::Connecting => "连接中…".to_string(),
             DshConnStatus::Connected => "已连接".to_string(),
-            DshConnStatus::Error(e) => format!("连接失败：{}", truncate_display(e, 48)),
+            DshConnStatus::Error(e) => format!("连接失败：{e}"),
         }
     }
 }
@@ -1713,7 +1713,7 @@ impl App {
             BackendKind::Strata => format!(
                 "本地 Strata · {} · {}",
                 if self.strata_status.reachable { "已连接" } else { self.strata_lifecycle.label() },
-                truncate_display(&self.effective_local_model(), 30)
+                self.effective_local_model()
             ),
             BackendKind::Dsh => {
                 let status = match &self.dsh_status {
@@ -1722,14 +1722,14 @@ impl App {
                     DshConnStatus::Disconnected => "未登录",
                     DshConnStatus::Error(_) => "连接失败",
                 };
-                format!("在线 DSH · {status} · {}", truncate_display(&self.active_model_label(), 34))
+                format!("在线 DSH · {status} · {}", self.active_model_label())
             }
             BackendKind::Provider(id) => match self.find_provider(id) {
                 Some(p) => format!(
                     "{} · {} · {}",
                     p.name(),
                     if p.reachable { "可用" } else { "不可达" },
-                    truncate_display(&self.active_model_label(), 30)
+                    self.active_model_label()
                 ),
                 None => format!("提供方 {id} · 未找到"),
             },
@@ -1757,6 +1757,22 @@ impl App {
         self.config.ui.show_sidebar = self.show_sidebar;
         if let Err(e) = self.config.save(&self.paths.config_file()) {
             self.toast(ToastLevel::Warn, format!("保存配置失败：{e}"));
+        }
+    }
+
+    pub(crate) fn toggle_notification_sound(&mut self) {
+        self.config.ui.notification_sound = !self.config.ui.notification_sound;
+        self.persist_config();
+        let on = self.config.ui.notification_sound;
+        self.toast(
+            ToastLevel::Info,
+            format!("模型完成提示音：{}（Alt+N 切换）", if on { "开启" } else { "关闭" }),
+        );
+    }
+
+    pub(crate) fn play_completion_sound(&self) {
+        if self.config.ui.notification_sound {
+            crate::sound::play_completion_sound();
         }
     }
 
@@ -2166,13 +2182,9 @@ impl App {
             current: false,
         });
         let strata_status = if self.strata_status.reachable {
-            format!("运行中 · {}", truncate_display(&self.effective_local_model(), 28))
+            format!("运行中 · {}", self.effective_local_model())
         } else {
-            format!(
-                "{} · {}",
-                self.strata_lifecycle.label(),
-                truncate_display(&self.effective_local_model(), 28)
-            )
+            format!("{} · {}", self.strata_lifecycle.label(), self.effective_local_model())
         };
         entries.push(BackendEntry {
             kind: BackendKind::Strata,
@@ -2184,11 +2196,11 @@ impl App {
         let dsh_detail = match (&self.dsh_account, &self.dsh_status) {
             (Some(a), DshConnStatus::Connected) => format!(
                 "DeepSeek Harness · 已连接 · {} · {} 个会话",
-                truncate_display(&a.display_url(), 34),
+                a.display_url(),
                 self.dsh_sessions.len()
             ),
             (Some(a), status) => {
-                format!("DeepSeek Harness · {} · {}", status.label(), truncate_display(&a.display_url(), 34))
+                format!("DeepSeek Harness · {} · {}", status.label(), a.display_url())
             }
             (None, _) => "DeepSeek Harness · 未登录（Enter 后登录）".to_string(),
         };
@@ -2202,12 +2214,7 @@ impl App {
         for p in &self.providers {
             let key = BackendKind::Provider(p.id().to_string());
             let model = self.effective_provider_model(p).unwrap_or_else(|| "未选择".to_string());
-            let mut detail = format!(
-                "{} · {} · 模型 {}",
-                p.config.kind.label(),
-                p.status_line(),
-                truncate_display(&model, 24)
-            );
+            let mut detail = format!("{} · {} · 模型 {}", p.config.kind.label(), p.status_line(), model);
             if p.config.kind == ProviderKind::Online {
                 detail.push_str(&format!(" · key {}", p.config.masked_api_key()));
             }
@@ -2690,10 +2697,7 @@ impl App {
                 self.overlay = None;
                 self.refresh_local_sessions();
                 self.save_workspace_state();
-                self.toast(
-                    ToastLevel::Info,
-                    format!("已载入历史会话：{}", truncate_display(&self.local_session.title, 32)),
-                );
+                self.toast(ToastLevel::Info, format!("已载入历史会话：{}", self.local_session.title));
             }
             Ok(None) => self.toast(ToastLevel::Warn, "会话不存在或已被删除"),
             Err(e) => self.toast(ToastLevel::Error, format!("载入会话失败：{e}")),
@@ -3279,7 +3283,7 @@ impl App {
             let detail = format!(
                 "{} · {} · {} 条消息 · {}",
                 backend_name,
-                truncate_display(model, 30),
+                model,
                 session.messages.len(),
                 relative_time(session.updated_at)
             );
@@ -3324,7 +3328,7 @@ impl App {
                         relative_time(remote.updated_at)
                     );
                     if let Some(m) = &remote.model {
-                        detail.push_str(&format!(" · {}", truncate_display(&m.display(), 30)));
+                        detail.push_str(&format!(" · {}", m.display()));
                     }
                     if let Some(u) = &remote.token_usage {
                         detail.push_str(&format!(" · {} tok", human_tokens(u.total())));
@@ -3333,13 +3337,13 @@ impl App {
                 } else {
                     let mut detail = format!("在线 DSH（远端未缓存） · {}", relative_time(remote.updated_at));
                     if let Some(m) = &remote.model {
-                        detail.push_str(&format!(" · {}", truncate_display(&m.display(), 30)));
+                        detail.push_str(&format!(" · {}", m.display()));
                     }
                     if let Some(u) = &remote.token_usage {
                         detail.push_str(&format!(" · {} tok", human_tokens(u.total())));
                     }
                     if let Some(cwd) = &remote.cwd {
-                        detail.push_str(&format!(" · {}", truncate_display(cwd, 28)));
+                        detail.push_str(&format!(" · {cwd}"));
                     }
                     entries.push(HistoryEntry {
                         is_new: false,
@@ -3573,7 +3577,7 @@ impl App {
                             let mut base_detail = m.id.clone();
                             if let Some(desc) = &m.description {
                                 base_detail.push_str(" · ");
-                                base_detail.push_str(&truncate_display(desc, 48));
+                                base_detail.push_str(desc);
                             }
                             let effort_index = if m.efforts.is_empty() {
                                 None

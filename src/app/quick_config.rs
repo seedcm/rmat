@@ -360,6 +360,24 @@ impl App {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn alt_n_toggles_notification_sound_and_persists() {
+        let root = std::env::temp_dir().join(format!("rmat-sound-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths.clone(), Config::default(), tx);
+        assert!(app.config.ui.notification_sound);
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
+        assert!(!app.config.ui.notification_sound);
+        let saved = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(saved.contains("notification_sound = false"), "{saved}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::ALT));
+        assert!(app.config.ui.notification_sound);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn balance_summary_formats_provider_and_dsh_wallets() {
         use crate::providers::ProviderBalance;

@@ -451,6 +451,9 @@ impl App {
                         "权限预设设置失败，排队请求已暂停；请按 F9 检查权限设置后按 F10 恢复",
                     );
                 }
+                if result.is_ok() {
+                    self.play_completion_sound();
+                }
                 self.on_request_finished();
             }
             AppEvent::DshSelectModelDone { result } => match result {

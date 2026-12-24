@@ -600,6 +600,7 @@ impl App {
         // 正常结束或出错结束整个本地请求（无工具调用）。
         if success {
             self.local_session.touch();
+            self.play_completion_sound();
         }
         self.finish_local_request();
     }

@@ -16,6 +16,7 @@ pub mod permissions;
 pub mod providers;
 pub mod secret;
 pub mod session;
+pub mod sound;
 pub mod strata;
 pub mod sysmon;
 pub mod theme;

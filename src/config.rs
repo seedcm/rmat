@@ -624,6 +624,8 @@ pub struct UiConfig {
     /// 可操作窗口的聚焦快捷键（默认 alt+1/2/3/4）。
     #[serde(default)]
     pub pane_shortcuts: PaneShortcutsConfig,
+    /// 模型执行完成时播放系统提示音（Alt+N 开关）。
+    pub notification_sound: bool,
 }
 
 impl Default for UiConfig {
@@ -633,6 +635,7 @@ impl Default for UiConfig {
             show_reasoning: true,
             show_sidebar: true,
             pane_shortcuts: PaneShortcutsConfig::default(),
+            notification_sound: true,
         }
     }
 }

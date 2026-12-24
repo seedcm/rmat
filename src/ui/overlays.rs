@@ -31,10 +31,12 @@ fn draw_modal(frame: &mut Frame, p: &Palette, width: u16, height: u16, title: &s
     let max_w = full.width.saturating_sub(4).max(24).min(full.width);
     let max_h = full.height.saturating_sub(2).max(6).min(full.height);
     // 宽屏/全屏时按可用宽度放大弹层，让更多文本完整显示；小窗口仍按设定宽度并自动切断。
-    let extra = full.width.saturating_sub(140) / 2;
-    let desired = width.saturating_add(extra.min(96));
+    let extra = full.width.saturating_sub(120).saturating_mul(3) / 4;
+    let desired = width.saturating_add(extra.min(140));
     let w = desired.min(max_w).max(24).min(full.width);
-    let h = height.min(max_h).max(6).min(full.height);
+    let extra_h = if height >= 20 { full.height.saturating_sub(36).saturating_mul(2) / 3 } else { 0 };
+    let desired_h = height.saturating_add(extra_h.min(24));
+    let h = desired_h.min(max_h).max(6).min(full.height);
     let area = Rect::new(
         full.x + (full.width.saturating_sub(w)) / 2,
         full.y + (full.height.saturating_sub(h)) / 2,
@@ -286,11 +288,13 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     );
     help_pair(&mut lines, "F10 或 /queue", "排队请求管理：查看全文、编辑、排序、删除、暂停/恢复", p);
     help_pair(&mut lines, "Ctrl+B / O / L / P", "侧栏 / 思考过程窗格 / 重绘屏幕 / 命令菜单", p);
+    help_pair(&mut lines, "Alt+N", "模型执行完成提示音开关（默认开启；配置 [ui].notification_sound）", p);
 
     help_section(&mut lines, "斜杠命令", p);
+    let usage_w = COMMANDS.iter().map(|c| UnicodeWidthStr::width(c.usage)).max().unwrap_or(12).max(12);
     for cmd in COMMANDS {
-        let usage = truncate_display(cmd.usage, 24);
-        let pad = 26usize.saturating_sub(UnicodeWidthStr::width(usage.as_str()));
+        let usage = cmd.usage;
+        let pad = usage_w.saturating_sub(UnicodeWidthStr::width(usage)).saturating_add(2);
         lines.push(Line::from(vec![
             Span::styled(
                 format!("  {usage}{}", " ".repeat(pad)),
@@ -1198,7 +1202,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let count = app.history_entries.iter().filter(|e| !e.is_new).count();
     let title = if let Some(filter) = &app.history_project_filter {
         let label = if filter.is_empty() { "（未设置项目）".to_string() } else { filter.clone() };
-        format!("历史聊天记录 · 项目 {} · 共 {count} 条 · P 切换项目", truncate_display(&label, 42))
+        format!("历史聊天记录 · 项目 {label} · 共 {count} 条 · P 切换项目")
     } else {
         format!("历史聊天记录 · 共 {count} 条 · Enter 打开")
     };
@@ -1209,7 +1213,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
-    let list_w = (((width as u32) * 42) / 100).clamp(34, 54) as usize;
+    let list_w = (((width as u32) * 42) / 100).max(34).min(width.saturating_sub(40).max(34) as u32) as usize;
     let preview_w = width.saturating_sub(list_w + 2);
     let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
     let sep_x = inner.x + list_w as u16;
@@ -1475,10 +1479,7 @@ fn build_preview_lines(messages: &[Message], width: usize, p: &Palette) -> Vec<L
                 if let Some(model) = &msg.model
                     && !model.trim().is_empty()
                 {
-                    head.push(Span::styled(
-                        format!(" · {}", truncate_display(model, 28)),
-                        Style::default().fg(p.muted).bg(p.panel),
-                    ));
+                    head.push(Span::styled(format!(" · {model}"), Style::default().fg(p.muted).bg(p.panel)));
                 }
                 if let Some(stats) = &msg.stats {
                     head.push(Span::styled(
@@ -1565,7 +1566,7 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
         }
     };
     let rows_total = picker_total_rows(&app.picker_entries);
-    let wanted_h = if rows_total == 0 { 8 } else { (rows_total as u16 + 3).clamp(8, 30) };
+    let wanted_h = if rows_total == 0 { 8 } else { (rows_total as u16 + 3).clamp(8, 46) };
     let modal = draw_modal(frame, p, 94, wanted_h, &title, p.accent);
     let inner = modal.inner;
     if inner.height < 3 || inner.width < 24 {
@@ -2299,7 +2300,7 @@ fn provider_balance_lines(app: &App, id: &str, p: &Palette, width: usize) -> Vec
 
 pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
     let entries_len = app.backend_entries.len().max(1);
-    let wanted_h = (1 + entries_len as u16 * 2 + 3).clamp(12, 32);
+    let wanted_h = (1 + entries_len as u16 * 3 + 3).clamp(12, 54);
     let modal = draw_modal(frame, p, 104, wanted_h, "后端与模型提供方 · F2", p.accent);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 30 {
@@ -2329,7 +2330,7 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
     } else {
         let len = app.backend_entries.len();
         let sel = app.backend_selected.min(len - 1);
-        let visible = (list_h / 2).max(1);
+        let visible = (list_h / 3).max(1);
         let mut start = app.backend_scroll.min(len - 1);
         if sel < start {
             start = sel;
@@ -2375,15 +2376,20 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
             }
             fill_row_bg(&mut first, width, bg);
             lines.push(Line::from(first));
-            let mut second = vec![
-                Span::styled("    ", Style::default().bg(bg)),
-                Span::styled(
-                    truncate_display(&entry.detail, width.saturating_sub(5)),
-                    Style::default().fg(p.muted).bg(bg),
-                ),
-            ];
-            fill_row_bg(&mut second, width, bg);
-            lines.push(Line::from(second));
+            let detail_w = width.saturating_sub(5).max(8);
+            let mut detail_lines: Vec<String> =
+                wrap_line(&entry.detail, detail_w).into_iter().take(2).collect();
+            while detail_lines.len() < 2 {
+                detail_lines.push(String::new());
+            }
+            for line in detail_lines {
+                let mut detail = vec![
+                    Span::styled("    ", Style::default().bg(bg)),
+                    Span::styled(line, Style::default().fg(p.muted).bg(bg)),
+                ];
+                fill_row_bg(&mut detail, width, bg);
+                lines.push(Line::from(detail));
+            }
         }
         render_window(frame, list_rect, lines, p);
     }
@@ -2659,7 +2665,7 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
 
     // 左侧列表 + 右侧详情
-    let list_w = (((width as u32) * 42) / 100).clamp(30, 46) as usize;
+    let list_w = (((width as u32) * 42) / 100).max(30).min(width.saturating_sub(40).max(30) as u32) as usize;
     let gap = 1usize;
     let detail_w = width.saturating_sub(list_w + gap);
     let selected = app.queue_selected.min(app.queue.len() - 1);
@@ -2790,11 +2796,7 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
     ]));
     if !front.agent_id.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!(
-                " 会话 / Agent：{}  ·  clientId {}",
-                truncate_display(&front.agent_id, 42),
-                truncate_display(&front.client_id, 22)
-            ),
+            format!(" 会话 / Agent：{}  ·  clientId {}", front.agent_id, front.client_id),
             Style::default().fg(p.muted).bg(p.panel),
         )));
     } else if is_local {
@@ -2924,7 +2926,7 @@ pub(super) fn draw_rename(frame: &mut Frame, app: &mut App, p: &Palette) {
             " {}  ·  {}  ·  会话 {}",
             app.backend_display_name(),
             app.active_model_label(),
-            truncate_display(&app.active_session_label(), 24)
+            app.active_session_label()
         ),
         Style::default().fg(p.muted).bg(p.panel),
     )));
@@ -2969,7 +2971,7 @@ pub(super) fn draw_save(frame: &mut Frame, app: &mut App, p: &Palette) {
         format!(
             " {}  ·  {}  ·  {}  ·  {} 条可见消息",
             app.backend_display_name(),
-            truncate_display(&app.active_title(), 26),
+            app.active_title(),
             app.active_model_label(),
             msg_count
         ),
@@ -3336,7 +3338,7 @@ pub(super) fn draw_projects(frame: &mut Frame, app: &mut App, p: &Palette) {
             if filter_active && !entry.all {
                 stats.push_str(" · 筛选中");
             }
-            let stats_shown = truncate_display(&stats, 31);
+            let stats_shown = stats.clone();
             let stats_w = UnicodeWidthStr::width(stats_shown.as_str());
             let name_budget = width.saturating_sub(2 + stats_w + 2);
             let name = if entry.all {
@@ -3420,7 +3422,7 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
-    let list_w = (((width as u32) * 44) / 100).clamp(36, 54) as usize;
+    let list_w = (((width as u32) * 44) / 100).max(36).min(width.saturating_sub(40).max(36) as u32) as usize;
     let preview_w = width.saturating_sub(list_w + 2);
     let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
     let sep_x = inner.x + list_w as u16;
@@ -3499,7 +3501,7 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
             if let Some(model) = &round.model
                 && !model.trim().is_empty()
             {
-                meta.push_str(&format!(" · {}", truncate_display(model, 18)));
+                meta.push_str(&format!(" · {model}"));
             }
             let mut second: Vec<Span<'static>> = vec![Span::styled(
                 format!("   {}", truncate_display(&meta, list_w.saturating_sub(3))),
@@ -3558,7 +3560,7 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
             && !model.trim().is_empty()
         {
             lines.push(Line::from(Span::styled(
-                format!("模型：{}", truncate_display(model, 40)),
+                format!("模型：{model}"),
                 Style::default().fg(p.muted).bg(p.panel),
             )));
         }
@@ -3615,7 +3617,7 @@ pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) 
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
-    let list_w = (((width as u32) * 42) / 100).clamp(34, 52) as usize;
+    let list_w = (((width as u32) * 42) / 100).max(34).min(width.saturating_sub(40).max(34) as u32) as usize;
     let preview_w = width.saturating_sub(list_w + 2);
     let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
     let sep_x = inner.x + list_w as u16;
@@ -3733,7 +3735,7 @@ pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) 
 pub(super) fn draw_commands(frame: &mut Frame, app: &mut App, p: &Palette) {
     let count = COMMANDS.len();
     let title = format!("所有命令 · 共 {count} 个 · Enter 执行");
-    let wanted_h = (count as u16 + 4).clamp(12, 30);
+    let wanted_h = (count as u16 + 4).clamp(12, 46);
     let modal = draw_modal(frame, p, 112, wanted_h, &title, p.accent2);
     let inner = modal.inner;
     if inner.height < 4 || inner.width < 30 {
@@ -4312,7 +4314,7 @@ pub(super) fn draw_recent_commands(frame: &mut Frame, app: &mut App, p: &Palette
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
-    let list_w = (((width as u32) * 46) / 100).clamp(34, 56) as usize;
+    let list_w = (((width as u32) * 46) / 100).max(34).min(width.saturating_sub(40).max(34) as u32) as usize;
     let preview_w = width.saturating_sub(list_w + 2);
     let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
     let sep_x = inner.x + list_w as u16;
@@ -4456,8 +4458,7 @@ pub(super) fn draw_upload_picker(frame: &mut Frame, app: &mut App, p: &Palette) 
             Style::default().fg(p.muted).bg(p.panel),
         )));
     } else {
-        let names: Vec<String> =
-            app.pending_attachments.iter().take(4).map(|a| truncate_display(&a.name, 18)).collect();
+        let names: Vec<String> = app.pending_attachments.iter().take(4).map(|a| a.name.clone()).collect();
         lines.push(Line::from(Span::styled(
             format!("暂存区（{} 个）：{}", pending, names.join("、")),
             Style::default().fg(p.muted).bg(p.panel),
@@ -4509,8 +4510,7 @@ pub(super) fn draw_attach_path(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     lines.extend(editor_lines);
     if !app.pending_attachments.is_empty() {
-        let names: Vec<String> =
-            app.pending_attachments.iter().take(4).map(|a| truncate_display(&a.name, 18)).collect();
+        let names: Vec<String> = app.pending_attachments.iter().take(4).map(|a| a.name.clone()).collect();
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("当前暂存区（{} 个）：{}", pending, names.join("、")),

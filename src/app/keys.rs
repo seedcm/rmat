@@ -33,6 +33,14 @@ impl App {
             self.cycle_connected_model(alt_model_prev);
             return;
         }
+        // 模型完成提示音开关（Alt+N）
+        let alt_notify = key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N'));
+        if alt_notify {
+            self.toggle_notification_sound();
+            return;
+        }
         // 单功能快捷键作为开关：对应面板已打开时再按同一快捷键或面板快捷键切换/关闭。
         if let Some(target) = self.overlay_shortcut_target(&key)
             && let Some(overlay) = self.overlay

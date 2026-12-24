@@ -695,6 +695,9 @@ impl App {
                 }
             ),
         );
+        if !failed {
+            self.play_completion_sound();
+        }
         true
     }
 
@@ -835,6 +838,9 @@ impl App {
                 if failed { "DSH 回合失败" } else { "已完成" }
             ),
         );
+        if !failed {
+            self.play_completion_sound();
+        }
         true
     }
 
