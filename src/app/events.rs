@@ -74,7 +74,34 @@ impl App {
                 }
             }
             AppEvent::ProviderBalance { provider_id, status } => {
+                let active = matches!(&self.backend, BackendKind::Provider(id) if id == &provider_id);
+                let requested = self.balance_refresh_requested && active;
+                let name =
+                    self.find_provider(&provider_id).map(|p| p.name()).unwrap_or_else(|| provider_id.clone());
+                let toast = if requested {
+                    Some(match &status {
+                        BalanceStatus::Ready(_) => {
+                            let (text, _) = provider_balance_summary(&status);
+                            (ToastLevel::Success, format!("{name} {text}"))
+                        }
+                        BalanceStatus::Unsupported(note) => {
+                            (ToastLevel::Info, format!("{name} 余额不可用：{note}"))
+                        }
+                        BalanceStatus::Error(err) => {
+                            (ToastLevel::Error, format!("{name} 余额刷新失败：{err}"))
+                        }
+                        _ => (ToastLevel::Info, format!("{name} 余额刷新中…")),
+                    })
+                } else {
+                    None
+                };
                 self.provider_balances.insert(provider_id, status);
+                if requested {
+                    self.balance_refresh_requested = false;
+                }
+                if let Some((level, text)) = toast {
+                    self.toast(level, text);
+                }
             }
             AppEvent::LocalStream { seq, session_id, assistant_id, item } => {
                 if seq != self.active_local_seq_value() || session_id != self.local_session.id {
@@ -222,6 +249,7 @@ impl App {
                 // 启动 $events 转发事件流，用于接收审批请求并弹出确认菜单。
                 self.clear_pending_approvals();
                 self.spawn_dsh_event_stream();
+                self.spawn_dsh_account_refresh();
                 let source = if account.local_managed {
                     format!("本机 DSH · PID {}", account.local_pid.unwrap_or(0))
                 } else {
@@ -468,6 +496,17 @@ impl App {
                 }
                 self.dsh_account_loading = false;
                 self.dsh_account_info = info;
+                if self.balance_refresh_requested {
+                    self.balance_refresh_requested = false;
+                    let (text, ok) = dsh_balance_summary(&self.dsh_account_info, false);
+                    if ok {
+                        self.toast(ToastLevel::Success, format!("余额已刷新：{text}"));
+                    } else if let Some(note) = &self.dsh_account_info.note {
+                        self.toast(ToastLevel::Info, format!("余额刷新：{note}"));
+                    } else {
+                        self.toast(ToastLevel::Info, format!("余额刷新：{text}"));
+                    }
+                }
             }
             AppEvent::DshForward { seq, frame } => {
                 if seq != self.dsh_connect_seq {

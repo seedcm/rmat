@@ -217,13 +217,14 @@ pub fn open_url(url: &str) {
             cmds.push(vec![browser]);
         }
     }
+    // 优先桌面标准入口，避免某些终端环境里的 BROWSER 包装脚本只闪现/无响应。
+    cmds.push(vec!["xdg-open".to_string()]);
+    cmds.push(vec!["gio".to_string(), "open".to_string()]);
     if let Ok(browsers) = std::env::var("BROWSER") {
         for part in browsers.split(':').map(str::trim).filter(|s| !s.is_empty()) {
             cmds.push(vec![part.to_string()]);
         }
     }
-    cmds.push(vec!["xdg-open".to_string()]);
-    cmds.push(vec!["gio".to_string(), "open".to_string()]);
     cmds.push(vec!["open".to_string()]);
     for cmd in cmds {
         let Some(program) = cmd.first() else { continue };
@@ -239,7 +240,6 @@ pub fn open_url(url: &str) {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

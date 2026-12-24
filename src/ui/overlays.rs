@@ -210,7 +210,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Ctrl+Tab / Ctrl+Shift+Tab · Alt+. / Alt+,",
-        "随时切换活动模型（也可用 Alt+] 下一个）：切换后会话显示该模型自己的项目、会话与记录；后台模型继续运行，左侧模型列表显示所有已连接/运行中模型",
+        "随时切换活动模型（也可用 Alt+] 下一个）：切换后会话显示该模型自己的项目、会话与记录；后台模型继续运行，顶部模型状态右侧模型列表显示所有已连接/运行中模型",
         p,
     );
     help_pair(
@@ -303,7 +303,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 自动参数在启动完成后写入 config.toml；在 F7 参数面板中手动修改任意一项即切换为手动模式，按 A 可重新自动检测。",
         "• 温度 / top_p / max_tokens 适用于本地 Strata 与所有自定义 OpenAI 兼容提供方；top_k、思考强度与思考预算仅发送给本地 Strata。",
         "• 历史消息会按上下文预算自动裁剪（保留最近对话），预算也会参考服务端/模型报告的上下文上限。",
-        "• F8 用量与余额：显示本会话 token（输入/输出/缓存）、本地历史累计，以及在线 DSH 账号（DeepSeek Platform 钱包）或在线提供方（DeepSeek /user/balance 或自定义 balance_url）的余额。",
+        "• F8 用量与余额：显示本会话 token（输入/输出/缓存）、本地历史累计，以及在线 DSH 账号（DeepSeek Platform 钱包）或在线提供方（DeepSeek /user/balance 或自定义 balance_url）的余额。在线模型连接/切换后会自动刷新余额，并显示在右上角 ctx 后面；/balance 命令可随时刷新并提示结果。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -313,7 +313,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "在线 DSH 与自定义模型提供方", p);
     for text in [
         "• 在线 DSH 登录：按 Ctrl+L（或 rmat login --local）可自动启动本机 dsh web 并复用 dst/dsh 的 ~/.dsh 登录凭据，无需手动填写地址/Token（需已安装并登录 dsh，可用 dst doctor 检查）；也可手动填写自建 dsh web 启动地址（如 http://127.0.0.1:39123 或自建域名）与启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）。RMAT 以 /connect 换取 dsh-auth-* Cookie 后调用 /api/session/*。platform.deepseek.com / api.deepseek.com 是 DeepSeek 平台/API 而非 DSH，会被拒绝；DeepSeek 官方 API 请用 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。",
-        "• F2 快速连接 DeepSeek：① 按 F2 后按 A（或选择「＋ DeepSeek API Key 快速连接」）输入 API Key，自动验证 https://api.deepseek.com/v1、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换连接（无效 Key 不保存；可用 RMAT_DEEPSEEK_BASE_URL 指向代理）；② 按 F2 后按 W（或选择「＋ DeepSeek 账号网页登录」）自动启动本机 dsh web，打开浏览器 DeepSeek 平台登录页（用户名/密码/验证码），登录成功回调后自动刷新模型并切换到在线 DSH/DeepSeek 账号模型；若 DSH 已登录则直接连接。",
+        "• F2 快速连接 DeepSeek：① 按 F2 后按 A（或选择「＋ DeepSeek API Key 快速连接」）输入 API Key，自动验证 https://api.deepseek.com/v1、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换连接（无效 Key 不保存；可用 RMAT_DEEPSEEK_BASE_URL 指向代理）；② 按 F2 后按 W（或选择「＋ DeepSeek 账号网页登录」）自动启动本机 dsh web，并始终打开浏览器 DeepSeek 平台登录/授权页（用户名/密码/验证码）；登录成功回调后自动刷新模型并切换到在线 DSH/DeepSeek 账号模型。若 DSH 已登录且想直接连接，请用 Ctrl+L 或 F2 → 在线 DSH。",
         "• 其他自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
         "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
@@ -361,8 +361,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
-        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：Alt+1..4 为开关，第一次聚焦并纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），再按一次收起回到输入框（Alt+4 打开/关闭系统命令行），取消激活后恢复默认大小与布局。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。左列顶部模型列表列出所有已连接/运行中的模型，Alt+. / Alt+, 或 Ctrl+Tab / Ctrl+Shift+Tab 随时切换活动模型。",
-        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单）；历史输入记录用 Alt+↑（或 Shift+↑，仅用户输入文本），历史有效命令用 Alt+↓（仅有效斜杠命令），所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：Alt+1..4 为开关，第一次聚焦并纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），再按一次收起回到输入框（Alt+4 打开/关闭系统命令行），取消激活后恢复默认大小与布局。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。顶部模型状态右侧同高的模型列表列出所有已连接/运行中的模型，Alt+. / Alt+, 或 Ctrl+Tab / Ctrl+Shift+Tab 随时切换活动模型。",
+        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时，命令菜单可见（输入以 / 开头且无空格）时 ↑↓ 上下选择命令；否则 ↑↓←→ 用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史）；历史输入记录用 Alt+↑（或 Shift+↑，仅用户输入文本），历史有效命令用 Alt+↓（仅有效斜杠命令），所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Alt+↑ / Shift+↑ 打开「历史输入记录」列表：仅列出用户输入文本记录（不包含任何斜杠命令；最新在前），左侧摘要 + 右侧完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Alt+↓ 打开「历史有效命令」列表：仅列出已注册的有效斜杠命令（不包含历史需求文本），按执行顺序显示，Enter 立即执行选中命令。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -387,10 +387,10 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "多模型并发、凭据安全与应用定位", p);
     for text in [
-        "• 多模型并发：左侧模型列表展示所有已连接/运行中的本地与在线模型；每个模型端点拥有独立的项目地址、会话 ID、消息记录与工作区引用（workspace.json 的 model_workspaces），并在 .rmat/sessions 中各自保存记录。Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（或 Alt+]）随时切换；切换时当前生成任务自动转入后台继续运行，后台完成后写回其所属模型会话；/parallel <任务> 同时向所有已连接模型发起任务，结果分别写入各自模型会话。",
+        "• 多模型并发：顶部模型状态右侧模型列表展示所有已连接/运行中的本地与在线模型；每个模型端点拥有独立的项目地址、会话 ID、消息记录与工作区引用（workspace.json 的 model_workspaces），并在 .rmat/sessions 中各自保存记录。Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（或 Alt+]）随时切换；切换时当前生成任务自动转入后台继续运行，后台完成后写回其所属模型会话；/parallel <任务> 同时向所有已连接模型发起任务，结果分别写入各自模型会话。",
         "• 单功能快捷键开关：F1..F10、?、Alt+`、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 上传、Alt+← 语音、Alt+1..4 窗格、Alt+4 系统命令行均为按一次打开/展开、再按一次关闭/收起；Esc 可关闭所有弹层并取消语音输入。",
         "• 凭据安全：在线模型服务器地址、API 令牌、DSH 地址/用户名/密码/token、Strata 地址/API key、MCP URL/请求头等敏感字段使用 AES-256-GCM 字段级认证加密（随机 nonce + AAD + 完整性校验，密文前缀 rmat-enc:v1:）；主密钥优先由系统 Secret Service（gnome-keyring/secret-tool）托管，其次 systemd-creds（host+TPM2）封装，最后回退 0600 master.key；也支持 RMAT_MASTER_KEY 环境变量。旧明文配置/凭据自动迁移为密文，配置文件与凭据文件保持 0600 原子写入，Debug 输出脱敏。",
-        "• 进度与预计剩余（ETA）：主模型/后台模型/并行任务生成按历史平均输出或 max_tokens 估算当前进度条、已用时间与预计剩余；DSH 回合按历史平均回合耗时、工具完成比例或等待审批阶段展示进度/阶段；工具调用按已完成调用平均耗时估算预计并显示进度条百分比；结果待输出消息、思考窗格标题、模型状态面板、左列模型列表与语音转写标题同步显示已用/预计（估算值以 ~ 标示，仅作参考，实际以模型返回/工具完成为准）。",
+        "• 进度与预计剩余（ETA）：主模型/后台模型/并行任务生成按历史平均输出或 max_tokens 估算当前进度条、已用时间与预计剩余；DSH 回合按历史平均回合耗时、工具完成比例或等待审批阶段展示进度/阶段；工具调用按已完成调用平均耗时估算预计并显示进度条百分比；结果待输出消息、思考窗格标题、模型状态面板、模型状态右侧模型列表与语音转写标题同步显示已用/预计（估算值以 ~ 标示，仅作参考，实际以模型返回/工具完成为准）。",
         "• 应用定位：RMAT 仅作为连接本地模型（Strata / 本机 OpenAI 兼容服务）与在线模型（DSH / OpenAI 兼容提供方）的终端前端与 Agent 工作台，不内置模型推理引擎；保留 Agent 模式、本地/ MCP 工具审批、上下文压缩、附件/语音/上传、真实 PTY 终端、队列、权限、会话/项目/导出等全部功能。rmat-demo 仅用于开发演示 Mock。",
     ] {
         for line in wrap_line(text, width) {

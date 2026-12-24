@@ -53,7 +53,7 @@ use crate::session::*;
 use crate::strata::*;
 use crate::sysmon::{self, SystemMetrics};
 use crate::theme::ThemeKind;
-use crate::util::{byte_index, human_tokens, plain_title, relative_time, truncate_display};
+use crate::util::{byte_index, format_amount, human_tokens, plain_title, relative_time, truncate_display};
 
 use self::tools::local_tool_system_prompt;
 
@@ -445,6 +445,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "clear", usage: "/clear", desc: "清空当前会话内容" },
     CommandSpec { name: "reasoning", usage: "/reasoning", desc: "显示/隐藏右侧思考过程窗格" },
     CommandSpec { name: "usage", usage: "/usage", desc: "查看 token 消耗与在线余额" },
+    CommandSpec {
+        name: "balance", usage: "/balance", desc: "刷新并显示当前在线模型余额（右上角）"
+    },
     CommandSpec {
         name: "permissions",
         usage: "/permissions",
@@ -885,6 +888,7 @@ pub struct App {
     pub providers_probing: bool,
     pub providers_loaded: bool,
     pub provider_balances: HashMap<String, BalanceStatus>,
+    pub balance_refresh_requested: bool,
     pub provider_choices: HashMap<String, String>,
     pending_initial_provider: Option<String>,
 
@@ -1086,6 +1090,51 @@ pub struct App {
     pub attach_path_editor: InputEditor,
 }
 
+fn provider_balance_summary(status: &BalanceStatus) -> (String, bool) {
+    match status {
+        BalanceStatus::Idle => ("余额 --".to_string(), false),
+        BalanceStatus::Loading => ("余额 查询中…".to_string(), false),
+        BalanceStatus::Ready(list) => {
+            if list.is_empty() {
+                ("余额 --".to_string(), false)
+            } else {
+                let parts: Vec<String> =
+                    list.iter().map(|b| format!("{} {}", format_amount(&b.total), b.currency)).collect();
+                (format!("余额 {}", parts.join(" / ")), true)
+            }
+        }
+        BalanceStatus::Unsupported(_) => ("余额 不可用".to_string(), false),
+        BalanceStatus::Error(_) => ("余额 查询失败".to_string(), false),
+    }
+}
+
+fn dsh_balance_summary(info: &DshAccountInfo, loading: bool) -> (String, bool) {
+    if loading {
+        return ("余额 查询中…".to_string(), false);
+    }
+    let join = |wallets: &[DshWallet]| -> String {
+        wallets
+            .iter()
+            .map(|w| format!("{} {}", format_amount(&w.balance), w.currency))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let normal = join(&info.normal_wallets);
+    let bonus = join(&info.bonus_wallets);
+    match (normal.is_empty(), bonus.is_empty()) {
+        (false, false) => (format!("余额 {normal} + 赠 {bonus}"), true),
+        (false, true) => (format!("余额 {normal}"), true),
+        (true, false) => (format!("余额 赠 {bonus}"), true),
+        (true, true) => {
+            if info.signed_in {
+                ("余额 --".to_string(), false)
+            } else {
+                ("余额 不可用".to_string(), false)
+            }
+        }
+    }
+}
+
 impl App {
     pub fn new(paths: Paths, config: Config, tx: UnboundedSender<AppEvent>) -> Self {
         let http = Client::builder()
@@ -1181,6 +1230,7 @@ impl App {
             providers_probing: false,
             providers_loaded: false,
             provider_balances: HashMap::new(),
+            balance_refresh_requested: false,
             provider_choices: HashMap::new(),
             pending_initial_provider,
             store,
@@ -1948,9 +1998,21 @@ impl App {
             self.toast(ToastLevel::Warn, format!("提供方 `{id}` 已不可用，已回退到本地 Strata"));
             let _ = self.switch_backend_internal(BackendKind::Strata);
         }
+        if let BackendKind::Provider(id) = self.backend.clone()
+            && self.find_provider(&id).is_some_and(|p| p.config.kind == ProviderKind::Online)
+            && !matches!(
+                self.provider_balances.get(&id),
+                Some(BalanceStatus::Loading) | Some(BalanceStatus::Ready(_))
+            )
+        {
+            self.refresh_provider_balance(&id);
+        }
     }
 
     pub(crate) fn refresh_provider_balance(&mut self, provider_id: &str) {
+        if matches!(self.provider_balances.get(provider_id), Some(BalanceStatus::Loading)) {
+            return;
+        }
         let Some(provider) = self.find_provider(provider_id).cloned() else { return };
         if provider.config.kind == ProviderKind::Local {
             self.provider_balances.insert(
@@ -1967,7 +2029,8 @@ impl App {
         let http = self.http.clone();
         let tx = self.tx.clone();
         let id = provider_id.to_string();
-        tokio::spawn(async move {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        handle.spawn(async move {
             let status = providers::fetch_balance(&cfg, &http).await;
             let _ = tx.send(AppEvent::ProviderBalance { provider_id: id, status });
         });
@@ -1984,7 +2047,8 @@ impl App {
         self.dsh_account_loading = true;
         let seq = self.dsh_connect_seq;
         let tx = self.tx.clone();
-        tokio::spawn(async move {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        handle.spawn(async move {
             let info = client.account_info().await;
             let _ = tx.send(AppEvent::DshAccountLoaded { seq, info });
         });
@@ -2013,6 +2077,66 @@ impl App {
                 }
             }
             BackendKind::Strata => {}
+        }
+    }
+
+    pub fn header_balance_status(&self) -> Option<(String, bool)> {
+        match &self.backend {
+            BackendKind::Dsh => {
+                if !matches!(self.dsh_status, DshConnStatus::Connected) {
+                    return None;
+                }
+                Some(dsh_balance_summary(&self.dsh_account_info, self.dsh_account_loading))
+            }
+            BackendKind::Provider(id) => {
+                let provider = self.find_provider(id)?;
+                if provider.config.kind != ProviderKind::Online {
+                    return None;
+                }
+                let status = self.provider_balances.get(id).cloned().unwrap_or(BalanceStatus::Idle);
+                Some(provider_balance_summary(&status))
+            }
+            BackendKind::Strata => None,
+        }
+    }
+
+    pub(crate) fn refresh_active_balance(&mut self, from_command: bool) {
+        match self.backend.clone() {
+            BackendKind::Dsh => {
+                if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
+                    if from_command {
+                        self.balance_refresh_requested = true;
+                        if self.dsh_account_loading {
+                            self.toast(ToastLevel::Info, "余额正在刷新，请稍候…");
+                        } else {
+                            self.toast(ToastLevel::Info, "正在刷新在线 DSH 账号余额…");
+                        }
+                    }
+                    self.spawn_dsh_account_refresh();
+                } else if from_command {
+                    self.toast(ToastLevel::Warn, "尚未连接在线 DSH，无法刷新余额");
+                }
+            }
+            BackendKind::Provider(id) => {
+                if let Some(p) = self.find_provider(&id).cloned() {
+                    if p.config.kind == ProviderKind::Online {
+                        if from_command {
+                            self.balance_refresh_requested = true;
+                            self.toast(ToastLevel::Info, format!("正在刷新 {} 余额…", p.name()));
+                        }
+                        self.refresh_provider_balance(&id);
+                    } else if from_command {
+                        self.toast(ToastLevel::Info, "当前后端是本地模型，不产生在线余额");
+                    }
+                } else if from_command {
+                    self.toast(ToastLevel::Warn, "模型提供方不存在或已停用");
+                }
+            }
+            BackendKind::Strata => {
+                if from_command {
+                    self.toast(ToastLevel::Info, "当前后端是本地 Strata，不产生在线余额");
+                }
+            }
         }
     }
 
@@ -2256,6 +2380,7 @@ impl App {
                     self.think_scroll = 0;
                     self.reset_thinking_view();
                     self.spawn_refresh_dsh_sessions();
+                    self.spawn_dsh_account_refresh();
                     self.toast(ToastLevel::Info, "已切换到在线 DSH");
                     self.save_workspace_state();
                     true
@@ -2326,6 +2451,16 @@ impl App {
                 self.reset_thinking_view();
                 self.overlay = None;
                 self.refresh_local_sessions();
+                if let BackendKind::Provider(id) = self.backend.clone()
+                    && let Some(p) = self.find_provider(&id).cloned()
+                {
+                    if p.config.kind == ProviderKind::Online {
+                        self.refresh_provider_balance(&id);
+                    } else {
+                        self.provider_balances
+                            .insert(id, BalanceStatus::Unsupported("本地模型不产生在线余额".to_string()));
+                    }
+                }
                 self.toast(ToastLevel::Info, format!("已切换到{}", self.backend_display_name()));
                 self.save_workspace_state();
                 true
@@ -3686,6 +3821,7 @@ impl App {
                     self.open_backend_overlay();
                 } else if let Some(kind) = BackendKind::parse(arg) {
                     self.switch_backend(kind);
+                    self.refresh_active_balance(false);
                 } else {
                     self.toast(
                         ToastLevel::Warn,
@@ -3701,6 +3837,7 @@ impl App {
             "clear" => self.clear_current(),
             "reasoning" => self.toggle_reasoning(),
             "usage" => self.open_usage_overlay(),
+            "balance" => self.refresh_active_balance(true),
             "permissions" | "perm" => self.open_permissions_overlay(),
             "project" | "projects" => {
                 let arg = args.trim();

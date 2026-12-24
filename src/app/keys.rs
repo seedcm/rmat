@@ -646,13 +646,31 @@ impl App {
     }
 
     pub(crate) fn handle_editor_up(&mut self) {
-        // 输入框焦点下 ↑↓ 只移动已输入（单段/多段）内容的光标，不再浏览历史/切换命令菜单。
+        // 命令菜单可见时，↑↓ 用于上下选择命令；否则移动多行输入光标。
+        let matches = command_matches(&self.editor.text);
+        if !matches.is_empty() {
+            if self.menu_selected > 0 {
+                self.menu_selected -= 1;
+            } else {
+                self.menu_selected = matches.len().saturating_sub(1);
+            }
+            return;
+        }
         if !self.editor.is_empty() {
             self.editor.move_up();
         }
     }
 
     pub(crate) fn handle_editor_down(&mut self) {
+        let matches = command_matches(&self.editor.text);
+        if !matches.is_empty() {
+            if self.menu_selected + 1 < matches.len() {
+                self.menu_selected += 1;
+            } else {
+                self.menu_selected = 0;
+            }
+            return;
+        }
         if !self.editor.is_empty() {
             self.editor.move_down();
         }

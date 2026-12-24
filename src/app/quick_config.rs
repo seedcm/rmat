@@ -216,18 +216,6 @@ impl App {
                 });
                 return;
             }
-            let catalog_has_account = connected
-                .catalog
-                .groups
-                .iter()
-                .any(|g| g.id.to_ascii_lowercase().contains("deepseek-account"));
-            if catalog_has_account
-                && let Ok(state) = client.account_state().await
-                && state.get("status").and_then(Value::as_str) == Some("credential-stored")
-            {
-                let _ = tx.send(AppEvent::DshAccountAuthFinished { seq, result: Ok(account) });
-                return;
-            }
             let started = match client.start_account_sign_in().await {
                 Ok(view) => view,
                 Err(e) => {
@@ -372,6 +360,28 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn balance_summary_formats_provider_and_dsh_wallets() {
+        use crate::providers::ProviderBalance;
+        let ready = BalanceStatus::Ready(vec![ProviderBalance {
+            currency: "CNY".into(),
+            total: "12.30".into(),
+            granted: None,
+            topped_up: None,
+            is_available: Some(true),
+        }]);
+        assert_eq!(provider_balance_summary(&ready), ("余额 12.3 CNY".to_string(), true));
+        assert_eq!(provider_balance_summary(&BalanceStatus::Loading), ("余额 查询中…".to_string(), false));
+        let info = DshAccountInfo {
+            signed_in: true,
+            normal_wallets: vec![DshWallet { currency: "CNY".into(), balance: "5.50".into() }],
+            bonus_wallets: vec![DshWallet { currency: "CNY".into(), balance: "0.20".into() }],
+            ..Default::default()
+        };
+        assert_eq!(dsh_balance_summary(&info, false), ("余额 5.5 CNY + 赠 0.2 CNY".to_string(), true));
+        assert_eq!(dsh_balance_summary(&info, true), ("余额 查询中…".to_string(), false));
+    }
+
     #[tokio::test]
     async fn f2_lists_deepseek_quick_actions_and_opens_key_form() {
         let root = std::env::temp_dir().join(format!("rmat-quick-test-{}", uuid::Uuid::new_v4()));
@@ -393,6 +403,14 @@ mod tests {
         assert_eq!(app.overlay, Some(OverlayKind::AccountAuth));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
+        // 命令菜单："/" 后 Up/Down 选择命令而不是移动光标
+        app.editor.set_text("/");
+        app.menu_selected = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let first_down = app.menu_selected;
+        assert!(first_down > 0 || command_matches("/").len() <= 1);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.menu_selected, 0);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

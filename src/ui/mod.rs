@@ -107,30 +107,27 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     } else {
         2
     };
-    let panel_rows = model_entries.len().clamp(1, max_model_rows) as u16;
-    let panel_h = (panel_rows + 2).min(full_body_h.saturating_sub(8)).max(3).min(full_body_h);
-    let panel_area = Rect::new(main.x, main.y + header_h, main.width, panel_h);
+    let connected_models = app.connected_models();
+    let top_rows = model_entries.len().max(connected_models.len().max(1)).clamp(1, max_model_rows) as u16;
+    let panel_h = (top_rows + 2).min(full_body_h.saturating_sub(8)).max(3).min(full_body_h);
+    let top_y = main.y + header_h;
+    // 顶部一行：左侧模型状态，右侧模型列表（两者同高、上下齐平）；模型列表为空时模型状态占满整行。
+    let (panel_area, models_area) = if connected_models.is_empty() {
+        (Rect::new(main.x, top_y, main.width, panel_h), None)
+    } else {
+        let models_w =
+            (((main.width as u32 * 32) / 100) as u16).clamp(28, 64).min(main.width.saturating_sub(36));
+        let status_w = main.width.saturating_sub(models_w);
+        (
+            Rect::new(main.x, top_y, status_w, panel_h),
+            Some(Rect::new(main.x + status_w, top_y, models_w, panel_h)),
+        )
+    };
     let body_h = full_body_h.saturating_sub(panel_h);
-    let body = Rect::new(main.x, main.y + header_h + panel_h, main.width, body_h);
+    let body = Rect::new(main.x, top_y + panel_h, main.width, body_h);
     let left_col = Rect::new(body.x, body.y, left_w, body.height);
     let right_col = Rect::new(body.x + left_w, body.y, right_w, body.height);
-
-    // 左列顶部：所有已连接/运行中的模型列表；下方为执行结果/排队区/输入框。
-    let connected_models = app.connected_models();
-    let models_h = if connected_models.is_empty() {
-        0
-    } else {
-        ((connected_models.len() as u16).min(6) + 2).min(left_col.height.saturating_sub(6)).max(3)
-    };
-    let (models_area, left_content) = if models_h > 0 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(models_h), Constraint::Min(3)])
-            .split(left_col);
-        (Some(chunks[0]), chunks[1])
-    } else {
-        (None, left_col)
-    };
+    let left_content = left_col;
 
     // 左列内容区：焦点在「执行过程与结果」时纵向展开占满内容区（隐藏排队区/输入框），失焦后恢复默认布局。
     let expand_results = app.pane_focus == PaneFocus::Results;
@@ -1228,6 +1225,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         ),
         Style::default().fg(ctx_color),
     ));
+    if let Some((text, ok)) = app.header_balance_status() {
+        right
+            .push(Span::styled(format!("  {text}"), Style::default().fg(if ok { p.green } else { p.muted })));
+    }
     if !app.queue.is_empty() {
         right.push(Span::styled(
             format!("  排队 {} 项{}", app.queue.len(), if app.queue_paused { "（暂停）" } else { "" }),
