@@ -381,6 +381,78 @@ pub struct Config {
     /// MCP（Model Context Protocol）外部工具服务器：通过 stdio 或 HTTP/SSE API 挂载。
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// 语音输入（Alt+←）：麦克风录音与系统转写后端（Superwhisper / Whisper / 自定义命令）。
+    #[serde(default)]
+    pub voice: VoiceConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VoiceConfig {
+    /// 是否启用语音输入快捷键。
+    pub enabled: bool,
+    /// 转写后端：auto / superwhisper / whisper / command。
+    pub backend: String,
+    /// 自定义转写命令模板（stdout 输出文本，可使用 {audio} {language} {model}）。
+    pub command: String,
+    /// 自定义录音命令模板（输出原始 s16le PCM，可使用 {output} {sample_rate} {channels}）。
+    pub record_command: String,
+    /// 麦克风设备名（空为系统默认输入；arecord -D / ffmpeg alsa 设备）。
+    pub device: String,
+    /// Whisper 模型路径（使用 whisper-cli / whisper 后端时需要）。
+    pub model: String,
+    /// 识别语言（如 zh / en / auto；Superwhisper 使用其系统配置语言）。
+    pub language: String,
+    /// 录音中实时转写更新间隔（毫秒，0 表示只在停止时转写）。
+    pub partial_interval_ms: u64,
+    /// 录音采样率（Hz）。
+    pub sample_rate: u32,
+    /// 录音声道数。
+    pub channels: u16,
+    /// 单次转写超时（秒）。
+    pub timeout_secs: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: "auto".to_string(),
+            command: String::new(),
+            record_command: String::new(),
+            device: String::new(),
+            model: String::new(),
+            language: "zh".to_string(),
+            partial_interval_ms: 1800,
+            sample_rate: 16000,
+            channels: 1,
+            timeout_secs: 60,
+        }
+    }
+}
+
+impl VoiceConfig {
+    pub fn normalize(&mut self) {
+        self.backend = self.backend.trim().to_ascii_lowercase();
+        if self.backend.is_empty() {
+            self.backend = "auto".to_string();
+        }
+        self.command = self.command.trim().to_string();
+        self.record_command = self.record_command.trim().to_string();
+        self.device = self.device.trim().to_string();
+        self.model = self.model.trim().to_string();
+        self.language = self.language.trim().to_string();
+        if self.language.is_empty() {
+            self.language = "zh".to_string();
+        }
+        self.partial_interval_ms = self.partial_interval_ms.min(10_000);
+        if self.partial_interval_ms != 0 && self.partial_interval_ms < 300 {
+            self.partial_interval_ms = 300;
+        }
+        self.sample_rate = self.sample_rate.clamp(8000, 48000);
+        self.channels = self.channels.clamp(1, 2);
+        self.timeout_secs = self.timeout_secs.clamp(10, 300);
+    }
 }
 
 fn default_true() -> bool {
@@ -571,6 +643,7 @@ impl Config {
                 let mut config: Config =
                     toml::from_str(&text).with_context(|| format!("解析配置文件失败：{}", path.display()))?;
                 config.permissions.normalize();
+                config.voice.normalize();
                 for server in &mut config.mcp_servers {
                     server.normalize();
                 }

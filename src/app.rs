@@ -17,6 +17,8 @@ mod selection;
 mod session_ops;
 mod terminal;
 pub use self::terminal::TerminalPane;
+mod voice;
+pub use self::voice::VoiceState;
 mod thinking;
 mod tools;
 
@@ -222,6 +224,8 @@ pub enum OverlayKind {
     ToolDetail,
     QueueQuick,
     RecentCommands,
+    UploadPicker,
+    AttachPath,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -692,6 +696,14 @@ pub enum AppEvent {
         run_id: u64,
         result: Result<ChatOutcome, String>,
     },
+    VoicePartial {
+        seq: u64,
+        result: Result<String, String>,
+    },
+    VoiceDone {
+        seq: u64,
+        result: Result<String, String>,
+    },
     DshConnected {
         seq: u64,
         client: Arc<DshClient>,
@@ -953,6 +965,9 @@ pub struct App {
     // 系统命令行窗口
     pub terminal: TerminalPane,
 
+    // 语音输入状态（Alt+←）
+    pub voice: VoiceState,
+
     // 本地模型工具调用回合状态（工具审批/执行/继续对话）
     pub local_tool_turn: Option<LocalToolTurn>,
 
@@ -994,6 +1009,12 @@ pub struct App {
     pub history_file_mtime: Option<std::time::SystemTime>,
     pub recent_commands_entries: Vec<String>,
     pub recent_commands_selected: usize,
+    // Alt+↑ 历史有效用户输入记录快照
+    pub input_history_entries: Vec<String>,
+    // Alt+→ 上传选择面板（文件/图像/音频）与路径输入
+    pub upload_picker_selected: usize,
+    pub attach_path_kind: Option<AttachmentKind>,
+    pub attach_path_editor: InputEditor,
 }
 
 impl App {
@@ -1028,6 +1049,7 @@ impl App {
         let selected_local_model = restore.selected_local_model;
         let local_model_override = restore.local_model_override;
 
+        let voice = VoiceState::new(&paths);
         let history_path = paths.history_file();
         let history = load_history(&history_path);
         let history_file_mtime = std::fs::metadata(&history_path).ok().and_then(|m| m.modified().ok());
@@ -1174,6 +1196,7 @@ impl App {
             commands_selected: 0,
             commands_scroll: 0,
             terminal: TerminalPane::new(&terminal_project),
+            voice,
             local_tool_turn: None,
             ui_rects: UiRects::default(),
             mcp_servers: Vec::new(),
@@ -1200,6 +1223,10 @@ impl App {
             history_file_mtime,
             recent_commands_entries: Vec::new(),
             recent_commands_selected: 0,
+            input_history_entries: Vec::new(),
+            upload_picker_selected: 0,
+            attach_path_kind: None,
+            attach_path_editor: InputEditor::new(Vec::new()),
         }
     }
 
@@ -1236,6 +1263,7 @@ impl App {
 
     pub fn shutdown(&mut self) {
         self.terminal.shutdown();
+        self.voice.shutdown();
         if let Some(task) = self.local_task.take() {
             task.abort();
         }
@@ -1293,6 +1321,7 @@ impl App {
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         self.refresh_input_history_from_disk();
+        self.voice_tick();
         if let Some(t) = &self.toast
             && Instant::now() >= t.expires_at
         {
@@ -4367,7 +4396,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_cycle_and_focused_pane_scrolling() {
+    fn focus_shortcuts_cancel_shift_lr_and_input_alt_panels() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, root) = test_app();
         app.scroll = 0;
@@ -4395,15 +4424,25 @@ mod tests {
         }
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // Shift+→ / Shift+← 在 输入→结果→思考→工具→终端→输入 间循环
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        // Shift+←/→ 已取消：不切换焦点，也不移动输入框光标
+        app.editor.set_text("abc");
+        app.editor.cursor = 3;
+        for code in [KeyCode::Left, KeyCode::Right] {
+            app.handle_editor_key(KeyEvent::new(code, KeyModifiers::SHIFT));
+            assert_eq!(app.pane_focus, PaneFocus::Input);
+            assert_eq!(app.editor.cursor, 3);
+        }
+        app.editor.clear();
+
+        // Alt+1..4 聚焦并纵向展开对应窗口
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
         assert_eq!(app.pane_focus, PaneFocus::Results);
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.scroll, 3);
         app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.scroll, 0);
 
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT));
         assert_eq!(app.pane_focus, PaneFocus::Thinking);
         // 思考窗口：↑↓ 移动选择光标（不滚动）Enter 打开详情
         app.thinking_selected = 0;
@@ -4420,7 +4459,7 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
 
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
         assert_eq!(app.pane_focus, PaneFocus::Tools);
         app.tool_selected = 0;
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
@@ -4436,27 +4475,44 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
 
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
         assert_eq!(app.pane_focus, PaneFocus::Terminal);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Input);
-
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Terminal);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Tools);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Terminal);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(app.pane_focus, PaneFocus::Results);
+        // 输入框快捷键在非输入框焦点时不触发
+        app.editor.history = vec!["/help".into()];
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.overlay, None);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.overlay, None);
+        assert!(!app.voice.recording);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
         // 焦点在窗格时 Esc 回到输入框（不清空输入）
         app.editor.set_text("保留文本");
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
         assert_eq!(app.pane_focus, PaneFocus::Results);
         app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.pane_focus, PaneFocus::Input);
         assert_eq!(app.editor.text, "保留文本");
+
+        // Shift+↑/↓ 上下功能保持不变
+        app.editor.clear();
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.overlay, Some(OverlayKind::Commands));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 输入框焦点下 Alt+↑ / Alt+↓ 打开历史有效输入 / 最近有效命令
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // 输入框焦点下普通 ↑↓ 保持原有历史功能（不滚动窗格）
         app.scroll = 0;
@@ -4470,7 +4526,6 @@ mod tests {
         app.editor.cursor = 7;
         app.pane_focus = PaneFocus::Results;
         app.scroll = 0;
-        app.think_scroll = 0;
         app.think_scroll = 0;
         app.tool_scroll = 2;
         app.tool_scroll_max = 10;
@@ -4488,13 +4543,25 @@ mod tests {
         assert_eq!(app.think_scroll, 0);
         assert_eq!(app.tool_scroll, 2);
         assert_eq!(app.overlay, None);
-        // Alt+↑/↓：历史命令面板（写入输入框）与最近有效命令面板（执行）
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.voice.recording);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn voice_shortcut_disabled_and_esc_cancel_restores_input() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        app.config.voice.enabled = false;
+        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert!(!app.voice.recording);
+        app.config.voice.enabled = true;
+        app.editor.set_text("前缀 ");
+        app.voice.recording = true;
+        app.voice.join_prefix = "前缀 ".into();
+        app.editor.set_text("前缀 临时识别");
+        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.voice.recording);
+        assert_eq!(app.editor.text, "前缀");
         let _ = std::fs::remove_dir_all(&root);
     }
 

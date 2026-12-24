@@ -1,6 +1,6 @@
 [package]
 name = "rmat"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 description = "RMAT (RUST-MY-AI-TUI) — 本地 Strata + 在线 DSH 的终端 AI 工作台"

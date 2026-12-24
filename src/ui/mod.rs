@@ -76,6 +76,8 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::ToolDetail) => overlays::draw_tool_detail(frame, app, p),
         Some(OverlayKind::QueueQuick) => overlays::draw_queue_picker(frame, app, p),
         Some(OverlayKind::RecentCommands) => overlays::draw_recent_commands(frame, app, p),
+        Some(OverlayKind::UploadPicker) => overlays::draw_upload_picker(frame, app, p),
+        Some(OverlayKind::AttachPath) => overlays::draw_attach_path(frame, app, p),
         None => {}
     }
 }
@@ -2634,6 +2636,13 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
     } else {
         format!("{} · 附件 {} ", title.trim_end(), app.pending_attachments.len())
     };
+    let title = if app.voice.recording {
+        format!("{} · 🎙 录音中 Alt+←停止 ", title.trim_end())
+    } else if app.voice.processing {
+        format!("{} · 🎙 转写中… ", title.trim_end())
+    } else {
+        title
+    };
     let title = if focused { format!("▶{title}") } else { title };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -2649,9 +2658,9 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
     let text_rect = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
     if app.editor.is_empty() {
         let placeholder = if app.active_generating() || !app.queue.is_empty() {
-            "给 RMAT 发消息…  回车加入排队；F10 管理队列 · F9 权限 · ? 帮助"
+            "给 RMAT 发消息…  回车加入排队 · Alt+↑历史 ↓命令 ←语音 →上传 · ? 帮助"
         } else {
-            "给 RMAT 发消息…  输入 / 打开命令 · ? 查看帮助"
+            "给 RMAT 发消息…  输入 / 打开命令 · Alt+↑历史 ↓命令 ←语音 →上传 · ? 帮助"
         };
         let ph = truncate_display(placeholder, text_rect.width as usize);
         frame.render_widget(

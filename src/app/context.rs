@@ -248,7 +248,83 @@ fn build_api_value(m: &Message) -> Option<Value> {
     }
 }
 
+fn attachment_kind_label(kind: AttachmentKind) -> &'static str {
+    match kind {
+        AttachmentKind::File => "文件",
+        AttachmentKind::Image => "图像",
+        AttachmentKind::Audio => "音频",
+    }
+}
+
 impl App {
+    pub(crate) fn load_attachment_for_staging(
+        &self,
+        raw_path: &str,
+        expected: AttachmentKind,
+    ) -> Result<Attachment, String> {
+        let raw = raw_path.trim();
+        if raw.is_empty() {
+            return Err("路径不能为空".to_string());
+        }
+        let expanded = expand_home(raw);
+        let path = if expanded.is_absolute() { expanded } else { self.local_project_root().join(expanded) };
+        let att = load_attachment(&path)?;
+        if att.kind != expected {
+            return Err(format!(
+                "类型不匹配：选择的是{}，但 {} 被识别为{}（文件名：{}）",
+                attachment_kind_label(expected),
+                path.display(),
+                attachment_kind_label(att.kind),
+                att.name
+            ));
+        }
+        Ok(att)
+    }
+
+    pub(crate) fn submit_attach_paths(&mut self) {
+        let kind = self.attach_path_kind.unwrap_or(AttachmentKind::File);
+        let label = attachment_kind_label(kind);
+        let raw = self.attach_path_editor.text.clone();
+        let paths: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if paths.is_empty() {
+            self.toast(
+                ToastLevel::Warn,
+                format!("请输入{label}的路径和文件名（支持多行，每行一个路径/文件名）"),
+            );
+            return;
+        }
+        let mut added = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for raw_path in paths {
+            if self.pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
+                errors.push(format!("最多附加 {MAX_PENDING_ATTACHMENTS} 个文件；请先发送或 /attach clear"));
+                break;
+            }
+            match self.load_attachment_for_staging(raw_path, kind) {
+                Ok(att) => {
+                    self.pending_attachments.push(att);
+                    added += 1;
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+        if added > 0 {
+            self.overlay = None;
+            self.attach_path_kind = None;
+            self.attach_path_editor.clear();
+            let mut msg = format!(
+                "已添加 {added} 个{label}到暂存区（共 {} 个，下一条消息上传）",
+                self.pending_attachments.len()
+            );
+            if let Some(first) = errors.first() {
+                msg.push_str(&format!("；部分失败：{}", truncate_display(first, 60)));
+            }
+            self.toast(if errors.is_empty() { ToastLevel::Success } else { ToastLevel::Warn }, msg);
+        } else if let Some(first) = errors.first() {
+            self.toast(ToastLevel::Error, truncate_display(first, 120));
+        }
+    }
+
     pub fn context_usage(&self) -> ContextUsage {
         let configured = match &self.backend {
             BackendKind::Strata => self.effective_context_budget(self.strata_status.context_length),
@@ -686,6 +762,73 @@ mod tests {
         assert!(
             api.iter().any(|m| m["role"] == "assistant" && m["content"].as_str().unwrap().contains("回答 7"))
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn upload_picker_stages_multiple_typed_attachments() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let project = root.join("proj");
+        app.set_current_project_path(project.to_str().unwrap());
+        std::fs::write(project.join("a.txt"), "alpha").unwrap();
+        std::fs::write(project.join("b.txt"), "beta").unwrap();
+        std::fs::write(project.join("pic.png"), [0x89u8, b'P', b'N', b'G', 1, 2]).unwrap();
+        std::fs::write(project.join("sound.wav"), b"RIFF....WAVE").unwrap();
+
+        // Alt+→ 打开上传类型选择面板；Enter 进入路径输入面板
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::UploadPicker));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::AttachPath));
+        assert_eq!(app.attach_path_kind, Some(AttachmentKind::File));
+        // 多行路径一次添加多个文件
+        app.attach_path_editor.set_text("a.txt\nb.txt");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.pending_attachments.len(), 2);
+        assert!(app.pending_attachments.iter().all(|a| a.kind == AttachmentKind::File));
+        assert_eq!(app.pending_attachments[0].text.as_deref(), Some("alpha"));
+        assert_eq!(app.pending_attachments[1].text.as_deref(), Some("beta"));
+
+        // 图像：Alt+→、↓ 选择图像、Enter、输入路径、Enter
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.attach_path_kind, Some(AttachmentKind::Image));
+        app.attach_path_editor.set_text("pic.png");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.pending_attachments.len(), 3);
+        assert_eq!(app.pending_attachments[2].kind, AttachmentKind::Image);
+
+        // 音频：Alt+→、3 快速选择音频、Enter、输入路径、Enter
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.attach_path_kind, Some(AttachmentKind::Audio));
+        app.attach_path_editor.set_text("sound.wav");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.pending_attachments.len(), 4);
+        assert_eq!(app.pending_attachments[3].kind, AttachmentKind::Audio);
+
+        // 类型不匹配：文件类型面板输入图像路径，应保留面板并提示
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.attach_path_editor.set_text("pic.png");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::AttachPath));
+        assert_eq!(app.pending_attachments.len(), 4);
+        // Esc 取消路径面板
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+
+        // 提交需求时暂存区附件一起进入用户消息并清空暂存区
+        app.editor.set_text("请看附件");
+        app.handle_enter();
+        assert!(app.pending_attachments.is_empty());
+        let user = app.local_session.messages.iter().rev().find(|m| m.role == Role::User).unwrap();
+        assert_eq!(user.attachments.len(), 4);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

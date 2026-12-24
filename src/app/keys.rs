@@ -33,6 +33,8 @@ impl App {
                 OverlayKind::ThinkingDetail | OverlayKind::ToolDetail => self.handle_detail_key(key),
                 OverlayKind::QueueQuick => self.handle_queue_picker_key(key),
                 OverlayKind::RecentCommands => self.handle_recent_commands_key(key),
+                OverlayKind::UploadPicker => self.handle_upload_picker_key(key),
+                OverlayKind::AttachPath => self.handle_attach_path_key(key),
             }
             return;
         }
@@ -112,6 +114,10 @@ impl App {
                 self.confirm_editor.insert_str(text);
                 return;
             }
+            Some(OverlayKind::AttachPath) => {
+                self.attach_path_editor.insert_str(text);
+                return;
+            }
             Some(OverlayKind::Save) => {
                 if let Some(state) = self.save_state.as_mut()
                     && state.focus == 0
@@ -157,8 +163,10 @@ impl App {
             self.focus_pane(focus);
             return;
         }
-        // Alt+↑/↓（非系统终端焦点）：↑ 历史命令面板（Enter 写入输入框）；↓ 最近有效命令（Enter 执行）
-        if alt && !ctrl && !shift && self.pane_focus != PaneFocus::Terminal {
+        // 输入框快捷键（焦点在输入框）：
+        // Alt+↑ 历史有效用户输入记录（复制到输入框）；Alt+↓ 最近有效命令（直接执行）；
+        // Alt+← 语音输入（开始/停止录音并转写）；Alt+→ 上传文件/图像/音频。
+        if alt && !ctrl && !shift && self.pane_focus == PaneFocus::Input {
             match key.code {
                 KeyCode::Up => {
                     self.open_input_history_overlay();
@@ -168,20 +176,21 @@ impl App {
                     self.open_recent_commands_overlay();
                     return;
                 }
-                _ => {}
-            }
-        }
-        // Shift+←/→：切换焦点；Shift+↑：历史输入内容列表；Shift+↓：所有命令列表
-        if shift && !ctrl && !alt {
-            match key.code {
                 KeyCode::Left => {
-                    self.cycle_pane_focus(false);
+                    self.start_voice_recording();
                     return;
                 }
                 KeyCode::Right => {
-                    self.cycle_pane_focus(true);
+                    self.open_upload_picker_overlay();
                     return;
                 }
+                _ => {}
+            }
+        }
+        // Shift+↑/↓ 功能不变（历史输入/所有命令列表）；Shift+←/→ 功能已取消。
+        if shift && !ctrl && !alt {
+            match key.code {
+                KeyCode::Left | KeyCode::Right => return,
                 KeyCode::Up => {
                     self.open_input_history_overlay();
                     return;
@@ -198,6 +207,14 @@ impl App {
             && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)
             && self.pane_focus != PaneFocus::Terminal
         {
+            return;
+        }
+        // 语音录制/转写中按 Esc 取消并恢复录音前输入
+        if key.code == KeyCode::Esc
+            && self.pane_focus == PaneFocus::Input
+            && (self.voice.recording || self.voice.processing)
+        {
+            self.cancel_voice_recording();
             return;
         }
         // 焦点在窗格时按 Esc 回到输入框（不取消生成/不清空输入）；系统终端 Esc 透传给 Shell
@@ -779,11 +796,6 @@ impl App {
         }
     }
 
-    pub(crate) fn cycle_pane_focus(&mut self, forward: bool) {
-        let next = if forward { self.pane_focus.next() } else { self.pane_focus.prev() };
-        self.focus_pane(next);
-    }
-
     pub(crate) fn scroll_focused_pane(&mut self, up: bool, step: usize) {
         match self.pane_focus {
             PaneFocus::Results => {
@@ -898,12 +910,119 @@ impl App {
         }
     }
 
+    pub(crate) fn open_upload_picker_overlay(&mut self) {
+        self.upload_picker_selected = 0;
+        self.pane_focus = PaneFocus::Input;
+        self.overlay = Some(OverlayKind::UploadPicker);
+    }
+
+    pub(crate) fn open_attach_path_overlay(&mut self, kind: AttachmentKind) {
+        self.attach_path_kind = Some(kind);
+        self.attach_path_editor = InputEditor::new(Vec::new());
+        self.pane_focus = PaneFocus::Input;
+        self.overlay = Some(OverlayKind::AttachPath);
+    }
+
+    pub(crate) fn handle_upload_picker_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.overlay = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.upload_picker_selected = (self.upload_picker_selected + 2) % 3;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.upload_picker_selected = (self.upload_picker_selected + 1) % 3;
+            }
+            KeyCode::Char('1') => self.open_attach_path_overlay(AttachmentKind::File),
+            KeyCode::Char('2') => self.open_attach_path_overlay(AttachmentKind::Image),
+            KeyCode::Char('3') => self.open_attach_path_overlay(AttachmentKind::Audio),
+            KeyCode::Enter => {
+                let kind = match self.upload_picker_selected {
+                    0 => AttachmentKind::File,
+                    1 => AttachmentKind::Image,
+                    _ => AttachmentKind::Audio,
+                };
+                self.open_attach_path_overlay(kind);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_attach_path_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = None;
+                self.attach_path_kind = None;
+                self.attach_path_editor.clear();
+            }
+            KeyCode::Enter if !shift && !alt => self.submit_attach_paths(),
+            KeyCode::Enter => {
+                self.attach_path_editor.insert_newline();
+            }
+            KeyCode::Backspace => {
+                self.attach_path_editor.backspace();
+            }
+            KeyCode::Delete => {
+                self.attach_path_editor.delete();
+            }
+            KeyCode::Left => {
+                self.attach_path_editor.move_left();
+            }
+            KeyCode::Right => {
+                self.attach_path_editor.move_right();
+            }
+            KeyCode::Home => {
+                self.attach_path_editor.home();
+            }
+            KeyCode::End => {
+                self.attach_path_editor.end();
+            }
+            KeyCode::Up => {
+                self.attach_path_editor.move_up();
+            }
+            KeyCode::Down => {
+                self.attach_path_editor.move_down();
+            }
+            KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'u' => {
+                    self.attach_path_editor.kill_to_start();
+                }
+                'k' => {
+                    self.attach_path_editor.kill_to_end();
+                }
+                'w' => {
+                    self.attach_path_editor.delete_word_back();
+                }
+                'a' => {
+                    self.attach_path_editor.home();
+                }
+                'e' => {
+                    self.attach_path_editor.end();
+                }
+                'c' => {
+                    self.attach_path_editor.clear();
+                }
+                _ => {}
+            },
+            KeyCode::Char(c) if !alt => {
+                self.attach_path_editor.insert_char(c);
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn open_input_history_overlay(&mut self) {
         self.refresh_input_history_from_disk();
-        if self.editor.history.is_empty() {
-            self.toast(ToastLevel::Info, "暂无历史输入内容");
+        let entries = self.recent_valid_commands();
+        if entries.is_empty() {
+            self.toast(ToastLevel::Info, "暂无有效的历史用户输入记录");
             return;
         }
+        self.input_history_entries = entries;
         self.input_history_selected = 0;
         self.input_history_scroll = 0;
         self.input_history_preview_scroll = 0;
@@ -912,15 +1031,15 @@ impl App {
     }
 
     fn history_entry_at(&self, display_index: usize) -> Option<&str> {
-        let len = self.editor.history.len();
+        let len = self.input_history_entries.len();
         if display_index >= len {
             return None;
         }
-        self.editor.history.get(len - 1 - display_index).map(String::as_str)
+        self.input_history_entries.get(len - 1 - display_index).map(String::as_str)
     }
 
     pub(crate) fn handle_input_history_key(&mut self, key: KeyEvent) {
-        let len = self.editor.history.len().max(1);
+        let len = self.input_history_entries.len().max(1);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.overlay = None;

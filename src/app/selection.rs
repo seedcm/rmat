@@ -284,7 +284,7 @@ mod history_panel_tests {
     }
 
     #[test]
-    fn alt_up_down_history_panels_and_background_reload() {
+    fn alt_up_down_valid_history_panels_and_background_reload() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, root) = test_app();
         // 模拟后台写入的历史文件（包含有效斜杠命令、无效斜杠命令与普通消息）
@@ -298,15 +298,16 @@ mod history_panel_tests {
         assert_eq!(app.editor.history.len(), 4);
         assert_eq!(app.recent_valid_commands(), vec!["/help", "你好 RMAT", "/queue"]);
 
-        // Alt+↑：历史命令面板；Enter 写入输入框但不执行
+        // Alt+↑：历史有效用户输入记录面板（过滤无效 /unknown）；Enter 复制到输入框但不执行
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        assert_eq!(app.input_history_entries, vec!["/help", "你好 RMAT", "/queue"]);
         // 最新条目在最前（/queue），第二条为普通消息
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
         assert_eq!(app.editor.text, "你好 RMAT");
-        assert!(app.local_session.messages.is_empty(), "Alt+↑ 只写入输入框不发送");
+        assert!(app.local_session.messages.is_empty(), "Alt+↑ 只复制到输入框不发送");
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
         // Alt+↓：最近有效命令面板（按执行顺序，已过滤无效 /unknown）

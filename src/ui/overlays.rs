@@ -13,7 +13,7 @@ use crate::config::{
     BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
     now_millis, parse_login_target,
 };
-use crate::model::{Message, Role, ToolCallInfo, ToolCallStatus, request_timing};
+use crate::model::{AttachmentKind, Message, Role, ToolCallInfo, ToolCallStatus, request_timing};
 use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
 use crate::theme::Palette;
@@ -186,19 +186,19 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Shift+← / Shift+→",
-        "切换焦点：输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框（焦点窗口标题带 ▶ 标记）",
+        "已取消：不切换焦点，也不移动输入框光标（窗格聚焦请用 Alt+1/2/3/4 或点击）",
         p,
     );
     help_pair(
         &mut lines,
         "↑ / ↓（焦点在窗格时）",
-        "结果/命令行滚动（±3 行）；思考/工具逐项移动选择光标（Enter 详情）；输入框只移动单段/多段内容光标（不切换历史/菜单）",
+        "结果滚动（±3 行）；思考/工具逐项移动选择光标（Enter 详情）；输入框只移动单段/多段内容光标（不切换历史/菜单）；系统终端方向键交给 Shell",
         p,
     );
     help_pair(
         &mut lines,
         "Shift+↑ / Shift+↓",
-        "弹出历史输入内容（完整内容）列表 / 弹出所有命令列表（Enter 复制到输入框 / 执行命令）",
+        "弹出历史有效用户输入记录列表 / 弹出所有命令列表（Enter 复制到输入框 / 执行命令）",
         p,
     );
     help_pair(
@@ -217,8 +217,20 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "Ctrl+PgUp / PgDn", "滚动右侧「思考过程」窗格（±10 行）", p);
     help_pair(
         &mut lines,
-        "Alt+↑ / Alt+↓",
-        "Alt+↑ 后台同步的历史命令面板（Enter 写入输入框）；Alt+↓ 最近有效命令面板（按执行顺序，Enter 立即执行）",
+        "Alt+↑ / Alt+↓（输入框）",
+        "Alt+↑ 历史有效用户输入记录面板（过滤无效斜杠命令；↑↓ 选择，Enter 复制完整内容到输入框）；Alt+↓ 历史有效命令面板（按执行顺序；Enter 直接执行）",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "Alt+←（输入框）",
+        "语音输入：按一次开始录音（系统/外接麦克风，录音期间实时转写写入输入框），再按一次停止并完成转写；Esc 取消并恢复录音前输入；自动使用 Superwhisper / Whisper / [voice].command",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "Alt+→（输入框）",
+        "上传附件：选择 文件 / 图像 / 音频 → 输入路径和文件名（支持多行一次添加多个）→ Enter 加入待发送暂存区，随下一条需求一起提交",
         p,
     );
     help_pair(
@@ -331,9 +343,9 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
-        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框」之间循环切换焦点；Alt+1/2/3/4（可配置）聚焦对应窗口并使其纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），取消激活（Esc/切换焦点）后恢复默认大小与布局。焦点窗口的边框高亮且标题带 ▶ 标记；Shift+数字不再移动焦点。",
-        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单），历史输入改用 Alt+↑（或 Shift+↑），最近有效命令/所有命令用 Alt+↓ / Shift+↓。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
-        "• Shift+↑ 打开「历史输入」内容（完整内容）列表：左侧列出历史输入条目（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
+        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：聚焦对应窗口并使其纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），取消激活后恢复默认大小与布局；系统终端通过 Alt+4 或点击进入。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。",
+        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单）；历史有效用户输入用 Alt+↑（或 Shift+↑），历史有效命令用 Alt+↓，所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• Alt+↑ / Shift+↑ 打开「历史有效输入记录」列表：过滤无效斜杠命令，左侧列出有效历史用户输入（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Alt+↓ 打开「最近有效命令」列表：按执行顺序显示所有有效命令（过滤无效斜杠命令），Enter 立即执行选中命令。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
     ] {
@@ -386,7 +398,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 项目对话明细：每个项目自动维护 <项目>/.rmat/conversations/<会话ID>/ 文件夹，内含 conversation.md（全部轮次汇总与逐轮文件索引）与 round-NNN-<需求摘要>.md（每轮单独文件）。每轮记录用户需求（提交时间/总耗时）、附件名称/类型/大小/路径（不嵌入二进制）、完整模型思考过程、每个工具调用的名称/状态/call_id/摘要/参数/结果/开始结束时间/耗时、执行结果/错误、系统提示与 token/耗时统计。",
         "• 明细自动更新：启动恢复、保存本地会话、保存 DSH 缓存、项目/状态切换、工具执行、压缩上下文等触发保存时同步重写（旧逐轮文件会清理）；DSH 会话使用其项目地址，未设置项目时保存到数据目录 conversations/。可用 /detail 立即写入并显示路径；可直接打开单轮 markdown 查看，或用 /attach 附加某个轮次文件给模型精简提炼/优化（明细只保存附件元数据，不包含原始图片/音频字节）。",
         "• 窗格选择与详情：思考过程窗口聚焦后 ↑/↓ 在思考项间移动光标（❯/选中标记），Enter 打开「思考详情」；模型调用工具窗口聚焦后 ↑/↓ 在工具调用项间移动光标（▶ 标记），Enter 打开「工具详情」（完整参数/输出）。详情弹层内 ↑↓/PgUp/PgDn/Home/End 滚动，Esc 关闭；结果/工具数据本身仍可通过 /detail 导出明细文件或用 /attach 导入模型。",
-        "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示；Shift+←/→ 循环与 Esc 返回输入框保持不变。",
+        "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示；Shift+←/→ 已取消；三个内容窗口 Esc 返回输入框保持不变。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -394,7 +406,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     }
 
     for text in [
-        "• 附件上传：/attach <文件路径>（相对当前项目真实目录或绝对/~ 路径）添加待发送附件；支持图片 png/jpg/jpeg/gif/webp/bmp、音频 mp3/wav/ogg/flac/m4a/aac、文本/代码文件（内联为文本）及其他二进制文件；单文件上限 12 MiB、最多 8 个。输入框标题显示待发送附件数量，用户消息下方显示附件摘要；/attach 查看列表、/attach remove <序号> 移除、/attach clear 清空。附件随下一条消息上传（忙碌时随排队请求一起排队）。",
+        "• 附件上传：输入框聚焦按 Alt+→ 打开上传面板，选择 文件 / 图像 / 音频 类型后 Enter，再输入路径和文件名（支持绝对路径、~/ 与相对项目根目录；每行一个，可一次添加多个，Shift+Enter 换行）并 Enter 加入待发送暂存区；也可使用 /attach <文件路径>（相对当前项目真实目录或绝对/~ 路径）添加；支持图片 png/jpg/jpeg/gif/webp/bmp、音频 mp3/wav/ogg/flac/m4a/aac、文本/代码文件（内联为文本）及其他二进制文件；单文件上限 12 MiB、最多 8 个。输入框标题显示待发送附件数量，用户消息下方显示附件摘要；/attach 查看列表、/attach remove <序号> 移除、/attach clear 清空。附件随下一条消息上传（忙碌时随排队请求一起排队）。",
+        "• 语音输入：输入框聚焦按 Alt+← 开始/停止录音（Esc 取消并恢复原输入）；使用系统默认或 [voice].device 指定的麦克风，默认 16kHz 单声道，录音期间按 partial_interval_ms 定时生成 WAV 快照实时转写并写入输入框，停止后进行最终转写。转写后端自动优先使用 Superwhisper CLI（系统配置的模型/语言，不触发自动粘贴），也可使用 whisper-cli / whisper（需 [voice].model）或 [voice].command 模板；全部可在 config.toml 的 [voice] 配置（enabled/backend/command/record_command/device/model/language/partial_interval_ms/sample_rate/channels/timeout_secs）。",
         "• 多模态协议：图片以 image_url（data URL）、mp3/wav 音频以 input_audio、文本文件以文本片段、其他二进制以 file data URL 发送给本地 Strata / OpenAI 兼容模型。在线 DSH 文本接口仅发送文本附件内容与二进制附件说明（不发送原始图片/音频字节）。会话 JSON 会保存附件数据以便恢复后继续发送；导出 Markdown/纯文本只列出附件摘要，JSON 保留附件字段。",
         "• 上下文用量：顶部状态栏实时显示 ctx 已用/设定 (百分比)（超过 70% 黄色、90% 红色）；已用量按当前系统提示、工具定义、会话消息、思考/工具调用、附件估算，随流式生成与工具执行实时更新。/context（别名 /ctx）在会话中输出已用、设定（[params].context_budget 与 max_tokens）、使用率、剩余、消息数与附件统计。",
         "• 上下文压缩：/compact（别名 /compress）把较早消息压缩为「【上下文压缩摘要】」并保留最近 6 条消息，摘要包含较早的用户需求、助手结论与工具调用摘要，并在压缩后保证摘要 token 小于被压缩消息；摘要会作为 system 消息继续发送给本地模型。仅在当前请求/队列空闲时可执行；消息不超过 6 条时提示无需压缩。DSH 后端压缩本地显示/缓存历史（服务端上下文由远端管理）。",
@@ -450,8 +463,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "系统命令行窗口（真实 PTY 终端）", p);
     for text in [
-        "• 真实系统终端：聚焦窗口（Alt+4 / Shift+←→ / 点击）后惰性启动当前用户登录 Shell（Unix 读取 $SHELL，回退 /bin/bash、/bin/zsh、/bin/sh 并带 -l；Windows 使用 COMSPEC），通过 PTY + vt100 终端模拟直接交互。具备完整系统终端能力：PATH/别名/函数/环境变量/管道/重定向/多行提示符/后台任务，以及 vim、htop、ssh 等交互式与全屏程序（支持备用屏幕与光标定位）。",
-        "• 输入与按键：字符、中文/IME、粘贴（支持 bracketed paste）和所有编辑/控制键直接交给 Shell；Tab 是 Shell 原生补全（命令、选项、路径、中文文件名与用户自定义补全规则全部可用）；↑/↓/←/→ 用于 Shell 历史与行内光标；Enter 执行；Ctrl+C 等控制键透传。Esc 作为按键交给 Shell（例如 vim/取消），离开终端焦点请用 Alt+1/2/3/4、Shift+←/→ 或点击其他窗格。PageUp/PageDown 在普通屏幕滚动回滚缓冲，全屏程序（备用屏幕）中透传给程序；鼠标滚轮同样滚动回滚。",
+        "• 真实系统终端：聚焦窗口（Alt+4 / 点击）后惰性启动当前用户登录 Shell（Unix 读取 $SHELL，回退 /bin/bash、/bin/zsh、/bin/sh 并带 -l；Windows 使用 COMSPEC），通过 PTY + vt100 终端模拟直接交互。具备完整系统终端能力：PATH/别名/函数/环境变量/管道/重定向/多行提示符/后台任务，以及 vim、htop、ssh 等交互式与全屏程序（支持备用屏幕与光标定位）。",
+        "• 输入与按键：字符、中文/IME、粘贴（支持 bracketed paste）和所有编辑/控制键直接交给 Shell；Tab 是 Shell 原生补全（命令、选项、路径、中文文件名与用户自定义补全规则全部可用）；↑/↓/←/→ 用于 Shell 历史与行内光标；Enter 执行；Ctrl+C 等控制键透传。Esc 作为按键交给 Shell（例如 vim/取消），离开终端焦点请用 Alt+1/2/3/4 或点击其他窗格（Shift+←/→ 已取消）。PageUp/PageDown 在普通屏幕滚动回滚缓冲，全屏程序（备用屏幕）中透传给程序；鼠标滚轮同样滚动回滚。",
         "• 尺寸与生命周期：右列加宽为 45%（左列 55%），聚焦时终端占满右列，失焦恢复默认分栏；窗口尺寸变化会同步 PTY 大小（SIGWINCH）。工作目录初始为当前会话项目真实地址（未设置回退进程 cwd），切换项目/会话时若终端已启动会自动发送 cd -- <项目地址>。Shell 退出后标题显示已退出，聚焦时按 Enter 可重启；退出 RMAT 或重启时终止子 Shell。",
     ] {
         for line in wrap_line(text, width) {
@@ -3312,8 +3325,8 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
 // ───────────────────────────── 历史输入内容列表 ─────────────────────────────
 
 pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let len = app.editor.history.len();
-    let title = format!("历史输入 · 共 {len} 条 · Enter 复制到输入框");
+    let len = app.input_history_entries.len();
+    let title = format!("历史有效输入记录 · 共 {len} 条 · Enter 复制到输入框");
     let modal = draw_modal(frame, p, 116, 30, &title, p.accent);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 40 {
@@ -3330,7 +3343,10 @@ pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) 
 
     if len == 0 {
         frame.render_widget(
-            Paragraph::new(Span::styled("暂无历史输入内容。", Style::default().fg(p.muted).bg(p.panel))),
+            Paragraph::new(Span::styled(
+                "暂无有效的历史用户输入记录。",
+                Style::default().fg(p.muted).bg(p.panel),
+            )),
             list_rect,
         );
         frame.render_widget(Paragraph::new(footer_keys(&[("Esc", "关闭")], p)), footer_rect);
@@ -3352,7 +3368,7 @@ pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) 
         let selected = idx == sel;
         let base_bg = if selected { p.panel_alt } else { p.panel };
         let marker_color = if selected { p.accent } else { p.border };
-        let text = app.editor.history.get(len - 1 - idx).map(String::as_str).unwrap_or("");
+        let text = app.input_history_entries.get(len - 1 - idx).map(String::as_str).unwrap_or("");
         let first_line = text.lines().next().unwrap_or("").trim();
         let line_count = text.lines().count().max(1);
         let char_count = text.chars().count();
@@ -3395,7 +3411,7 @@ pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) 
         );
     }
 
-    let selected_text = app.editor.history.get(len - 1 - sel).map(String::as_str).unwrap_or("");
+    let selected_text = app.input_history_entries.get(len - 1 - sel).map(String::as_str).unwrap_or("");
     let line_count = selected_text.lines().count().max(1);
     let char_count = selected_text.chars().count();
     let mut preview_lines: Vec<Line<'static>> = Vec::new();
@@ -4108,4 +4124,119 @@ pub(super) fn draw_recent_commands(frame: &mut Frame, app: &mut App, p: &Palette
         )),
         footer_rect,
     );
+}
+
+// ───────────────────────────── 上传附件面板（Alt+→） ─────────────────────────────
+
+pub(super) fn draw_upload_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let pending = app.pending_attachments.len();
+    let title = format!("上传附件 · 选择类型 · 暂存区 {pending} 个");
+    let modal = draw_modal(frame, p, 82, 15, &title, p.accent);
+    let inner = modal.inner;
+    if inner.height < 4 || inner.width < 24 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let options = [
+        ("文件", "文本/代码/文档/其他二进制文件（上限 12 MiB）", "1"),
+        ("图像", "png / jpg / jpeg / gif / webp / bmp（image_url 发送）", "2"),
+        ("音频", "mp3 / wav / ogg / flac / m4a / aac（input_audio 发送）", "3"),
+    ];
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "选择要添加到待发送暂存区的附件类型：",
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    lines.push(Line::from(""));
+    for (idx, (name, desc, key)) in options.iter().enumerate() {
+        let selected = app.upload_picker_selected == idx;
+        let marker = if selected { "❯ " } else { "  " };
+        let style = if selected {
+            Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.text).bg(p.panel)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker.to_string(), Style::default().fg(p.accent).bg(p.panel)),
+            Span::styled(format!("[{key}] {name}  "), style),
+            Span::styled(
+                truncate_display(desc, width.saturating_sub(12)),
+                Style::default().fg(p.muted).bg(p.panel),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    if app.pending_attachments.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "暂存区为空；添加后将在提交需求时随消息一起上传。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        let names: Vec<String> =
+            app.pending_attachments.iter().take(4).map(|a| truncate_display(&a.name, 18)).collect();
+        lines.push(Line::from(Span::styled(
+            format!("暂存区（{} 个）：{}", pending, names.join("、")),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    render_window(frame, content_rect, lines, p);
+    let footer =
+        footer_keys(&[("↑↓", "选择"), ("1/2/3", "快速选择"), ("Enter", "输入路径"), ("Esc", "取消")], p);
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+pub(super) fn draw_attach_path(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let (kind_label, hint) = match app.attach_path_kind {
+        Some(AttachmentKind::Image) => ("图像", "png / jpg / jpeg / gif / webp / bmp"),
+        Some(AttachmentKind::Audio) => ("音频", "mp3 / wav / ogg / flac / m4a / aac"),
+        _ => ("文件", "文本 / 代码 / 文档 / 其他二进制文件"),
+    };
+    let pending = app.pending_attachments.len();
+    let title = format!("添加{kind_label}到暂存区 · 输入路径和文件名 · 暂存区 {pending} 个");
+    let modal = draw_modal(frame, p, 104, 18, &title, p.accent);
+    let inner = modal.inner;
+    if inner.height < 5 || inner.width < 24 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("类型：{kind_label}（{hint}）· 单文件上限 12 MiB，最多暂存 8 个"),
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    lines.push(Line::from(Span::styled(
+        "路径支持绝对路径、~/ 与相对项目根目录；每行一个路径/文件名，可一次添加多个（Shift+Enter 换行）",
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    lines.push(Line::from(""));
+    let with_cursor = editor_with_cursor(&app.attach_path_editor);
+    let editor_inner_w = width.saturating_sub(2).max(8);
+    let mut editor_lines: Vec<Line<'static>> = Vec::new();
+    for raw in with_cursor.split('\n') {
+        for part in wrap_line(raw, editor_inner_w) {
+            editor_lines.push(Line::from(Span::styled(part, Style::default().fg(p.text).bg(p.panel))));
+        }
+    }
+    if editor_lines.is_empty() {
+        editor_lines.push(Line::from(Span::styled("▌", Style::default().fg(p.accent).bg(p.panel))));
+    }
+    lines.extend(editor_lines);
+    if !app.pending_attachments.is_empty() {
+        let names: Vec<String> =
+            app.pending_attachments.iter().take(4).map(|a| truncate_display(&a.name, 18)).collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("当前暂存区（{} 个）：{}", pending, names.join("、")),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    render_window(frame, content_rect, lines, p);
+    let footer = footer_keys(&[("Enter", "添加到暂存区"), ("Shift+Enter", "换行"), ("Esc", "取消")], p);
+    frame.render_widget(Paragraph::new(footer), footer_rect);
 }
