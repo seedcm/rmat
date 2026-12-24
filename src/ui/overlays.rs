@@ -186,7 +186,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Shift+← / Shift+→",
-        "切换焦点：输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框（焦点窗口标题带 ▶ 标记）",
+        "切换三个内容窗口焦点：执行过程与结果 → 思考过程 → 模型调用工具 → 执行过程与结果（输入框/终端中按 → 先进入执行过程与结果、← 先进入模型调用工具；↑↓ 功能不变；焦点窗口标题带 ▶ 标记）",
         p,
     );
     help_pair(
@@ -217,8 +217,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "Ctrl+PgUp / PgDn", "滚动右侧「思考过程」窗格（±10 行）", p);
     help_pair(
         &mut lines,
-        "Alt+↑ / Alt+↓",
-        "Alt+↑ 后台同步的历史命令面板（Enter 写入输入框）；Alt+↓ 最近有效命令面板（按执行顺序，Enter 立即执行）",
+        "Alt+↑",
+        "弹出历史输入内容（完整内容）列表：↑↓/PgUp/PgDn 选择，Enter 把选中的完整内容复制到输入框（不执行），Esc 关闭；Alt+↓ 不再绑定",
         p,
     );
     help_pair(
@@ -331,8 +331,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
-        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框」之间循环切换焦点；Alt+1/2/3/4（可配置）聚焦对应窗口并使其纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），取消激活（Esc/切换焦点）后恢复默认大小与布局。焦点窗口的边框高亮且标题带 ▶ 标记；Shift+数字不再移动焦点。",
-        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单），历史输入改用 Alt+↑（或 Shift+↑），最近有效命令/所有命令用 Alt+↓ / Shift+↓。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。Shift+← / Shift+→ 仅在「执行过程与结果 → 思考过程 → 模型调用工具」三个内容窗口之间循环切换焦点（当前焦点在输入框或系统终端时，→ 进入执行过程与结果、← 进入模型调用工具）；Alt+1/2/3/4（可配置）聚焦对应窗口并使其纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），取消激活后恢复默认大小与布局。系统终端通过 Alt+4、Shift+←/→（切换到内容窗口）或点击进入；三个内容窗口按 Esc 回到输入框；系统终端内 Esc 透传给 Shell。焦点窗口边框高亮且标题带 ▶ 标记；Shift+数字不再移动焦点。",
+        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单）；历史输入使用 Alt+↑（或 Shift+↑），按 Enter 把完整内容复制到输入框；Alt+↓ 不再绑定；所有命令定义仍用 Shift+↓。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Shift+↑ 打开「历史输入」内容（完整内容）列表：左侧列出历史输入条目（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -386,7 +386,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 项目对话明细：每个项目自动维护 <项目>/.rmat/conversations/<会话ID>/ 文件夹，内含 conversation.md（全部轮次汇总与逐轮文件索引）与 round-NNN-<需求摘要>.md（每轮单独文件）。每轮记录用户需求（提交时间/总耗时）、附件名称/类型/大小/路径（不嵌入二进制）、完整模型思考过程、每个工具调用的名称/状态/call_id/摘要/参数/结果/开始结束时间/耗时、执行结果/错误、系统提示与 token/耗时统计。",
         "• 明细自动更新：启动恢复、保存本地会话、保存 DSH 缓存、项目/状态切换、工具执行、压缩上下文等触发保存时同步重写（旧逐轮文件会清理）；DSH 会话使用其项目地址，未设置项目时保存到数据目录 conversations/。可用 /detail 立即写入并显示路径；可直接打开单轮 markdown 查看，或用 /attach 附加某个轮次文件给模型精简提炼/优化（明细只保存附件元数据，不包含原始图片/音频字节）。",
         "• 窗格选择与详情：思考过程窗口聚焦后 ↑/↓ 在思考项间移动光标（❯/选中标记），Enter 打开「思考详情」；模型调用工具窗口聚焦后 ↑/↓ 在工具调用项间移动光标（▶ 标记），Enter 打开「工具详情」（完整参数/输出）。详情弹层内 ↑↓/PgUp/PgDn/Home/End 滚动，Esc 关闭；结果/工具数据本身仍可通过 /detail 导出明细文件或用 /attach 导入模型。",
-        "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示；Shift+←/→ 循环与 Esc 返回输入框保持不变。",
+        "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示；Shift+←/→ 仅在三个内容窗口间循环，Esc 返回输入框。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -451,7 +451,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "系统命令行窗口（真实 PTY 终端）", p);
     for text in [
         "• 真实系统终端：聚焦窗口（Alt+4 / Shift+←→ / 点击）后惰性启动当前用户登录 Shell（Unix 读取 $SHELL，回退 /bin/bash、/bin/zsh、/bin/sh 并带 -l；Windows 使用 COMSPEC），通过 PTY + vt100 终端模拟直接交互。具备完整系统终端能力：PATH/别名/函数/环境变量/管道/重定向/多行提示符/后台任务，以及 vim、htop、ssh 等交互式与全屏程序（支持备用屏幕与光标定位）。",
-        "• 输入与按键：字符、中文/IME、粘贴（支持 bracketed paste）和所有编辑/控制键直接交给 Shell；Tab 是 Shell 原生补全（命令、选项、路径、中文文件名与用户自定义补全规则全部可用）；↑/↓/←/→ 用于 Shell 历史与行内光标；Enter 执行；Ctrl+C 等控制键透传。Esc 作为按键交给 Shell（例如 vim/取消），离开终端焦点请用 Alt+1/2/3/4、Shift+←/→ 或点击其他窗格。PageUp/PageDown 在普通屏幕滚动回滚缓冲，全屏程序（备用屏幕）中透传给程序；鼠标滚轮同样滚动回滚。",
+        "• 输入与按键：字符、中文/IME、粘贴（支持 bracketed paste）和所有编辑/控制键直接交给 Shell；Tab 是 Shell 原生补全（命令、选项、路径、中文文件名与用户自定义补全规则全部可用）；↑/↓/←/→ 用于 Shell 历史与行内光标；Enter 执行；Ctrl+C 等控制键透传。Esc 作为按键交给 Shell（例如 vim/取消），离开终端焦点请用 Alt+1/2/3/4、Shift+←/→（切换到内容窗口）或点击其他窗格。PageUp/PageDown 在普通屏幕滚动回滚缓冲，全屏程序（备用屏幕）中透传给程序；鼠标滚轮同样滚动回滚。",
         "• 尺寸与生命周期：右列加宽为 45%（左列 55%），聚焦时终端占满右列，失焦恢复默认分栏；窗口尺寸变化会同步 PTY 大小（SIGWINCH）。工作目录初始为当前会话项目真实地址（未设置回退进程 cwd），切换项目/会话时若终端已启动会自动发送 cd -- <项目地址>。Shell 退出后标题显示已退出，聚焦时按 Enter 可重启；退出 RMAT 或重启时终止子 Shell。",
     ] {
         for line in wrap_line(text, width) {
@@ -4003,109 +4003,4 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
         footer_keys(&[("↑↓", "滚动选择"), ("Enter", "操作（取消/插队/后排）"), ("Esc", "关闭")], p)
     };
     frame.render_widget(Paragraph::new(footer).style(Style::default().bg(p.panel)), footer_rect);
-}
-
-pub(super) fn draw_recent_commands(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let len = app.recent_commands_entries.len();
-    let title = format!("最近使用的有效命令 · 共 {len} 条 · 按执行顺序 · Enter 执行");
-    let modal = draw_modal(frame, p, 116, 30, &title, p.accent2);
-    let inner = modal.inner;
-    if inner.height < 5 || inner.width < 40 {
-        return;
-    }
-    let width = inner.width as usize;
-    let content_h = inner.height.saturating_sub(1) as usize;
-    let list_w = (((width as u32) * 46) / 100).clamp(34, 56) as usize;
-    let preview_w = width.saturating_sub(list_w + 2);
-    let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
-    let sep_x = inner.x + list_w as u16;
-    let preview_rect = Rect::new(sep_x + 2, inner.y, preview_w as u16, content_h as u16);
-    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
-    if len == 0 {
-        frame.render_widget(
-            Paragraph::new(Span::styled("暂无已执行的有效命令。", Style::default().fg(p.muted).bg(p.panel))),
-            list_rect,
-        );
-        frame.render_widget(Paragraph::new(footer_keys(&[("Esc", "关闭")], p)), footer_rect);
-        return;
-    }
-    let sel = app.recent_commands_selected.min(len - 1);
-    app.recent_commands_selected = sel;
-    let visible = content_h.max(1);
-    let start = if sel >= visible { sel + 1 - visible } else { 0 };
-    let mut left_lines: Vec<Line<'static>> = Vec::new();
-    for (idx, text) in app.recent_commands_entries.iter().enumerate().skip(start).take(visible) {
-        let selected = idx == sel;
-        let base_bg = if selected { p.panel_alt } else { p.panel };
-        let marker_color = if selected { p.accent } else { p.border };
-        let text = text.as_str();
-        let first_line = text.lines().next().unwrap_or("").trim();
-        let line_count = text.lines().count().max(1);
-        let prefix = format!("#{:03} ", idx + 1);
-        let mut spans = vec![
-            Span::styled(
-                if selected { "▸ " } else { "  " },
-                Style::default().fg(marker_color).bg(base_bg).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                prefix.clone(),
-                Style::default()
-                    .fg(if selected { p.accent2 } else { p.muted })
-                    .bg(base_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate_display(
-                    &plain_title(first_line),
-                    list_w.saturating_sub(4 + prefix.chars().count() + 4),
-                ),
-                Style::default()
-                    .fg(if selected { p.accent } else { p.text })
-                    .bg(base_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if line_count > 1 {
-            spans.push(Span::styled(format!("  [{line_count}行]"), Style::default().fg(p.muted).bg(base_bg)));
-        }
-        fill_row_bg(&mut spans, list_w, base_bg);
-        left_lines.push(Line::from(spans));
-    }
-    render_window(frame, list_rect, left_lines, p);
-    for row in 0..content_h {
-        frame.render_widget(
-            Paragraph::new(Span::styled("│", Style::default().fg(p.border).bg(p.panel))),
-            Rect::new(sep_x, inner.y + row as u16, 1, 1),
-        );
-    }
-    let selected_text = app.recent_commands_entries.get(sel).map(String::as_str).unwrap_or("");
-    let line_count = selected_text.lines().count().max(1);
-    let char_count = selected_text.chars().count();
-    let mut preview_lines: Vec<Line<'static>> = vec![
-        Line::from(vec![
-            Span::styled(" 完整命令 ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!(" 第 {} 条（执行顺序） · {line_count} 行 · {char_count} 字", sel + 1),
-                Style::default().fg(p.muted).bg(p.panel),
-            ),
-        ]),
-        Line::from(""),
-    ];
-    for raw in selected_text.split('\n') {
-        if raw.is_empty() {
-            preview_lines.push(Line::from(""));
-            continue;
-        }
-        for part in wrap_line(raw, preview_w.saturating_sub(1).max(8)) {
-            preview_lines.push(Line::from(Span::styled(part, Style::default().fg(p.text).bg(p.panel))));
-        }
-    }
-    render_window(frame, preview_rect, preview_lines, p);
-    frame.render_widget(
-        Paragraph::new(footer_keys(
-            &[("↑↓", "选择"), ("PgUp/PgDn", "翻页"), ("Enter", "执行该命令"), ("Esc", "关闭")],
-            p,
-        )),
-        footer_rect,
-    );
 }

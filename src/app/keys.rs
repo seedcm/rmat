@@ -32,7 +32,6 @@ impl App {
                 OverlayKind::Commands => self.handle_commands_key(key),
                 OverlayKind::ThinkingDetail | OverlayKind::ToolDetail => self.handle_detail_key(key),
                 OverlayKind::QueueQuick => self.handle_queue_picker_key(key),
-                OverlayKind::RecentCommands => self.handle_recent_commands_key(key),
             }
             return;
         }
@@ -157,21 +156,14 @@ impl App {
             self.focus_pane(focus);
             return;
         }
-        // Alt+↑/↓（非系统终端焦点）：↑ 历史命令面板（Enter 写入输入框）；↓ 最近有效命令（Enter 执行）
-        if alt && !ctrl && !shift && self.pane_focus != PaneFocus::Terminal {
-            match key.code {
-                KeyCode::Up => {
-                    self.open_input_history_overlay();
-                    return;
-                }
-                KeyCode::Down => {
-                    self.open_recent_commands_overlay();
-                    return;
-                }
-                _ => {}
-            }
+        // Alt+↑（非系统终端焦点）：弹出历史输入内容（完整内容）列表，Enter 复制选中内容到输入框
+        if alt && !ctrl && !shift && self.pane_focus != PaneFocus::Terminal && matches!(key.code, KeyCode::Up)
+        {
+            self.open_input_history_overlay();
+            return;
         }
-        // Shift+←/→：切换焦点；Shift+↑：历史输入内容列表；Shift+↓：所有命令列表
+        // Shift+←/→：在执行过程与结果 / 思考过程 / 模型调用工具三个窗口间切换焦点；
+        // Shift+↑：历史输入内容列表；Shift+↓：所有命令列表（上下键功能不变）
         if shift && !ctrl && !alt {
             match key.code {
                 KeyCode::Left => {
@@ -780,7 +772,18 @@ impl App {
     }
 
     pub(crate) fn cycle_pane_focus(&mut self, forward: bool) {
-        let next = if forward { self.pane_focus.next() } else { self.pane_focus.prev() };
+        // 仅在三个内容窗口之间循环：执行过程与结果 → 思考过程 → 模型调用工具 → 执行过程与结果；
+        // 当前焦点在输入框或系统终端时，→ 先进入执行过程与结果，← 先进入模型调用工具。
+        let next = match (self.pane_focus, forward) {
+            (PaneFocus::Results, true) => PaneFocus::Thinking,
+            (PaneFocus::Thinking, true) => PaneFocus::Tools,
+            (PaneFocus::Tools, true) => PaneFocus::Results,
+            (PaneFocus::Results, false) => PaneFocus::Tools,
+            (PaneFocus::Thinking, false) => PaneFocus::Results,
+            (PaneFocus::Tools, false) => PaneFocus::Thinking,
+            (PaneFocus::Input | PaneFocus::Terminal, true) => PaneFocus::Results,
+            (PaneFocus::Input | PaneFocus::Terminal, false) => PaneFocus::Tools,
+        };
         self.focus_pane(next);
     }
 
@@ -829,72 +832,6 @@ impl App {
         if loaded != self.editor.history {
             self.editor.history = loaded;
             self.editor.hist_pos = None;
-        }
-    }
-
-    fn is_valid_history_command(text: &str) -> bool {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        if let Some(rest) = trimmed.strip_prefix('/') {
-            let name = rest.split_whitespace().next().unwrap_or("");
-            !name.is_empty() && find_command(name).is_some()
-        } else {
-            true
-        }
-    }
-
-    pub(crate) fn recent_valid_commands(&self) -> Vec<String> {
-        self.editor.history.iter().filter(|text| Self::is_valid_history_command(text)).cloned().collect()
-    }
-
-    pub(crate) fn open_recent_commands_overlay(&mut self) {
-        self.refresh_input_history_from_disk();
-        let entries = self.recent_valid_commands();
-        if entries.is_empty() {
-            self.toast(ToastLevel::Info, "暂无最近使用过的有效命令");
-            return;
-        }
-        self.recent_commands_selected = entries.len() - 1;
-        self.recent_commands_entries = entries;
-        self.overlay = Some(OverlayKind::RecentCommands);
-        self.pane_focus = PaneFocus::Input;
-    }
-
-    pub(crate) fn handle_recent_commands_key(&mut self, key: KeyEvent) {
-        let len = self.recent_commands_entries.len().max(1);
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.overlay = None;
-                self.pane_focus = PaneFocus::Input;
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.recent_commands_selected = self.recent_commands_selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.recent_commands_selected = (self.recent_commands_selected + 1).min(len - 1);
-            }
-            KeyCode::PageUp => {
-                self.recent_commands_selected = self.recent_commands_selected.saturating_sub(8);
-            }
-            KeyCode::PageDown => {
-                self.recent_commands_selected = (self.recent_commands_selected + 8).min(len - 1);
-            }
-            KeyCode::Home => self.recent_commands_selected = 0,
-            KeyCode::End => self.recent_commands_selected = len - 1,
-            KeyCode::Enter => {
-                let Some(cmd) = self.recent_commands_entries.get(self.recent_commands_selected).cloned()
-                else {
-                    return;
-                };
-                self.overlay = None;
-                self.pane_focus = PaneFocus::Input;
-                self.editor.set_text(cmd);
-                self.menu_selected = 0;
-                self.handle_enter();
-            }
-            _ => {}
         }
     }
 

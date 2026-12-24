@@ -75,7 +75,6 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::ThinkingDetail) => overlays::draw_thinking_detail(frame, app, p),
         Some(OverlayKind::ToolDetail) => overlays::draw_tool_detail(frame, app, p),
         Some(OverlayKind::QueueQuick) => overlays::draw_queue_picker(frame, app, p),
-        Some(OverlayKind::RecentCommands) => overlays::draw_recent_commands(frame, app, p),
         None => {}
     }
 }
@@ -588,8 +587,13 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
     // 品牌区
     if area.height >= 40 {
-        for raw in ["██▀▀ █▄ ▄█ ▄█▀█▄ ▀█▀", "██▄▄ █ ▀ █ █▀▀▀█  █ ", "██ █ █   █ █   █  █ "]
-        {
+        for raw in [
+            " ████▄ █   █  ███  █████",
+            " █  ██ ██ ██ ██ ██   █  ",
+            " ████▀ █ █ █ █████   █  ",
+            " █  █  █   █ ██ ██   █  ",
+            " █  █  █   █ ██ ██   █  ",
+        ] {
             lines.push(Line::from(Span::styled(
                 raw,
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),

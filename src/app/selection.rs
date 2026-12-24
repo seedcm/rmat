@@ -284,21 +284,19 @@ mod history_panel_tests {
     }
 
     #[test]
-    fn alt_up_down_history_panels_and_background_reload() {
+    fn alt_up_history_panel_and_background_reload() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, root) = test_app();
-        // 模拟后台写入的历史文件（包含有效斜杠命令、无效斜杠命令与普通消息）
+        // 模拟后台写入的历史文件（普通消息、无效/有效斜杠命令均完整保留）
         let file = app.paths.history_file();
         save_history(&file, &["/help".into(), "/unknown".into(), "你好 RMAT".into(), "/queue".into()])
             .unwrap();
-        // 修改时间确保与启动时不同
         app.history_file_mtime = None;
         app.strata_last_probe = Some(Instant::now());
         app.on_tick();
         assert_eq!(app.editor.history.len(), 4);
-        assert_eq!(app.recent_valid_commands(), vec!["/help", "你好 RMAT", "/queue"]);
 
-        // Alt+↑：历史命令面板；Enter 写入输入框但不执行
+        // Alt+↑：历史输入内容完整列表；Enter 把选中的完整内容复制到输入框（不执行）
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
         // 最新条目在最前（/queue），第二条为普通消息
@@ -306,24 +304,15 @@ mod history_panel_tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
         assert_eq!(app.editor.text, "你好 RMAT");
-        assert!(app.local_session.messages.is_empty(), "Alt+↑ 只写入输入框不发送");
+        assert!(app.local_session.messages.is_empty(), "Alt+↑ 只复制到输入框不发送");
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // Alt+↓：最近有效命令面板（按执行顺序，已过滤无效 /unknown）
+        // Alt+↓：已取消绑定，不弹出面板也不修改输入框
         app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
-        assert_eq!(app.recent_commands_entries, vec!["/help", "你好 RMAT", "/queue"]);
-        assert_eq!(app.recent_commands_selected, 2);
-        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
-        assert_eq!(app.recent_commands_selected, 0);
-        // Enter 执行选中的 /help：打开帮助弹层，输入框清空
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Help));
-        assert_eq!(app.editor.text, "");
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
+        assert_eq!(app.editor.text, "你好 RMAT");
 
-        // 再次外部更新历史文件，后台 tick 自动加载
+        // 再次外部更新历史文件，后台 tick 自动加载所有内容
         save_history(&file, &["/help".into(), "新命令".into()]).unwrap();
         app.history_file_mtime = None;
         app.strata_last_probe = Some(Instant::now());

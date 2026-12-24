@@ -1,4 +1,4 @@
-# RMAT (RUST-MY-AI-TUI) 架构说明（v0.10）
+# RMAT (RUST-MY-AI-TUI) 架构说明（v0.11）
 
 ## 1. 设计目标
 
@@ -18,7 +18,7 @@ src/
 ├── tui.rs         终端初始化、EventStream + mpsc + tick 循环、清理
 ├── app.rs         App 状态、构造、硬件/参数、提供方、Strata、DSH、历史、命令入口
 ├── app/
-│   ├── keys.rs    所有键位处理、输入编辑与 23 个弹层交互
+│   ├── keys.rs    所有键位处理、输入编辑与 22 个弹层交互
 │   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名）
 │   ├── queue.rs   排队、自动续跑、编辑/排序/删除、DSH 审批弹窗与回传
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
@@ -199,9 +199,9 @@ src/
 
 ### 5.17 窗格焦点、滚动、滚动条、内容统计与历史/命令弹层
 
-- 焦点：`PaneFocus { Input, Results, Thinking, Tools, Terminal }`（默认 Input）；`Shift+←/→` 调用 `cycle_pane_focus` 在 输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框 间循环。焦点窗口边框高亮且标题带 ▶ 标记，输入框聚焦时标题同样带 ▶；普通窗格聚焦时按 Esc 回到输入框（不清空输入/不取消生成），输入字符/回车/退格等编辑键自动回到输入框。
-- 滚动/选择：焦点在 Results/Terminal 时普通 ↑/↓ 调用 `scroll_focused_pane` 滚动（Results 改 `scroll`、Terminal 改 `terminal.scroll`）；焦点在 Thinking/Tools 时 ↑/↓ 改为逐项选择光标（Enter 详情），PageUp/PageDown 仍可滚动对应窗格；`Alt+1/2/3/4` 可配置聚焦各窗口；焦点在输入框时 ↑/↓ 保持原有输入历史/光标行为不变。方向键滚动统一通过焦点窗口 + ↑/↓ 完成；PgUp/PgDn、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 保留。
-- 历史输入弹层：`OverlayKind::InputHistory`（`draw_input_history`）列出 `app.editor.history` 中的全部历史输入（最新在前，左侧列表 + 右侧完整内容预览；预览可 PgUp/PgDn 滚动）；↑↓ 选择、Enter 调用 `editor.set_text` 复制完整内容到输入框、Esc 关闭。字段 `input_history_selected/scroll/preview_scroll`。
+- 焦点：`PaneFocus { Input, Results, Thinking, Tools, Terminal }`（默认 Input）；`Shift+←/→` 调用 `cycle_pane_focus` 仅在 执行过程与结果 → 思考过程 → 模型调用工具 → 执行过程与结果 三个内容窗口间循环（当前焦点在 Input/Terminal 时，→ 进入执行过程与结果、← 进入模型调用工具；↑↓ 功能不变）；系统终端通过 Alt+4 / 点击进入，三个内容窗口按 Esc 回到输入框（不清空输入/不取消生成），Terminal 内 Esc 透传给 Shell。焦点窗口边框高亮且标题带 ▶ 标记，输入框聚焦时标题同样带 ▶；输入字符/回车/退格等编辑键自动回到输入框。
+- 滚动/选择：焦点在 Results 时普通 ↑/↓ 调用 `scroll_focused_pane` 滚动（改 `scroll`）；焦点在 Thinking/Tools 时 ↑/↓ 改为逐项选择光标（Enter 详情），PageUp/PageDown 仍可滚动对应窗格；焦点在 Terminal 时按键全部交给 PTY Shell（PageUp/PageDown 在普通屏幕调用 `scroll_by` 回滚，备用屏幕透传）；`Alt+1/2/3/4` 可配置聚焦各窗口；焦点在输入框时 ↑/↓ 移动光标。PgUp/PgDn、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 保留。
+- 历史输入弹层：`OverlayKind::InputHistory`（`draw_input_history`）列出 `app.editor.history` 中的全部历史输入（最新在前，左侧列表 + 右侧完整内容预览；预览可 PgUp/PgDn 滚动）；由 `Alt+↑`（非 Terminal 焦点）或 `Shift+↑` 打开；↑↓ 选择、Enter 调用 `editor.set_text` 把完整内容复制到输入框（不执行）、Esc 关闭；`Alt+↓` 已取消绑定。字段 `input_history_selected/scroll/preview_scroll`。
 - 所有命令弹层：`OverlayKind::Commands`（`draw_commands`）列出全部 `COMMANDS`（usage/desc），↑↓/PgUp/PgDn/Home/End 选择，Enter 清空输入并以空参数执行选中命令（可打开其它弹层或执行动作），Esc 关闭；字段 `commands_selected/scroll`。
 - 统计与滚动条：`render_scroll_pane` 裁剪尾部空行后以 `content_line_stats` 统计总行数与非空白字符数，标题为「base · 行 N · 字 M · X tok」；左窗格 token 为 `TokenTotals::from_messages(messages).total_tokens`，右窗格 token 为 `thinking_tokens`（带思考助手消息 `completion_tokens.or(total_tokens)` 之和）。`draw_scrollbar` 在右边框列绘制轨道与滑块（溢出时按 top/total/visible 计算位置，不足一屏显示完整滑块）；工具窗格溢出时同样绘制。工具高度仍按 `2*count+2` 自适应并受思考窗格最小高度约束。
 
@@ -210,7 +210,7 @@ src/
 - 状态：`TerminalPane { started, exited: Option<Option<u32>>, scroll, cwd, cols, rows, pushed_error, parser: Option<vt100::Parser>, writer, master, child }`；依赖 `portable-pty`（分配 PTY、resize、spawn 子进程）与 `vt100`（解析终端屏幕、备用屏幕、光标、颜色与 4000 行回滚）。`Drop` 与 `App::shutdown` 杀死子 Shell 并释放 writer/master；启动失败信息经 `pushed_error` 提示。
 - 启动：聚焦 Terminal 时由 `draw_terminal_pane` / `handle_terminal_key` 惰性调用 `ensure_terminal_started`；`TerminalPane::start` 选择当前系统登录 Shell（Unix 读取环境 `$SHELL` 并校验存在，回退 /bin/bash、/bin/zsh、/bin/sh，带 `-l`；Windows 使用 COMSPEC），设置 `TERM=xterm-256color`、`COLORTERM=truecolor` 与 cwd，打开 PTY（默认 24×80，绘制时改为窗格内尺寸），克隆 reader 并启动后台线程循环读取字节发送 `AppEvent::TerminalBytes`，EOF 后发送 `AppEvent::TerminalExit`。
 - 事件与渲染：`handle_terminal_bytes` 把字节喂给 `vt100::Parser::process` 并维持回滚偏移；`handle_terminal_exit` 标记退出状态。`draw_terminal_pane` 聚焦时先 resize（`parser.set_size` + `master.resize` 触发 SIGWINCH），逐行逐列读取 `screen.cell`（跳过 wide continuation，保留宽字符、前景/背景 16/256/RGB、粗体/暗色/斜体/下划线/反显、隐藏光标与光标位置）；聚焦且未滚动时以反色块绘制光标；未启动显示占位说明；退出后标题显示退出码并提示 Enter 重启。终端按键/输出不写入会话文件，回滚不持久化。
-- 输入与按键：焦点在 Terminal 时所有按键（含非 ASCII/IME 字符，即使附带 Ctrl/Alt/Shift 修饰）经 `handle_terminal_key` 交给 `encode_terminal_key`：Ctrl+字母转 ASCII 控制码（Ctrl+C=3、Ctrl+D=4、Ctrl+L=12 等），Enter=CR，Backspace=0x7f，Tab=TAB / Shift+Tab=ESC[Z，方向键按应用光标模式发送 ESC[A..D 或 ESC OA..D，Home/End/Delete/Insert/PageUp/PageDown/F1-F12 发送标准 xterm 序列，Alt+字符加 ESC 前缀，普通/中文 UTF-8 原样发送；焦点离开 Terminal 使用 Alt+1..4 / Shift+←/→ / 鼠标点击，Esc 透传给 Shell。粘贴走 `paste_bytes`：bracketed paste 模式包裹 ESC[200~…ESC[201~，否则把换行转 CR；非 ASCII 直接写入 PTY。PageUp/PageDown 在普通屏幕（非备用屏幕）映射到 `scroll_by(±10)`（调整 `screen.set_scrollback`），备用屏幕/全屏程序时透传；鼠标滚轮同滚动回滚。
+- 输入与按键：焦点在 Terminal 时所有按键（含非 ASCII/IME 字符，即使附带 Ctrl/Alt/Shift 修饰）经 `handle_terminal_key` 交给 `encode_terminal_key`：Ctrl+字母转 ASCII 控制码（Ctrl+C=3、Ctrl+D=4、Ctrl+L=12 等），Enter=CR，Backspace=0x7f，Tab=TAB / Shift+Tab=ESC[Z，方向键按应用光标模式发送 ESC[A..D 或 ESC OA..D，Home/End/Delete/Insert/PageUp/PageDown/F1-F12 发送标准 xterm 序列，Alt+字符加 ESC 前缀，普通/中文 UTF-8 原样发送；焦点离开 Terminal 使用 Alt+1..4、Shift+←/→（切换到三个内容窗口）或鼠标点击，Esc 透传给 Shell。粘贴走 `paste_bytes`：bracketed paste 模式包裹 ESC[200~…ESC[201~，否则把换行转 CR；非 ASCII 直接写入 PTY。PageUp/PageDown 在普通屏幕（非备用屏幕）映射到 `scroll_by(±10)`（调整 `screen.set_scrollback`），备用屏幕/全屏程序时透传；鼠标滚轮同滚动回滚。
 - 尺寸、cwd 与生命周期：`draw_wide_main` 左列 55% / 右列 45%；`draw_right_column` 在 `pane_focus == Terminal` 时用 `Clear` 后在整列右列绘制终端，失焦恢复三窗格默认分栏（Thinking/Tools 同样整列展开，Results 占满左列）。`sync_terminal_cwd` 在会话/项目切换时调用 `TerminalPane::set_cwd`：更新 cwd；若 Shell 已启动且未退出则发送 `cd -- <shell_quote(cwd)>`。Shell 退出后 `exited` 置位，聚焦按 Enter 调用 `restart_terminal` 重启。标题显示 shell 名、cwd 或已退出状态。
 
 ### 5.19 本地模型工具调用与真实项目路径
@@ -259,21 +259,21 @@ src/
 
 ### 5.25 窗格选择、详情弹层与可配置聚焦快捷键
 
-- 配置：`UiConfig.pane_shortcuts: PaneShortcutsConfig { results, thinking, tools, terminal }`，默认 `alt+1/2/3/4`；`shortcut_matches` 解析 alt/ctrl/shift + 单字符/方向键/Home/End/PgUp/PgDn/Enter/Esc/Tab/F1–F12（要求修饰键精确匹配，Shift+数字不会聚焦），空值回退默认；`handle_editor_key` 在最前匹配后调用 `focus_pane`（Alt+2 自动显示被隐藏的思考窗格，并在宽屏自动展开聚焦窗口）。Shift+←/→ 循环仍经 `focus_pane`。
+- 配置：`UiConfig.pane_shortcuts: PaneShortcutsConfig { results, thinking, tools, terminal }`，默认 `alt+1/2/3/4`；`shortcut_matches` 解析 alt/ctrl/shift + 单字符/方向键/Home/End/PgUp/PgDn/Enter/Esc/Tab/F1–F12（要求修饰键精确匹配，Shift+数字不会聚焦），空值回退默认；`handle_editor_key` 在最前匹配后调用 `focus_pane`（Alt+2 自动显示被隐藏的思考窗格，并在宽屏自动展开聚焦窗口）。Shift+←/→ 仅在三个内容窗口间循环（仍经 `focus_pane`）。
 - 选择状态：`thinking_selected` / `tool_selected`、`think_scroll_to_selection` / `tool_scroll_to_selection`、`detail_scroll`、`thinking_detail_index` / `tool_detail_index`，在 `reset_thinking_view` 中重置。`thinking_item_ids` 按右侧思考项过滤规则（带 reasoning 或 pending 的 assistant），`tool_item_count` 统计活跃消息 tool_calls；`↑/↓` 在 Thinking/Tools 焦点下调用 `move_*_selection`（逐项移动、clamp、自动滚到选中），`Enter` 打开对应详情；Results/Terminal 仍由 `scroll_focused_pane` 滚动（Thinking/Tools 的 PageUp/PageDown 也可滚动）。
 - 渲染：`build_thinking_transcript` 返回 `(lines, highlight_start, selected_start)`，焦点在 Thinking 时选中卡片使用 `❯` 标记、`◀ 选中` 与面板底色高亮，`draw_right_column` 根据 `selected_start` 调整 `think_scroll`；`build_tool_lines` 接收 `selected` 并在选中工具首行显示 `▶` 与高亮名称，`draw_tools_pane` 按 `tool_selected*2` 调整 `tool_scroll`。
-- 详情弹层：`OverlayKind::ThinkingDetail` / `ToolDetail`（总弹层 23 个）由 `overlays::draw_thinking_detail` / `draw_tool_detail` 绘制；显示完整需求/思考/关联工具或工具状态/参数/输出/耗时等；`handle_detail_key` 支持 Esc 关闭、↑↓/j/k、PgUp/PgDn、Home/End 滚动，`detail_scroll` 在弹层内 clamp 回写。
+- 详情弹层：`OverlayKind::ThinkingDetail` / `ToolDetail`（总弹层 22 个）由 `overlays::draw_thinking_detail` / `draw_tool_detail` 绘制；显示完整需求/思考/关联工具或工具状态/参数/输出/耗时等；`handle_detail_key` 支持 Esc 关闭、↑↓/j/k、PgUp/PgDn、Home/End 滚动，`detail_scroll` 在弹层内 clamp 回写。
 
-### 5.26 输入框方向键、历史命令面板、排队快捷面板与窗口纵向展开
+### 5.26 输入框方向键、历史输入面板、排队快捷面板与窗口纵向展开
 
 - 输入框方向键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`。`Shift+数字` 不匹配 `configured_pane_shortcut`。
-- 历史后台同步与 Alt+↑/↓：`load_history/save_history` 不再截断 200 条，完整保存所有提交命令；`InputEditor::push_history` 去重连续相同项后追加。`App::push_history` 写入数据目录 `input_history.json`（0600）并记录 mtime；`on_tick` 调用 `refresh_input_history_from_disk`，文件 mtime 变化时自动重载；命令菜单执行也会 push_history。`Alt+↑` 调用 `open_input_history_overlay`（刷新磁盘历史；`InputHistory` 面板最新在前，Enter 只 `set_text` 写入输入框）；`Alt+↓` 调用 `open_recent_commands_overlay`：`recent_valid_commands` 过滤未知斜杠命令，按执行顺序（旧→新）存入 `app.recent_commands_entries`，默认选中最末，`RecentCommands` 面板渲染 #001.. 编号与预览，Enter 写回输入框并直接调用 `handle_enter` 执行；`Shift+↑/↓` 保留兼容（历史/全部命令定义列表）。
-- 排队快捷面板与 b 绑定移动：`OverlayKind::QueueQuick`（总弹层 23 个）由 ``Alt+` `` 在 `handle_editor_key` 最前分支打开；字段 `queue_picker_selected/actions/action/move_mode/move_origin`。列表显示 `#执行序号` 并按从上到下执行；Enter 操作面板：`x/1` 取消移除、`a/3` 直接移到队尾、`b/2` 或选中「往上插队」进入 `move_mode`（记录 origin；↑/↓ 或 j/k 与相邻项 `swap` 并移动光标，可上可下任意行；Enter 确认保留当前位置；Esc 把当前项移回 origin 恢复原顺序）。确认/取消后同步 `queue_selected` 与固定区/F10 编号；空队列自动关闭。`dispatch_next_queued` 始终从 `queue.remove(0)` 取队首，保持 #1→#N 从上到下执行。
-- 窗口展开：`draw_wide_main` 左列 55% / 右列 45%；`pane_focus == Results` 时结果占满左列并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键；Shift+←/→ 循环仍经 `focus_pane`。
+- 输入历史后台同步与 Alt+↑：`load_history/save_history` 不截断 200 条，完整保存所有提交命令；`InputEditor::push_history` 去重连续相同项后追加。`App::push_history` 写入数据目录 `input_history.json`（0600）并记录 mtime；`on_tick` 调用 `refresh_input_history_from_disk`，文件 mtime 变化时自动重载；命令菜单执行也会 push_history。`Alt+↑`（非 Terminal 焦点）调用 `open_input_history_overlay`（刷新磁盘历史；`InputHistory` 面板最新在前，Enter 只 `set_text` 把完整内容复制到输入框）；`Alt+↓` 不再绑定面板（非 Terminal 焦点作为取消的 Alt+方向键被忽略）；`Shift+↑/↓` 保留兼容（历史/全部命令定义列表）。
+- 排队快捷面板与 b 绑定移动：`OverlayKind::QueueQuick`（总弹层 22 个）由 ``Alt+` `` 在 `handle_editor_key` 最前分支打开；字段 `queue_picker_selected/actions/action/move_mode/move_origin`。列表显示 `#执行序号` 并按从上到下执行；Enter 操作面板：`x/1` 取消移除、`a/3` 直接移到队尾、`b/2` 或选中「往上插队」进入 `move_mode`（记录 origin；↑/↓ 或 j/k 与相邻项 `swap` 并移动光标，可上可下任意行；Enter 确认保留当前位置；Esc 把当前项移回 origin 恢复原顺序）。确认/取消后同步 `queue_selected` 与固定区/F10 编号；空队列自动关闭。`dispatch_next_queued` 始终从 `queue.remove(0)` 取队首，保持 #1→#N 从上到下执行。
+- 窗口展开：`draw_wide_main` 左列 55% / 右列 45%；`pane_focus == Results` 时结果占满左列并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键；Shift+←/→ 仅在三个内容窗口间循环（仍经 `focus_pane`）。
 
 ### 5.27 品牌 RMAT、路径迁移与全 Rust 实现
 
-- 包名/可执行文件：Cargo 包与库为 `rmat`，主二进制 `rmat`，演示 Mock 为独立 Rust 二进制 `rmat-demo`（`src/bin/rmat-demo.rs`，std TcpListener + serde_json 实现 /v1/models、/v1/status、/v1/chat/completions 流式 SSE、/user/balance、/health；已移除原 Python 脚本）；CLI/clap/about/doctor/HTTP User-Agent/MCP clientInfo/导出标题/UI Logo（新 3 行 RMAT 字形）/欢迎页/徽标全部为 RMAT (RUST-MY-AI-TUI)。仓库代码除外部命令执行（系统 Shell/strata/nvidia-smi）外均为 Rust。
+- 包名/可执行文件：Cargo 包与库为 `rmat`，主二进制 `rmat`，演示 Mock 为独立 Rust 二进制 `rmat-demo`（`src/bin/rmat-demo.rs`，std TcpListener + serde_json 实现 /v1/models、/v1/status、/v1/chat/completions 流式 SSE、/user/balance、/health；已移除原 Python 脚本）；CLI/clap/about/doctor/HTTP User-Agent/MCP clientInfo/导出标题/UI Logo（新 5 行厚实 RMAT 字形）/欢迎页/徽标全部为 RMAT (RUST-MY-AI-TUI)。仓库代码除外部命令执行（系统 Shell/strata/nvidia-smi）外均为 Rust。
 - 路径：`Paths::from_env` 默认 `~/.config/rmat` 与 `~/.local/share/rmat`，优先读取 `RMAT_CONFIG_DIR` / `RMAT_DATA_DIR`，兼容旧 `MT_CONFIG_DIR` / `MT_DATA_DIR`；首次启动若旧目录存在且新目录不存在则 fs::rename 迁移。项目目录统一为 `<项目>/.rmat/{sessions,conversations,exports}`；`session::migrate_legacy_project_dir` 在 `ensure_project`、`target_dir`、`load_from_project`、`conversation_detail_dir` 与导出解析时若只有旧 `.mt` 则原子重命名为 `.rmat`（两者并存时使用 `.rmat`）。权限/导出 containment 规则保持不变。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
@@ -281,7 +281,7 @@ src/
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 模型状态面板 + 主体左右两列 + 状态栏 1 行：左列 55% = 执行过程与结果（Min 3，聚焦时占满整列）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 45% = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致），焦点为 Thinking/Tools/Terminal 时对应窗格占满整列右列，失焦恢复。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
 - 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 55% 执行过程与结果、右 45% 上下分为思考过程/模型调用工具/系统命令行），独立滚动（`scroll` / `think_scroll`，工具面板自动跟随最新）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
 - 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、`按 #1→#N 从上到下执行`、状态和快捷键提示；行内容为选中标记 + `#执行序号` + 摘要文本，选中行反色。
-- 弹层共 23 个：帮助、登录、Strata、历史、历史对话、历史输入、最近有效命令、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情、排队快捷面板。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
+- 弹层共 22 个：帮助、登录、Strata、历史、历史对话、历史输入、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情、排队快捷面板。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
 - 系统监控侧栏与欢迎页信息（硬件/参数/权限/队列/导出提示）均实时读取 App 状态。
 
 ## 7. 持久化
@@ -298,6 +298,6 @@ src/
 
 ## 8. 测试策略
 
-- **110 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/历史输入与全部命令/最近有效命令与后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **110 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/历史输入与全部命令/Alt+↑ 历史输入完整列表与后台同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。
