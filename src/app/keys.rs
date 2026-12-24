@@ -9,6 +9,34 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // 模型切换：Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（以及 Alt+]）随时切换活动模型。
+        let ctrl_tab = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Tab);
+        let alt_model_next = key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('.') | KeyCode::Char(']'));
+        let alt_model_prev = key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char(','));
+        if ctrl_tab {
+            self.cycle_connected_model(key.modifiers.contains(KeyModifiers::SHIFT));
+            return;
+        }
+        if alt_model_next || alt_model_prev {
+            self.cycle_connected_model(alt_model_prev);
+            return;
+        }
+        // 单功能快捷键作为开关：对应面板已打开时再按同一快捷键或面板快捷键切换/关闭。
+        if let Some(target) = self.overlay_shortcut_target(&key)
+            && let Some(overlay) = self.overlay
+        {
+            let same = self.overlay_matches_shortcut(overlay, target);
+            self.close_overlay_by_toggle();
+            if same {
+                return;
+            }
+        }
         if let Some(overlay) = self.overlay {
             match overlay {
                 OverlayKind::Help => self.handle_help_key(key),
@@ -82,6 +110,63 @@ impl App {
             _ => {}
         }
         self.handle_editor_key(key);
+    }
+
+    fn overlay_shortcut_target(&self, key: &KeyEvent) -> Option<OverlayShortcut> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let plain = !ctrl && !alt && !shift;
+        match key.code {
+            KeyCode::F(1) if plain => Some(OverlayShortcut::Help),
+            KeyCode::F(2) if plain => Some(OverlayShortcut::Backends),
+            KeyCode::F(3) if plain => Some(OverlayShortcut::Sessions),
+            KeyCode::F(4) if plain => Some(OverlayShortcut::Strata),
+            KeyCode::F(5) if plain => Some(OverlayShortcut::Models),
+            KeyCode::F(6) if plain => Some(OverlayShortcut::Dsh),
+            KeyCode::F(7) if plain => Some(OverlayShortcut::Params),
+            KeyCode::F(8) if plain => Some(OverlayShortcut::Usage),
+            KeyCode::F(9) if plain => Some(OverlayShortcut::Permissions),
+            KeyCode::F(10) if plain => Some(OverlayShortcut::Queue),
+            KeyCode::Char('?') if plain => Some(OverlayShortcut::Help),
+            KeyCode::Char('`') if alt && !ctrl && !shift => Some(OverlayShortcut::QueueQuick),
+            KeyCode::Char('h') if alt && !ctrl && !shift => Some(OverlayShortcut::Rounds),
+            KeyCode::Char('H') if alt && !ctrl && !shift => Some(OverlayShortcut::Rounds),
+            KeyCode::Up if (alt || shift) && !ctrl && !(alt && shift) => Some(OverlayShortcut::InputHistory),
+            KeyCode::Down if alt && !ctrl && !shift => Some(OverlayShortcut::RecentCommands),
+            KeyCode::Down if shift && !ctrl && !alt => Some(OverlayShortcut::Commands),
+            KeyCode::Right if alt && !ctrl && !shift => Some(OverlayShortcut::Upload),
+            _ => None,
+        }
+    }
+
+    fn overlay_matches_shortcut(&self, overlay: OverlayKind, target: OverlayShortcut) -> bool {
+        match target {
+            OverlayShortcut::Help => overlay == OverlayKind::Help,
+            OverlayShortcut::Backends => overlay == OverlayKind::Backends,
+            OverlayShortcut::Sessions => overlay == OverlayKind::Sessions,
+            OverlayShortcut::Strata => overlay == OverlayKind::Strata,
+            OverlayShortcut::Models => overlay == OverlayKind::Models,
+            OverlayShortcut::Dsh => matches!(overlay, OverlayKind::Dsh | OverlayKind::Login),
+            OverlayShortcut::Params => overlay == OverlayKind::Params,
+            OverlayShortcut::Usage => overlay == OverlayKind::Usage,
+            OverlayShortcut::Permissions => overlay == OverlayKind::Permissions,
+            OverlayShortcut::Queue => overlay == OverlayKind::Queue,
+            OverlayShortcut::QueueQuick => overlay == OverlayKind::QueueQuick,
+            OverlayShortcut::Rounds => overlay == OverlayKind::Rounds,
+            OverlayShortcut::InputHistory => overlay == OverlayKind::InputHistory,
+            OverlayShortcut::RecentCommands => overlay == OverlayKind::RecentCommands,
+            OverlayShortcut::Commands => overlay == OverlayKind::Commands,
+            OverlayShortcut::Upload => matches!(overlay, OverlayKind::UploadPicker | OverlayKind::AttachPath),
+        }
+    }
+
+    fn close_overlay_by_toggle(&mut self) {
+        if matches!(self.overlay, Some(OverlayKind::AttachPath)) {
+            self.attach_path_kind = None;
+            self.attach_path_editor.clear();
+        }
+        self.overlay = None;
     }
 
     pub fn handle_paste(&mut self, text: &str) {
@@ -160,7 +245,12 @@ impl App {
         }
         // 可配置的窗格聚焦快捷键（默认 Alt+1 执行结果 / Alt+2 思考 / Alt+3 工具 / Alt+4 系统命令行）
         if let Some(focus) = self.configured_pane_shortcut(&key) {
-            self.focus_pane(focus);
+            if self.pane_focus == focus {
+                // 再按一次关闭/收起当前窗口焦点并回到输入框（Alt+4 可再次展开系统命令行）。
+                self.focus_pane(PaneFocus::Input);
+            } else {
+                self.focus_pane(focus);
+            }
             return;
         }
         // 输入框快捷键（焦点在输入框）：

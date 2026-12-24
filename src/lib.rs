@@ -13,6 +13,7 @@ pub mod model;
 pub mod openai;
 pub mod permissions;
 pub mod providers;
+pub mod secret;
 pub mod session;
 pub mod strata;
 pub mod sysmon;

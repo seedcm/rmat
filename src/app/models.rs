@@ -190,8 +190,26 @@ impl App {
             self.model_run_seq = self.model_run_seq.saturating_add(1);
             let run_id = self.model_run_seq;
             started_labels.push(format!("{} · {}", target.label, target.model));
+            let model_key = if matches!(target.backend, BackendKind::Dsh) {
+                super::multi_model::endpoint_key(&target.backend, &self.canonical_dsh_model_key())
+            } else {
+                super::multi_model::endpoint_key(&target.backend, &target.model)
+            };
+            let selection = match &target.spec {
+                ParallelSpec::Dsh { selected_model, .. } => selected_model.clone(),
+                _ => None,
+            };
+            let (assistant_id, _) = self.prepare_parallel_model_run(
+                &target.backend,
+                &target.model,
+                &target.label,
+                selection.as_ref(),
+                &prompt,
+            );
             let run = ModelRun {
                 id: run_id,
+                model_key,
+                assistant_id,
                 backend: target.backend.clone(),
                 label: target.label.clone(),
                 model: target.model.clone(),
@@ -250,6 +268,8 @@ impl App {
                                 .await
                                 .map_err(|e| format!("创建 DSH 并行会话失败：{e}"))?;
                             let sid = created.session_id;
+                            let _ =
+                                tx2.send(AppEvent::ModelRunDshSession { run_id, session_id: sid.clone() });
                             if !permission_preset.is_empty() {
                                 client
                                     .set_permission_preset(&sid, &permission_preset)
@@ -389,9 +409,21 @@ impl App {
     }
 
     pub(crate) fn handle_model_run_stream(&mut self, run_id: u64, item: ChatStreamItem) {
+        let Some((model_key, assistant_id, backend)) = self
+            .model_runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .map(|r| (r.model_key.clone(), r.assistant_id.clone(), r.backend.clone()))
+        else {
+            return;
+        };
+        if !assistant_id.is_empty() {
+            self.model_space_run_stream(run_id, &model_key, &assistant_id, &item);
+        }
         let Some(run) = self.model_runs.iter_mut().find(|r| r.id == run_id) else {
             return;
         };
+        let _ = backend;
         match item {
             ChatStreamItem::Content(text) => run.content.push_str(&text),
             ChatStreamItem::Reasoning(text) => run.reasoning.push_str(&text),
@@ -419,8 +451,8 @@ impl App {
         total_tokens: Option<u64>,
     ) {
         if let Some(run) = self.model_runs.iter_mut().find(|r| r.id == run_id) {
-            run.content = content;
-            run.reasoning = reasoning;
+            run.content = content.clone();
+            run.reasoning = reasoning.clone();
             if prompt_tokens.is_some() {
                 run.prompt_tokens = prompt_tokens;
             }
@@ -431,6 +463,22 @@ impl App {
                 run.total_tokens = total_tokens;
             }
         }
+        if let Some((model_key, assistant_id)) = self
+            .model_runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .map(|r| (r.model_key.clone(), r.assistant_id.clone()))
+            && !assistant_id.is_empty()
+        {
+            let update = super::multi_model::ModelSpaceRunUpdate {
+                content: &content,
+                reasoning: &reasoning,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            };
+            self.model_space_run_update(run_id, &model_key, &assistant_id, &update);
+        }
     }
 
     pub(crate) fn handle_model_run_done(&mut self, run_id: u64, result: Result<ChatOutcome, String>) {
@@ -440,6 +488,9 @@ impl App {
             return;
         };
         let elapsed_ms = self.model_runs[idx].started_at.elapsed().as_millis() as u64;
+        let run_model_key = self.model_runs[idx].model_key.clone();
+        let run_assistant_id = self.model_runs[idx].assistant_id.clone();
+        let run_backend = self.model_runs[idx].backend.clone();
         let (status, content, label, model, error, _usage) = match result {
             Ok(outcome) => {
                 let content = if outcome.content.trim().is_empty() && outcome.reasoning.trim().is_empty() {
@@ -496,7 +547,9 @@ impl App {
             .unwrap_or_else(|| estimate_tokens(&run.content) as u64);
         let elapsed_text = fmt_duration_ms(elapsed_ms);
         let model_text = if model.trim().is_empty() { label.clone() } else { format!("{label} · {model}") };
-        let message = if let Some(err) = error {
+        let recorded_content = if error.is_none() { Some(content.clone()) } else { None };
+        let recorded_error = error.clone();
+        let message = if let Some(err) = error.as_deref() {
             format!("【并行模型 {model_text} 失败 · {elapsed_text}】{err}")
         } else {
             let tps =
@@ -506,7 +559,7 @@ impl App {
                 out.push_str("\n…（并行结果过长已截断）");
                 out
             } else {
-                content
+                content.clone()
             };
             format!(
                 "【并行模型 {model_text} 完成 · {elapsed_text} · {} tok{}】\n{}",
@@ -516,11 +569,25 @@ impl App {
             )
         };
         let completed = status == ModelRunStatus::Completed;
+        let mut recorded = false;
+        if !run_assistant_id.is_empty() {
+            let usage = _usage;
+            let outcome = super::multi_model::ModelSpaceRunOutcome {
+                content: recorded_content,
+                reasoning: Some(self.model_runs[idx].reasoning.clone()),
+                usage,
+                error: recorded_error,
+                elapsed_ms,
+            };
+            recorded = self.model_space_run_finish(&run_model_key, &run_assistant_id, &run_backend, outcome);
+        }
         self.prune_model_runs();
-        self.push_system_notice(message);
+        if !recorded {
+            self.push_system_notice(message);
+        }
         self.toast(
             if completed { ToastLevel::Success } else { ToastLevel::Warn },
-            format!("并行模型 {model_text} 已返回"),
+            format!("并行模型 {model_text} 已返回（记录已写入对应模型会话）"),
         );
     }
 
@@ -919,6 +986,8 @@ mod tests {
         // 后台并行运行：流式内容与用量实时更新，完成后写入当前会话
         app.model_runs.push(ModelRun {
             id: 1,
+            model_key: "provider:p::mock-a".into(),
+            assistant_id: String::new(),
             backend: BackendKind::Provider("p".into()),
             label: "模型 A".into(),
             model: "mock-a".into(),

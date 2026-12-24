@@ -13,7 +13,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, DshConnStatus, ModelStatusEntry, ModelStatusTone, OverlayKind, PaneFocus, ToastLevel, UiRects,
+    App, ConnectedModel, DshConnStatus, ModelStatusEntry, ModelStatusTone, OverlayKind, PaneFocus,
+    ToastLevel, UiRects,
 };
 use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
 use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, ToolCallStatus, request_timing};
@@ -112,21 +113,41 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let left_col = Rect::new(body.x, body.y, left_w, body.height);
     let right_col = Rect::new(body.x + left_w, body.y, right_w, body.height);
 
-    // 左列：焦点在「执行过程与结果」时纵向展开占满左列（隐藏排队区/输入框），失焦后恢复默认布局。
+    // 左列顶部：所有已连接/运行中的模型列表；下方为执行结果/排队区/输入框。
+    let connected_models = app.connected_models();
+    let models_h = if connected_models.is_empty() {
+        0
+    } else {
+        ((connected_models.len() as u16).min(6) + 2).min(left_col.height.saturating_sub(6)).max(3)
+    };
+    let (models_area, left_content) = if models_h > 0 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(models_h), Constraint::Min(3)])
+            .split(left_col);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, left_col)
+    };
+
+    // 左列内容区：焦点在「执行过程与结果」时纵向展开占满内容区（隐藏排队区/输入框），失焦后恢复默认布局。
     let expand_results = app.pane_focus == PaneFocus::Results;
     let (results_area, queue_area, input_area) = if expand_results {
-        (left_col, None, Rect::default())
+        (left_content, None, Rect::default())
     } else {
         let raw_queue_h = queue_panel_height(app);
-        let queue_h =
-            if raw_queue_h > 0 { raw_queue_h.min(body.height.saturating_sub(input_h + 3)) } else { 0 };
+        let queue_h = if raw_queue_h > 0 {
+            raw_queue_h.min(left_content.height.saturating_sub(input_h + 3))
+        } else {
+            0
+        };
         let mut constraints = vec![Constraint::Min(3)];
         if queue_h > 0 {
             constraints.push(Constraint::Length(queue_h));
         }
         constraints.push(Constraint::Length(input_h));
         let left_chunks =
-            Layout::default().direction(Direction::Vertical).constraints(constraints).split(left_col);
+            Layout::default().direction(Direction::Vertical).constraints(constraints).split(left_content);
         let results = left_chunks[0];
         let queue = (queue_h > 0).then(|| left_chunks[1]);
         let input = left_chunks[1 + usize::from(queue_h > 0)];
@@ -137,6 +158,9 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
 
     draw_header(frame, header_area, app, p);
     draw_model_status_panel(frame, panel_area, app, p, &model_entries);
+    if let Some(area) = models_area {
+        draw_connected_models_pane(frame, area, app, p, &connected_models);
+    }
     let messages = app.active_messages().to_vec();
     draw_results_pane(frame, results_area, &messages, app, p);
     if let Some(area) = queue_area {
@@ -151,6 +175,92 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     if app.overlay.is_none() && app.pane_focus == PaneFocus::Input {
         draw_command_popup(frame, body, input_area, app, p);
     }
+}
+
+fn draw_connected_models_pane(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    p: &Palette,
+    models: &[ConnectedModel],
+) {
+    if area.width == 0 || area.height < 2 {
+        return;
+    }
+    let connected = models.iter().filter(|m| m.connected).count();
+    let running = models.iter().filter(|m| m.running).count();
+    let active_key = app.active_model_key();
+    let title = format!(" 模型列表 · 已连接 {connected} · 运行中 {running} · Alt+. / Alt+, 切换 ");
+    let border = if running > 0 { p.accent2 } else { p.border };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(p.panel).fg(p.text))
+        .title(Span::styled(
+            truncate_display(&title, area.width.saturating_sub(2) as usize),
+            Style::default().fg(border).bg(p.panel).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let slots = inner.height as usize;
+    let overflow = models.len() > slots && slots >= 2;
+    let take_n = if overflow { slots - 1 } else { slots };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for model in models.iter().take(take_n) {
+        let is_active = model.key == active_key;
+        let marker = if is_active { "▶" } else { " " };
+        let (icon, icon_color) = if model.running {
+            (spinner_frame(app.tick).to_string(), p.accent)
+        } else if model.connected {
+            ("●".to_string(), p.green)
+        } else {
+            ("○".to_string(), p.muted)
+        };
+        let status = if model.running {
+            "运行中"
+        } else if model.connected {
+            "已连接"
+        } else {
+            "未连接"
+        };
+        let project = if model.project_path.trim().is_empty() {
+            String::new()
+        } else {
+            let name = std::path::Path::new(model.project_path.trim())
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| model.project_path.clone());
+            format!(" · 项目 {}", truncate_display(&name, 14))
+        };
+        let text = format!(" {marker} {icon} {} · {} [{}]{}", model.label, model.model, status, project);
+        let text = truncate_display(&text, width);
+        let style = if is_active {
+            Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD)
+        } else if model.running {
+            Style::default().fg(p.accent).bg(p.panel)
+        } else if model.connected {
+            Style::default().fg(p.text).bg(p.panel)
+        } else {
+            Style::default().fg(p.muted).bg(p.panel)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+        let _ = icon_color;
+    }
+    if overflow {
+        lines.push(Line::from(Span::styled(
+            truncate_display(
+                &format!("… 其余 {} 个模型（Alt+. / Alt+, 可循环切换）", models.len() - take_n),
+                width,
+            ),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), inner);
 }
 
 fn draw_model_status_panel(
@@ -654,39 +764,14 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         (inner.height as usize).saturating_sub(used).saturating_sub(footer_height + 1).max(1);
     lines.extend(local_lines.into_iter().take(avail_sessions));
 
-    // 底部提示
+    // 底部提示：统一的两列固定宽度网格（键帽 4 列、标签 6 列，F1..F10 纵向对齐）
     let footer = vec![
         Line::from(Span::styled("─".repeat(w), Style::default().fg(p.border))),
-        Line::from(vec![
-            key_span("F1", p),
-            Span::styled(" 帮助  ", Style::default().fg(p.muted)),
-            key_span("F4", p),
-            Span::styled(" Strata", Style::default().fg(p.muted)),
-        ]),
-        Line::from(vec![
-            key_span("F2", p),
-            Span::styled(" 后端  ", Style::default().fg(p.muted)),
-            key_span("F5", p),
-            Span::styled(" 模型", Style::default().fg(p.muted)),
-        ]),
-        Line::from(vec![
-            key_span("F3", p),
-            Span::styled(" 历史  ", Style::default().fg(p.muted)),
-            key_span("F7", p),
-            Span::styled(" 参数", Style::default().fg(p.muted)),
-        ]),
-        Line::from(vec![
-            key_span("F6", p),
-            Span::styled(" DSH ", Style::default().fg(p.muted)),
-            key_span("F8", p),
-            Span::styled(" 用量", Style::default().fg(p.muted)),
-        ]),
-        Line::from(vec![
-            key_span("F9", p),
-            Span::styled(" 权限  ", Style::default().fg(p.muted)),
-            key_span("F10", p),
-            Span::styled(" 队列", Style::default().fg(p.muted)),
-        ]),
+        sidebar_footer_row("F1", "帮助", "F2", "后端", p),
+        sidebar_footer_row("F3", "历史", "F4", "Strata", p),
+        sidebar_footer_row("F5", "模型", "F6", "DSH", p),
+        sidebar_footer_row("F7", "参数", "F8", "用量", p),
+        sidebar_footer_row("F9", "权限", "F10", "队列", p),
     ];
     for (offset, line) in lines.into_iter().enumerate() {
         let y = inner.y + offset as u16;
@@ -706,8 +791,33 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     }
 }
 
-fn key_span(key: &'static str, p: &Palette) -> Span<'static> {
-    Span::styled(format!(" {key} "), Style::default().fg(p.bg).bg(p.border).add_modifier(Modifier::BOLD))
+fn sidebar_footer_key(key: &'static str, p: &Palette) -> Span<'static> {
+    let raw = if key.len() >= 3 { format!("{key} ") } else { format!(" {key} ") };
+    Span::styled(raw, Style::default().fg(p.bg).bg(p.border).add_modifier(Modifier::BOLD))
+}
+
+fn sidebar_footer_label(label: &'static str, p: &Palette) -> Span<'static> {
+    let width = UnicodeWidthStr::width(label);
+    let padded = if width < 6 { format!("{label}{}", " ".repeat(6 - width)) } else { label.to_string() };
+    Span::styled(padded, Style::default().fg(p.muted))
+}
+
+fn sidebar_footer_row(
+    k1: &'static str,
+    l1: &'static str,
+    k2: &'static str,
+    l2: &'static str,
+    p: &Palette,
+) -> Line<'static> {
+    Line::from(vec![
+        sidebar_footer_key(k1, p),
+        Span::raw(" "),
+        sidebar_footer_label(l1, p),
+        Span::raw(" "),
+        sidebar_footer_key(k2, p),
+        Span::raw(" "),
+        sidebar_footer_label(l2, p),
+    ])
 }
 
 fn sidebar_session_count(app: &App) -> usize {
@@ -3097,4 +3207,28 @@ fn metric_row_temp(
         Span::styled(temp_text, Style::default().fg(temp_color).add_modifier(Modifier::BOLD)),
     ];
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod footer_tests {
+    use super::*;
+    use crate::theme::ThemeKind;
+
+    #[test]
+    fn sidebar_footer_rows_use_fixed_aligned_columns() {
+        let p = ThemeKind::Aurora.palette();
+        let rows = [
+            sidebar_footer_row("F1", "帮助", "F2", "后端", &p),
+            sidebar_footer_row("F3", "历史", "F4", "Strata", &p),
+            sidebar_footer_row("F5", "模型", "F6", "DSH", &p),
+            sidebar_footer_row("F7", "参数", "F8", "用量", &p),
+            sidebar_footer_row("F9", "权限", "F10", "队列", &p),
+        ];
+        for line in rows {
+            let widths: Vec<usize> =
+                line.spans.iter().map(|span| UnicodeWidthStr::width(span.content.as_ref())).collect();
+            assert_eq!(widths, vec![4, 1, 6, 1, 4, 1, 6], "F1..F10 键帽与标签需纵向对齐");
+            assert_eq!(widths.iter().sum::<usize>(), 23);
+        }
+    }
 }

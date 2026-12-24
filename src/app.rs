@@ -9,12 +9,14 @@ mod events;
 mod keys;
 mod models;
 mod mouse;
+mod multi_model;
 pub(crate) mod perm;
 mod project;
 mod queue;
 mod restore;
 mod selection;
 mod session_ops;
+pub use self::multi_model::{ConnectedModel, ModelRuntime, ModelWorkspace};
 mod terminal;
 pub use self::terminal::TerminalPane;
 mod voice;
@@ -121,6 +123,8 @@ pub enum ModelRunStatus {
 #[derive(Debug, Clone)]
 pub struct ModelRun {
     pub id: u64,
+    pub model_key: String,
+    pub assistant_id: String,
     pub backend: BackendKind,
     pub label: String,
     pub model: String,
@@ -138,7 +142,7 @@ pub struct ModelRun {
     pub finished_at: Option<i64>,
 }
 
-/// 主界面焦点：输入框或三个可滚动窗格（Shift+←/→ 循环切换）。
+/// 主界面焦点：输入框、三个内容窗口（Alt+1..4 开关/点击切换）或系统终端。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneFocus {
     Input,
@@ -226,6 +230,26 @@ pub enum OverlayKind {
     RecentCommands,
     UploadPicker,
     AttachPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayShortcut {
+    Help,
+    Backends,
+    Sessions,
+    Strata,
+    Models,
+    Dsh,
+    Params,
+    Usage,
+    Permissions,
+    Queue,
+    QueueQuick,
+    Rounds,
+    InputHistory,
+    RecentCommands,
+    Commands,
+    Upload,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -696,6 +720,10 @@ pub enum AppEvent {
         run_id: u64,
         result: Result<ChatOutcome, String>,
     },
+    ModelRunDshSession {
+        run_id: u64,
+        session_id: String,
+    },
     VoicePartial {
         seq: u64,
         result: Result<String, String>,
@@ -725,6 +753,7 @@ pub enum AppEvent {
     },
     DshLoadFailed(String),
     DshSessionCreated {
+        turn_seq: u64,
         session_id: String,
     },
     DshTurnUpdate {
@@ -846,6 +875,12 @@ pub struct App {
     pub local_generating: bool,
     pub local_task: Option<JoinHandle<()>>,
     pub local_seq: u64,
+    /// 当前活动本地请求序号（切换模型后用于区分前后台事件）。
+    pub active_local_seq: u64,
+    /// 各模型独立项目/会话/运行时工作区。
+    pub model_spaces: HashMap<String, ModelWorkspace>,
+    /// 模型工作区到会话存储的持久化引用。
+    pub model_workspace_links: HashMap<String, ModelWorkspaceState>,
     pub last_tps: Option<f64>,
 
     // Strata 控制面
@@ -875,6 +910,8 @@ pub struct App {
     pub dsh_loading_session: bool,
     pub dsh_connect_seq: u64,
     pub dsh_turn_seq: u64,
+    /// 当前活动 DSH 回合序号（切换模型后用于区分前后台事件）。
+    pub active_dsh_turn_seq: u64,
     pub login_in_progress: bool,
     pub login_form: LoginForm,
     pub dsh_account_info: DshAccountInfo,
@@ -1041,6 +1078,19 @@ impl App {
         let login_form = LoginForm::build(dsh_account.as_ref(), &config.dsh.url);
 
         let store = SessionStore::new(paths.sessions_dir());
+        let saved_ws = load_workspace_state(&paths.workspace_file());
+        let model_workspace_links: HashMap<String, ModelWorkspaceState> = saved_ws
+            .as_ref()
+            .map(|w| w.model_workspaces.iter().cloned().map(|m| (m.key.clone(), m)).collect())
+            .unwrap_or_default();
+        for link in model_workspace_links.values() {
+            if !link.local_project_path.trim().is_empty() {
+                store.register_project(&link.local_project_path);
+            }
+            if !link.dsh_project_path.trim().is_empty() {
+                store.register_project(&link.dsh_project_path);
+            }
+        }
         let restore = restore::build_restore_plan(&paths, &config, &store);
         let local_sessions = store.list();
         let local_session = restore.local_session;
@@ -1109,6 +1159,9 @@ impl App {
             local_generating: false,
             local_task: None,
             local_seq: 0,
+            active_local_seq: 0,
+            model_spaces: HashMap::new(),
+            model_workspace_links,
             last_tps: None,
             strata,
             strata_status: StrataStatus::default(),
@@ -1134,6 +1187,7 @@ impl App {
             dsh_loading_session: false,
             dsh_connect_seq: 0,
             dsh_turn_seq: 0,
+            active_dsh_turn_seq: 0,
             login_in_progress: false,
             login_form,
             dsh_account_info: DshAccountInfo::default(),
@@ -1293,6 +1347,21 @@ impl App {
         for (_, task) in self.model_run_tasks.drain() {
             task.abort();
         }
+        for space in self.model_spaces.values_mut() {
+            if let Some(task) = space.runtime.local_task.take() {
+                task.abort();
+            }
+            if let Some(task) = space.runtime.dsh_task.take() {
+                task.abort();
+            }
+            if let Some(session) = space.local_session.as_mut()
+                && session.has_conversation()
+            {
+                session.touch();
+                let _ = self.store.save(session);
+            }
+        }
+        self.refresh_model_workspace_links();
         if self.local_generating {
             if let Some(msg) = self.local_session.messages.iter_mut().rev().find(|m| m.pending) {
                 msg.pending = false;
@@ -2304,6 +2373,7 @@ impl App {
         self.tool_scroll = 0;
         self.local_seq += 1;
         let seq = self.local_seq;
+        self.active_local_seq = seq;
         self.local_generating = true;
         self.local_task = None;
         self.local_tool_turn = Some(LocalToolTurn {
@@ -2330,6 +2400,7 @@ impl App {
         }
         self.cancel_local_tool_state();
         self.local_generating = false;
+        self.active_local_seq = 0;
         self.local_seq += 1;
         if let Some(msg) = self.local_session.messages.iter_mut().rev().find(|m| m.pending) {
             msg.pending = false;
@@ -2733,6 +2804,7 @@ impl App {
         self.dsh_turn_seq += 1;
         let turn_seq = self.dsh_turn_seq;
         self.dsh_polling = true;
+        self.active_dsh_turn_seq = turn_seq;
         self.dsh_run_state = DshRunState { running: true, ..Default::default() };
         let attachments = std::mem::take(&mut self.pending_attachments);
         let mut prompt_text = text.clone();
@@ -2771,7 +2843,7 @@ impl App {
                 None => match client.create_session(cwd.as_deref()).await {
                     Ok(created) => {
                         let sid = created.session_id.clone();
-                        let _ = tx.send(AppEvent::DshSessionCreated { session_id: sid.clone() });
+                        let _ = tx.send(AppEvent::DshSessionCreated { turn_seq, session_id: sid.clone() });
                         if let Some(sel) = selected_model.as_ref() {
                             let same = catalog_default.as_ref().is_some_and(|d| {
                                 d.provider == sel.provider
@@ -4544,6 +4616,235 @@ mod tests {
         assert_eq!(app.tool_scroll, 2);
         assert_eq!(app.overlay, None);
         assert!(!app.voice.recording);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn multi_model_workspaces_keep_projects_sessions_and_switch_with_ctrl_tab() {
+        use crate::openai::OpenAiModel;
+        use crate::providers::ProviderSource;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let make_provider = |id: &str, model: &str| ProviderState {
+            config: ProviderConfig {
+                id: id.into(),
+                name: format!("提供方 {id}"),
+                kind: ProviderKind::Online,
+                base_url: "http://127.0.0.1:9/v1".into(),
+                default_model: model.into(),
+                models: vec![model.into()],
+                ..Default::default()
+            },
+            source: ProviderSource::Configured,
+            reachable: true,
+            models: vec![OpenAiModel { id: model.into(), context_length: None }],
+            error: None,
+            api_key_configured: true,
+            latency_ms: None,
+        };
+        app.providers = vec![make_provider("p1", "mock-a"), make_provider("p2", "mock-b")];
+        app.provider_choices.insert("p1".into(), "mock-a".into());
+        app.provider_choices.insert("p2".into(), "mock-b".into());
+
+        let proj_strata = root.join("proj-strata");
+        let proj_p1 = root.join("proj-p1");
+        let proj_p2 = root.join("proj-p2");
+        app.set_current_project_path(proj_strata.to_str().unwrap());
+        app.local_session.messages.push(Message::user("strata 问题"));
+        app.local_session.messages.push(Message::assistant("strata 回答"));
+        app.save_local_session();
+
+        let models = app.connected_models();
+        assert_eq!(models.len(), 3);
+        assert_eq!(app.active_model_key(), "strata::local");
+        assert!(models.iter().any(|m| m.key == "provider:p1::mock-a"));
+        assert!(models.iter().any(|m| m.key == "provider:p2::mock-b"));
+
+        // Ctrl+Tab 切到提供方 p1：独立会话与新项目
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert_eq!(app.backend, BackendKind::Provider("p1".into()));
+        assert_eq!(app.active_model_key(), "provider:p1::mock-a");
+        assert_eq!(app.local_session.backend, "provider:p1");
+        assert_eq!(app.local_session.model, "mock-a");
+        assert!(app.local_session.messages.is_empty());
+        app.set_current_project_path(proj_p1.to_str().unwrap());
+        app.local_session.messages.push(Message::user("p1 问题"));
+        app.local_session.messages.push(Message::assistant("p1 回答"));
+        app.save_local_session();
+
+        // 再按 Alt+. 切到 p2
+        app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert_eq!(app.active_model_key(), "provider:p2::mock-b");
+        app.set_current_project_path(proj_p2.to_str().unwrap());
+        app.local_session.messages.push(Message::user("p2 问题"));
+        app.local_session.messages.push(Message::assistant("p2 回答"));
+        app.save_local_session();
+
+        // Alt+, 回到 p1：项目/会话/消息保持独立
+        app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));
+        assert_eq!(app.active_model_key(), "provider:p1::mock-a");
+        assert_eq!(app.local_session.project_path, proj_p1.to_string_lossy());
+        assert!(app.local_session.messages.iter().any(|m| m.content == "p1 回答"));
+        assert!(!app.local_session.messages.iter().any(|m| m.content == "p2 回答"));
+
+        // 切回 Strata：原项目/会话仍在
+        app.switch_to_model(&app.connected_models()[0].clone());
+        assert_eq!(app.backend, BackendKind::Strata);
+        assert_eq!(app.local_session.project_path, proj_strata.to_string_lossy());
+        assert!(app.local_session.messages.iter().any(|m| m.content == "strata 回答"));
+
+        // 后台运行：Strata 生成中切到 p1，运行状态保留；后台完成事件写回 Strata 工作区
+        app.local_generating = true;
+        app.active_local_seq = 77;
+        let old_sid = app.local_session.id.clone();
+        let assistant = Message::assistant_pending("local");
+        let assistant_id = assistant.id.clone();
+        app.local_session.messages.push(assistant);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert_eq!(app.active_model_key(), "provider:p1::mock-a");
+        assert!(!app.local_generating);
+        let strata_space = app.model_spaces.get("strata::local").expect("parked strata space");
+        assert!(strata_space.runtime.local_generating);
+        assert!(app.connected_models().iter().any(|m| m.key == "strata::local" && m.running));
+
+        let outcome = ChatOutcome { content: "后台模型完成".into(), ..Default::default() };
+        app.handle_local_done(77, old_sid.clone(), assistant_id.clone(), Ok(outcome));
+        let strata_space = app.model_spaces.get("strata::local").unwrap();
+        assert!(!strata_space.runtime.local_generating);
+        let done = strata_space
+            .local_session
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.id == assistant_id)
+            .unwrap();
+        assert_eq!(done.content, "后台模型完成");
+        assert!(!app.connected_models().iter().any(|m| m.key == "strata::local" && m.running));
+
+        // 切回 Strata 可见后台结果
+        app.switch_to_model(&app.connected_models()[0].clone());
+        assert!(app.local_session.messages.iter().any(|m| m.content == "后台模型完成"));
+
+        // 重启后仍可按模型恢复项目和会话
+        let p2 = app.connected_models().into_iter().find(|m| m.key == "provider:p2::mock-b").unwrap();
+        app.switch_to_model(&p2);
+        app.save_workspace_state();
+        let paths = app.paths.clone();
+        let config = app.config.clone();
+        app.shutdown();
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let mut restored = App::new(paths, config, tx2);
+        let p2_restored =
+            restored.connected_models().into_iter().find(|m| m.key == "provider:p2::mock-b").unwrap();
+        restored.switch_to_model(&p2_restored);
+        assert_eq!(restored.active_model_key(), "provider:p2::mock-b");
+        assert_eq!(restored.local_session.project_path, proj_p2.to_string_lossy());
+        assert!(restored.local_session.messages.iter().any(|m| m.content == "p2 回答"));
+        restored.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_shortcut_toggles_panels_and_alt4_opens_closes_terminal() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let press = |app: &mut App, code: KeyCode, mods: KeyModifiers| {
+            app.handle_key(KeyEvent::new(code, mods));
+        };
+        // F1..F10 面板：按一次打开，再按一次关闭；Esc 也可关闭
+        let panels = [
+            (KeyCode::F(1), OverlayKind::Help),
+            (KeyCode::F(2), OverlayKind::Backends),
+            (KeyCode::F(4), OverlayKind::Strata),
+            (KeyCode::F(5), OverlayKind::Models),
+            (KeyCode::F(6), OverlayKind::Login),
+            (KeyCode::F(7), OverlayKind::Params),
+            (KeyCode::F(8), OverlayKind::Usage),
+            (KeyCode::F(9), OverlayKind::Permissions),
+        ];
+        for (code, expected) in panels {
+            press(&mut app, code, KeyModifiers::NONE);
+            assert_eq!(app.overlay, Some(expected), "open {expected:?}");
+            press(&mut app, code, KeyModifiers::NONE);
+            assert_eq!(app.overlay, None, "toggle close {expected:?}");
+            press(&mut app, code, KeyModifiers::NONE);
+            assert_eq!(app.overlay, Some(expected));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(app.overlay, None, "esc close {expected:?}");
+        }
+        // F10 排队管理需要队列非空
+        app.queue_next_id = 1;
+        app.queue.push(QueueItem {
+            id: 1,
+            text: "测试队列项".into(),
+            backend: BackendKind::Strata,
+            created_at: now_millis(),
+            attachments: Vec::new(),
+        });
+        press(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::Queue));
+        press(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+        assert_eq!(app.overlay, None);
+        press(&mut app, KeyCode::F(10), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.overlay, None);
+        app.queue.clear();
+        // 面板间快捷键切换（F1 打开帮助，再按 F8 切换为用量，不滞留在旧面板）
+        press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::Help));
+        press(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::Usage));
+        press(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+        assert_eq!(app.overlay, None);
+
+        // 输入框历史/命令/上传面板开关
+        app.editor.history = vec!["/help".into(), "你好".into()];
+        app.editor.clear();
+        press(&mut app, KeyCode::Up, KeyModifiers::ALT);
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        press(&mut app, KeyCode::Up, KeyModifiers::ALT);
+        assert_eq!(app.overlay, None);
+        press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        assert_eq!(app.overlay, None);
+        press(&mut app, KeyCode::Down, KeyModifiers::ALT);
+        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
+        press(&mut app, KeyCode::Down, KeyModifiers::ALT);
+        assert_eq!(app.overlay, None);
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(app.overlay, Some(OverlayKind::Commands));
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(app.overlay, None);
+        press(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(app.overlay, Some(OverlayKind::UploadPicker));
+        press(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(app.overlay, None);
+        press(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::AttachPath));
+        press(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.attach_path_kind, None);
+
+        // Alt+4：第一次打开/展开系统命令行，第二次关闭/收起回到输入框，可反复切换
+        assert_eq!(app.pane_focus, PaneFocus::Input);
+        for _ in 0..2 {
+            app.handle_editor_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
+            assert_eq!(app.pane_focus, PaneFocus::Terminal, "Alt+4 open");
+            app.handle_editor_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
+            assert_eq!(app.pane_focus, PaneFocus::Input, "Alt+4 close");
+        }
+        // Alt+1/2/3 同样是开关
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(app.pane_focus, PaneFocus::Results);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(app.pane_focus, PaneFocus::Input);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(app.pane_focus, PaneFocus::Tools);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(app.pane_focus, PaneFocus::Input);
         let _ = std::fs::remove_dir_all(&root);
     }
 

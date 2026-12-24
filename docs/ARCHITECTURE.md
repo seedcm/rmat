@@ -1,9 +1,13 @@
-# RMAT (RUST-MY-AI-TUI) 架构说明（v0.11）
+# RMAT (RUST-MY-AI-TUI) 架构说明（v0.12）
 
 ## 1. 设计目标
 
 - **本地优先**：默认后端是本地 Strata；只有主动登录 DSH、切换到在线模型提供方或显式配置远程提供方后才会访问远端。
 - **控制面而非重复造轮子**：RMAT 不内嵌推理引擎或模型权重；驱动本机 Strata，并把任何 OpenAI 兼容服务（在线或本地）视为可插拔提供方。
+- **模型前端而非推理后端**：RMAT 不内嵌推理引擎、模型权重或对外模型 API 服务；推理由外部本地运行时（Strata / Ollama / LM Studio / vLLM / llama.cpp）或在线服务（DSH / OpenAI 兼容提供方）完成。RMAT 负责连接端点、凭据管理、模型切换、会话/项目、Agent 工具与全部前端能力；`rmat-demo` 仅为开发演示 Mock。
+- **多模型并发与独立工作区**：每个模型端点（Strata / DSH / 自定义提供方）拥有独立项目地址、会话 ID、消息/思考/工具/记录；左列模型列表展示所有已连接/运行中模型，`Ctrl+Tab / Ctrl+Shift+Tab`、`Alt+. / Alt+,` 随时切换；切换时当前生成任务停放到工作区后台继续运行，后台完成写回所属模型会话；`/parallel` 广播任务分别写入各模型会话。
+- **凭据安全**：在线模型服务器地址/API key、DSH 地址/用户名/密码/token、Strata 地址/API key、MCP URL/headers 使用 AES-256-GCM 字段级认证加密（随机 nonce + AAD + 完整性校验）；主密钥优先系统 Secret Service，再回退 systemd-creds(host+TPM2) 与 0600 keyfile；旧明文自动迁移；配置/凭据 0600 原子写。
+- **单功能快捷键开关**：F1..F10、Alt+1..4、Alt+反引号、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+←/→ 等按一次打开/展开，再按一次关闭/收起；Esc 关闭弹层/取消语音；Alt+4 开关系统命令行。
 - **资源自适应**：启动时探测硬件并按显存档位推荐模型参数，写入配置；用户可随时手动覆盖。
 - **权限可控**：为在线 DSH 会话设定权限预设、审批策略、工具类别与工作区范围；权限预设通过主机 `/permission` 强制应用，审批请求在 RMAT 内弹出确认菜单。
 - **可排队、可回看、可带走**：模型运行中可继续提交需求，按编号排队并自动续跑；历史会话与 DSH 缓存可预览、离线查看；当前会话可重命名并可导出到用户指定路径；侧栏实时展示本机硬件占用。
@@ -18,8 +22,8 @@ src/
 ├── tui.rs         终端初始化、EventStream + mpsc + tick 循环、清理
 ├── app.rs         App 状态、构造、硬件/参数、提供方、Strata、DSH、历史、命令入口
 ├── app/
-│   ├── keys.rs    所有键位处理、输入编辑与 25 个弹层交互
-│   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名/语音事件）
+│   ├── keys.rs    所有键位处理、输入编辑、快捷键开关/模型切换与 25 个弹层交互
+│   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名/语音/后台模型事件路由）
 │   ├── queue.rs   排队、自动续跑、编辑/排序/删除、DSH 审批弹窗与回传
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
 │   ├── session_ops.rs  重命名当前会话与导出聊天记录
@@ -28,6 +32,7 @@ src/
 │   ├── agent.rs        Agent 模式、编程助手命令与 MCP 状态/命令
 │   ├── context.rs      附件上传（/attach 与 Alt+→ 面板暂存区）、上下文用量估算与上下文压缩
 │   ├── models.rs       多模型并行运行、模型状态与实时 token 统计
+│   ├── multi_model.rs  按模型隔离的项目/会话工作区、Ctrl+Tab/Alt+./Alt+, 切换、后台任务停放与事件路由
 │   ├── conversation.rs 项目对话明细文件夹写入（conversation.md + round-NNN-*.md）
 │   ├── selection.rs    思考/工具窗格选择、详情弹层与可配置聚焦快捷键（Shift+←/→ 已取消）
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
@@ -89,7 +94,7 @@ src/
 
 ### 5.4 权限控制
 
-- 配置：`[permissions]` 映射为 `PermissionsConfig`：dsh_preset、workspace、approval（ask/auto_allow/auto_deny）、allow_write/exec/network/other；`Config::load` 调用 `normalize()` 规整。
+- 配置：`UiConfig.pane_shortcuts: PaneShortcutsConfig { results, thinking, tools, terminal }`，默认 `alt+1/2/3/4`；`shortcut_matches` 解析 alt/ctrl/shift + 单字符/方向键/Home/End/PgUp/PgDn/Enter/Esc/Tab/F1–F12（要求修饰键精确匹配，Shift+数字不会聚焦），空值回退默认；`handle_editor_key` 匹配后切换焦点：同一窗格再次按相同快捷键回到 Input（Alt+4 开关系统命令行）；`Shift+←/→` 已取消。`handle_key` 优先处理模型切换（Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,、Alt+]）与单功能快捷键开关（当前弹层匹配再按关闭，否则可切换面板）。
 - 权限目录：DSH 连接时 `DshClient::permission_catalog()` 调用 `permissionPresets/catalog`，解析为 `DshPermissionCatalog`；失败使用内置 read-only/workspace-write/danger-full-access 回退。会话当前权限从 `session/list` 的 `projections.values.permissions.currentValue` 解析到 `DshSessionSummary.permission`。
 - 应用：`set_permission_preset` 调用 `commands/execute` 执行 `/permission <preset>`。
   - 在 F9 中切换预设：立即应用到当前 DSH 会话（有会话且已连接），成功后刷新会话列表；无会话/离线只保存配置并提示新会话生效。
@@ -267,10 +272,10 @@ src/
 
 ### 5.26 输入框方向键、历史有效输入/命令面板、排队快捷面板与窗口纵向展开
 
-- 输入框方向键与输入快捷键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`。`Shift+←/→` 已取消（直接忽略，不切换焦点/不移动光标）；`Shift+↑/↓` 仍打开历史有效输入记录/所有命令定义列表。输入框焦点下：`Alt+↑` 打开历史有效用户输入记录（`input_history_entries`），`Alt+↓` 打开最近有效命令（`RecentCommands`，Enter 直接执行），`Alt+←` 开始/停止语音输入，`Alt+→` 打开上传类型面板；非输入框焦点不触发（系统终端内透传给 Shell）。
+- 输入框方向键与输入快捷键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`。`Shift+←/→` 已取消（直接忽略，不切换焦点/不移动光标）；`Shift+↑/↓` 仍打开历史有效输入记录/所有命令定义列表。输入框焦点下：`Alt+↑` 打开历史有效用户输入记录（`input_history_entries`，再按关闭），`Alt+↓` 开放最近有效命令（`RecentCommands`，Enter 直接执行，再按关闭），`Alt+←` 开关语音输入（录音中停止/转写中取消，Esc 取消恢复），`Alt+→` 开关上传面板（UploadPicker/AttachPath，再按关闭）；非输入框焦点不触发（系统终端内透传给 Shell）。`overlay_shortcut_target` / `overlay_matches_shortcut` 统一实现 F1..F10、?、Alt+反引号、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 与当前弹层的开关/切换；`close_overlay_by_toggle` 清空 AttachPath 编辑与类型。
 - 历史后台同步与 Alt+↑/↓：`load_history/save_history` 不截断 200 条，完整保存所有提交命令；`InputEditor::push_history` 去重连续相同项后追加。`App::push_history` 写入数据目录 `input_history.json`（0600）并记录 mtime；`on_tick` 调用 `refresh_input_history_from_disk`，文件 mtime 变化时自动重载；命令菜单执行也会 push_history。`recent_valid_commands` 过滤未知斜杠命令；`Alt+↑` 将有效历史存入 `input_history_entries` 并打开 `InputHistory`（Enter 只复制完整内容到输入框）；`Alt+↓` 调用 `open_recent_commands_overlay`，按执行顺序（旧→新）存入 `recent_commands_entries`，默认选中最末，`RecentCommands` 渲染 #001.. 编号与预览，Enter 写回输入框并调用 `handle_enter` 直接执行；`Shift+↑/↓` 保留兼容。
 - 排队快捷面板与 b 绑定移动：`OverlayKind::QueueQuick`（总弹层 25 个）由 ``Alt+` `` 在 `handle_editor_key` 最前分支打开；字段 `queue_picker_selected/actions/action/move_mode/move_origin`。列表显示 `#执行序号` 并按从上到下执行；Enter 操作面板：`x/1` 取消移除、`a/3` 直接移到队尾、`b/2` 或选中「往上插队」进入 `move_mode`（记录 origin；↑/↓ 或 j/k 与相邻项 `swap` 并移动光标，可上可下任意行；Enter 确认保留当前位置；Esc 把当前项移回 origin 恢复原顺序）。确认/取消后同步 `queue_selected` 与固定区/F10 编号；空队列自动关闭。`dispatch_next_queued` 始终从 `queue.remove(0)` 取队首，保持 #1→#N 从上到下执行。
-- 窗口展开：`draw_wide_main` 左列 55% / 右列 45%；`pane_focus == Results` 时结果占满左列并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键；`Shift+←/→` 已取消。
+- 窗口展开与左列模型列表：`draw_wide_main` 左列 55% / 右列 45%；左列顶部先切出「模型列表」面板（`draw_connected_models_pane`，高度 `min(模型数,6)+2`，显示已连接/运行中/当前模型与项目），下方内容区再按 `Results` / 排队区 / 输入框布局；`pane_focus == Results` 时结果占满左列内容区并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键；`Alt+1..4` 为开关（再次按下收起回 Input）。侧栏底部 F1–F10 使用固定宽度两列网格（`sidebar_footer_key` 4 列 + `sidebar_footer_label` 6 列），F8 与其余行纵向对齐。
 
 ### 5.27 品牌 RMAT、路径迁移与全 Rust 实现
 
@@ -286,28 +291,48 @@ src/
 - 上传面板：`OverlayKind::UploadPicker`（`draw_upload_picker`）↑↓/j/k/Tab/1-3 选择 文件/图像/音频，Enter 进入 `OverlayKind::AttachPath`（`draw_attach_path`）；`attach_path_editor` 支持字符/粘贴/方向键/Home/End/Delete/Ctrl+U/K/W/A/E/C、Shift+Enter/Alt+Enter 换行；Enter 调用 `submit_attach_paths`，按行拆分路径、`load_attachment_for_staging` 校验扩展名类型（与所选类别一致）与 12 MiB/8 个限制，全部加入 `pending_attachments` 暂存区并关闭面板；失败保留面板并提示。附件类型/暂存区显示在输入框标题与两个面板底部。
 - 事件与快捷键：`handle_editor_key` 的输入框 Alt+方向键分支处理 ↑ 历史有效记录 / ↓ 最近有效命令 / ← 语音 / → 上传；`Shift+←/→` 在 shift 分支直接 return 取消；`Shift+↑/↓` 保持不变。`handle_paste` 在 `AttachPath` 中写入 `attach_path_editor`。
 
+### 5.29 多模型并发工作区与模型切换
+
+- 模型键与工作区：`multi_model.rs` 定义 `endpoint_key(backend, model)` = `strata::<model>` / `dsh::<model>` / `provider:<id>::<model>`、`ModelWorkspace`、`ModelRuntime` 与 `ConnectedModel`；`App.model_spaces: HashMap<String, ModelWorkspace>` 缓存各模型本地 `Session` 快照、DSH 会话/缓存/项目与运行时。`App.model_workspace_links` 与 `WorkspaceState { active_model_key, model_workspaces: Vec<ModelWorkspaceState> }` 持久化各模型项目、会话 ID、DSH 会话/模型引用；会话正文仍保存在 `SessionStore`（项目 `.rmat/sessions` 或全局目录）。
+- 模型列表与切换：`App.connected_models()` 汇总本地 Strata（已连接或已有工作区）、在线 DSH（已连接或已有工作区）、已启用可达/当前/已有工作区的自定义提供方，以及已保存但离线的工作区；`draw_connected_models_pane` 绘制在左列顶部。`Ctrl+Tab / Ctrl+Shift+Tab`、`Alt+. / Alt+,`、`Alt+]` 调用 `cycle_connected_model` → `switch_to_model`：`save_active_model_space` 先把当前模型会话/DSH 缓存/运行时（含未完成生成任务）存入其工作区并更新链接；再载入目标工作区（`build_workspace_for_target` 从链接/SessionStore/DSH 缓存恢复项目、会话、消息），切换 `backend/selected_local_model/provider_choices/dsh_selected_model`、重设滚动/思考视图并同步终端 cwd；切换不阻塞进行中的生成。
+- 后台路由：活动序号 `active_local_seq` / `active_dsh_turn_seq` 区分活动与停放工作区；`LocalStream/LocalDone` 不匹配活动会话时由 `route_background_local_stream` / `handle_background_local_done` 更新停放工作区会话并持久化（后台返回交互式工具调用时跳过并标记错误）；`LocalToolDone` 仅活动序列处理。DSH `DshSessionCreated{turn_seq}`、`DshTurnUpdate`、`DshTurnFinished` 不匹配活动回合时路由到 `handle_background_dsh_*`，更新工作区消息、缓存与链接。切回停放模型时恢复其 runtime，活动事件继续使用原处理器与完整工具/Agent 循环。
+- /parallel 集成：`start_parallel_runs` 为每个目标模型计算 `model_key` 并调用 `prepare_parallel_model_run` 在对应工作区追加用户需求 + 待完成助手消息；`ModelRun` 增加 `model_key` / `assistant_id`，流式/更新/完成通过 `model_space_run_stream/update/finish` 写入该模型会话；DSH 并行创建远端会话后发送 `ModelRunDshSession` 回填工作区会话 ID；无法定位工作区时回退当前会话系统消息。左列模型列表的运行状态汇总活动运行、工作区 runtime 与 `ModelRun` Running 记录。
+
+### 5.30 凭据加密与密钥托管
+
+- 模块 `src/secret.rs`：`encrypt_for_file(path, plaintext)` / `decrypt_for_file` / `is_encrypted` / `key_backend_hint`；使用 `ring::aead::AES_256_GCM`，密文前缀 `rmat-enc:v1:`，载荷 `base64(nonce(12)||ciphertext||tag)`，随机 nonce、AAD `rmat-secret-v1`，解密认证失败或篡改直接报错。
+- 主密钥解析 `resolve_key`：优先 `RMAT_MASTER_KEY` 环境变量（32 字节 base64 或 64 位 hex）；否则用 `secret-tool` 读写 Secret Service（service=rmat account=master-key-v1）；不可用时 `systemd-creds encrypt --with-key=host+tpm2 --name=rmat-master-key` 写 `<config_dir>/master.key.cred`（解密读取）；最后回退 0600 `<config_dir>/master.key`；进程内 `OnceLock<Mutex<HashMap>>` 缓存密钥并串行首次创建。密钥不进入 config.toml / dsh_account.toml。
+- 字段覆盖：`Config::save` 克隆后由 `encrypt_config_secrets` 加密 `strata.base_url/api_key`、`dsh.url`、`providers[*].base_url/api_key`、`mcp_servers[*].url/headers` 后 0600 原子写；`Config::load` 解密并发现旧明文时自动重写为密文。`save_account/load_account` 加密/解密 DSH 的 url/username/password/token 并自动迁移旧明文。`rmat doctor` 输出主密钥托管方式（`key_backend_hint`）。
+- 边界：主密钥丢失无法恢复密文；keyring 锁定/TPM 不可用会解密失败（可解锁或设置 `RMAT_MASTER_KEY`）；配置/凭据文件仍为 0600 原子写，Debug 输出保持脱敏。
+
+### 5.31 快捷键开关、底栏网格与应用定位
+
+- 单功能快捷键开关：`handle_key` 在路由弹层前检查 `overlay_shortcut_target`（F1..F10、?、Alt+反引号、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 等）并匹配当前 OverlayKind：相同则关闭（`close_overlay_by_toggle`），不同则先关闭后由后续逻辑切换到新面板；`handle_editor_key` 对配置窗格快捷键（Alt+1..4 默认）执行开关（再次按下回 `Input`）；语音 `Alt+←` 录音中停止、转写中取消、Esc 取消；弹层内 Esc 关闭。`draw_connected_models_pane` 标题显示循环切换快捷键。
+- 底栏 F1–F10：`sidebar_footer_row` 以 `sidebar_footer_key`（键帽固定 4 列，F10 为 3+1 空格）与 `sidebar_footer_label`（按 UnicodeWidthStr 补齐到 6 列）排成 5 行两列网格：F1/F2、F3/F4、F5/F6、F7/F8、F9/F10；保证 F8 与其它功能键纵向统一，整体宽度 23 列适配侧栏内宽。
+- 应用定位：RMAT 是模型前端 + Agent 工作台，不包含推理引擎/模型权重/对外模型服务；推理由外部 Strata/Ollama/LM Studio/vLLM/llama.cpp 或在线 DSH/OpenAI 兼容提供方完成；F4 Strata 控制台只调用外部 `strata` CLI 做启动/停止/重启/校验，`rmat-demo` 只是开发演示 Mock。现有 Agent/MCP/工具审批/上下文/附件/语音/上传/PTY 终端/队列/权限/会话/项目/导出/余额等前端与 Agent 功能全部保留。
+
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
-- 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 模型状态面板 + 主体左右两列 + 状态栏 1 行：左列 55% = 执行过程与结果（Min 3，聚焦时占满整列）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 45% = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致），焦点为 Thinking/Tools/Terminal 时对应窗格占满整列右列，失焦恢复。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
+- 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 模型状态面板 + 主体左右两列 + 状态栏 1 行：左列 55% = 模型列表（顶部，已连接/运行中模型）+ 执行过程与结果（Min 3，聚焦时占满内容区）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 45% = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致），焦点为 Thinking/Tools/Terminal 时对应窗格占满整列右列，失焦恢复。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
 - 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 55% 执行过程与结果、右 45% 上下分为思考过程/模型调用工具/系统命令行），独立滚动（`scroll` / `think_scroll`，工具面板自动跟随最新）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
 - 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、`按 #1→#N 从上到下执行`、状态和快捷键提示；行内容为选中标记 + `#执行序号` + 摘要文本，选中行反色。
-- 弹层共 25 个：帮助、登录、Strata、历史、历史对话、历史输入、最近有效命令、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情、排队快捷面板、上传类型选择、上传路径输入。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
+- 弹层共 25 个（F1..F10 / Alt+反引号 / Alt+H / Alt+↑↓ / Alt+→ 等均为开关，再按关闭，Esc 关闭）：帮助、登录、Strata、历史、历史对话、历史输入、最近有效命令、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情、排队快捷面板、上传类型选择、上传路径输入。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
 - 系统监控侧栏与欢迎页信息（硬件/参数/权限/队列/导出提示）均实时读取 App 状态。
 
 ## 7. 持久化
 
 | 路径 | 内容 | 权限 |
 | --- | --- | --- |
-| `~/.config/rmat/config.toml` | 配置（含 [params]、[permissions]、[voice]、[[providers]]） | 0600 原子写 |
-| `~/.config/rmat/dsh_account.toml` | DSH 地址、用户名、密码、令牌 | 0600 原子写 |
+| `~/.config/rmat/config.toml` | 配置（含 [params]、[permissions]、[voice]、[[providers]]；服务器地址/API key 等字段 AES-256-GCM 加密） | 0600 原子写 |
+| `~/.config/rmat/dsh_account.toml` | DSH 地址、用户名、密码、令牌（字段 AES-256-GCM 加密） | 0600 原子写 |
 | `~/.local/share/rmat/sessions/<id>.json` | 所有后端会话（DSH 缓存用远端 id） | 0600 |
 | `~/.local/share/rmat/input_history.json` | 全部提交过的输入命令（后台 tick 同步，0600 原子写） | 0600 |
 | 用户指定导出路径（默认 `~/rmat-exports/`） | Markdown / JSON / TXT 聊天记录 | 0600 原子写，父目录自动创建 |
 
-此外项目会话/明细/导出保存在 `<项目>/.rmat/{sessions,conversations,exports}`（旧 `<项目>/.mt` 自动迁移）。队列与待确认审批/事件流 Cookie 仅保存在内存，不写入磁盘。
+此外项目会话/明细/导出保存在 `<项目>/.rmat/{sessions,conversations,exports}`（旧 `<项目>/.mt` 自动迁移）；`workspace.json` 记录活动模型键与 `model_workspaces`（各模型项目/会话/DSH 引用）用于重启恢复，不存正文。主密钥由 Secret Service / systemd-creds (<config_dir>/master.key.cred) / 0600 master.key 或 `RMAT_MASTER_KEY` 提供，不随配置保存。队列与待确认审批/事件流 Cookie 仅保存在内存，不写入磁盘。
 
 ## 8. 测试策略
 
-- **114 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/历史输入与全部命令/最近有效命令与后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **120 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点与快捷键开关（含 Alt+4 开关系统命令行）/多模型独立工作区并发切换与后台完成路由/历史有效输入与最近有效命令与后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
-- **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。
+- **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；多模型并发实测（两个在线提供方同时流式运行、Ctrl+Tab/Alt+./Alt+, 切换后项目/会话/记录独立、后台完成写回、左列模型列表运行状态、F8 侧栏底栏网格对齐、Alt+4 系统命令行开关）；凭据加密迁移实测（旧明文配置启动后自动变为 rmat-enc:v1 密文且无明文残留）。`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

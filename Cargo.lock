@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "rmat"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1604,6 +1604,7 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

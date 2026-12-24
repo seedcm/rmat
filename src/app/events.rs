@@ -70,7 +70,8 @@ impl App {
                 self.provider_balances.insert(provider_id, status);
             }
             AppEvent::LocalStream { seq, session_id, assistant_id, item } => {
-                if seq != self.local_seq || session_id != self.local_session.id {
+                if seq != self.active_local_seq_value() || session_id != self.local_session.id {
+                    self.route_background_local_stream(&session_id, &assistant_id, item);
                     return;
                 }
                 if let Some(msg) = self.local_session.messages.iter_mut().find(|m| m.id == assistant_id) {
@@ -92,7 +93,9 @@ impl App {
                 self.handle_local_done(seq, session_id, assistant_id, result);
             }
             AppEvent::LocalToolDone { seq, call_id, output, is_error } => {
-                self.finish_local_tool_command(seq, call_id, output, is_error);
+                if seq == self.active_local_seq_value() {
+                    self.finish_local_tool_command(seq, call_id, output, is_error);
+                }
             }
             AppEvent::McpDiscovered { seq, name, result } => {
                 self.handle_mcp_discovered(seq, name, result);
@@ -122,6 +125,9 @@ impl App {
             }
             AppEvent::ModelRunDone { run_id, result } => {
                 self.handle_model_run_done(run_id, result);
+            }
+            AppEvent::ModelRunDshSession { run_id, session_id } => {
+                self.handle_model_run_dsh_session(run_id, session_id);
             }
             AppEvent::DshConnected {
                 seq,
@@ -296,17 +302,22 @@ impl App {
                 self.dsh_messages.push(Message::system(format!("载入 DSH 会话失败：{error}")));
                 self.toast(ToastLevel::Error, format!("载入 DSH 会话失败：{error}"));
             }
-            AppEvent::DshSessionCreated { session_id } => {
-                self.dsh_active_session = Some(session_id);
-                self.dsh_title = None;
-                self.dsh_run_state = DshRunState::default();
-                self.dsh_loading_session = false;
-                self.save_workspace_state();
+            AppEvent::DshSessionCreated { turn_seq, session_id } => {
+                if turn_seq == self.active_dsh_turn_seq {
+                    self.dsh_active_session = Some(session_id);
+                    self.dsh_title = None;
+                    self.dsh_run_state = DshRunState::default();
+                    self.dsh_loading_session = false;
+                    self.save_workspace_state();
+                } else {
+                    self.handle_background_dsh_session_created(turn_seq, session_id);
+                }
             }
             AppEvent::DshTurnUpdate { turn_seq, session_id, update } => {
-                if turn_seq != self.dsh_turn_seq
+                if turn_seq != self.active_dsh_turn_seq
                     || self.dsh_active_session.as_deref() != Some(session_id.as_str())
                 {
+                    self.handle_background_dsh_update(turn_seq, &session_id, update);
                     return;
                 }
                 let had_pending = !self.dsh_run_state.pending_input.is_empty();
@@ -331,15 +342,18 @@ impl App {
                 self.save_dsh_cache();
             }
             AppEvent::DshTurnFinished { turn_seq, session_id, result, sessions } => {
-                if turn_seq != self.dsh_turn_seq {
+                if turn_seq != self.active_dsh_turn_seq {
+                    self.handle_background_dsh_finished(turn_seq, &session_id, result, sessions);
                     return;
                 }
                 let is_current =
                     session_id.is_empty() || self.dsh_active_session.as_deref() == Some(session_id.as_str());
                 if !is_current {
+                    self.handle_background_dsh_finished(turn_seq, &session_id, result, sessions);
                     return;
                 }
                 self.dsh_polling = false;
+                self.active_dsh_turn_seq = 0;
                 self.dsh_task = None;
                 if let Err(error) = &result {
                     self.dsh_messages.push(Message::system(format!("DSH 回合失败：{error}")));

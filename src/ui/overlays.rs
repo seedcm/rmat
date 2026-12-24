@@ -204,7 +204,19 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Alt+1 / Alt+2 / Alt+3 / Alt+4",
-        "聚焦并纵向展开 执行过程与结果 / 思考过程 / 模型调用工具 / 系统命令行（默认快捷键，可在 [ui.pane_shortcuts] 配置；失焦恢复默认大小；Shift+数字不移动焦点）",
+        "开关：第一次聚焦并纵向展开 执行过程与结果 / 思考过程 / 模型调用工具 / 系统命令行，再按一次收起回到输入框（Alt+4 可打开/关闭系统命令行；可在 [ui.pane_shortcuts] 配置；Shift+数字不移动焦点）",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "Ctrl+Tab / Ctrl+Shift+Tab · Alt+. / Alt+,",
+        "随时切换活动模型（也可用 Alt+] 下一个）：切换后会话显示该模型自己的项目、会话与记录；后台模型继续运行，左侧模型列表显示所有已连接/运行中模型",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "F1..F10 · Alt+` · Alt+H 等",
+        "单功能快捷键均为开关：按一次打开、再按一次关闭；Esc 关闭当前弹层（所有面板均可 ESC 关闭；Alt+4 为系统命令行开关）",
         p,
     );
     help_pair(
@@ -343,7 +355,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
-        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：聚焦对应窗口并使其纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），取消激活后恢复默认大小与布局；系统终端通过 Alt+4 或点击进入。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。",
+        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：Alt+1..4 为开关，第一次聚焦并纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），再按一次收起回到输入框（Alt+4 打开/关闭系统命令行），取消激活后恢复默认大小与布局。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。左列顶部模型列表列出所有已连接/运行中的模型，Alt+. / Alt+, 或 Ctrl+Tab / Ctrl+Shift+Tab 随时切换活动模型。",
         "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单）；历史有效用户输入用 Alt+↑（或 Shift+↑），历史有效命令用 Alt+↓，所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Alt+↑ / Shift+↑ 打开「历史有效输入记录」列表：过滤无效斜杠命令，左侧列出有效历史用户输入（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Alt+↓ 打开「最近有效命令」列表：按执行顺序显示所有有效命令（过滤无效斜杠命令），Enter 立即执行选中命令。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
@@ -361,6 +373,18 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 从 F3 历史记录打开历史会话（本地、DSH 缓存或在线 DSH）时，也会自动定位并展开/高亮该会话最开始的思考项；窄屏合并模式同样遵循折叠规则（可用 Alt+T / Alt+H 展开）。",
         "• 思考过程窗格下方新增「模型调用工具」区域：显示当前会话所有工具调用的名称、状态（执行中 / 等待审批 / 已完成 / 失败 / 未完成）、进度条与百分比、耗时，以及参数摘要与结果/错误摘要（过长省略）；有工具进行中时边框和状态会实时动画。",
         "• DSH 的 tool/call 与 tool/result 事件以及本地模型 OpenAI tool_calls 都会还原工具调用的名称、参数、状态、耗时与输出摘要；没有工具调用时显示「暂无工具调用」。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
+    help_section(&mut lines, "多模型并发、凭据安全与应用定位", p);
+    for text in [
+        "• 多模型并发：左侧模型列表展示所有已连接/运行中的本地与在线模型；每个模型端点拥有独立的项目地址、会话 ID、消息记录与工作区引用（workspace.json 的 model_workspaces），并在 .rmat/sessions 中各自保存记录。Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（或 Alt+]）随时切换；切换时当前生成任务自动转入后台继续运行，后台完成后写回其所属模型会话；/parallel <任务> 同时向所有已连接模型发起任务，结果分别写入各自模型会话。",
+        "• 单功能快捷键开关：F1..F10、?、Alt+`、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 上传、Alt+← 语音、Alt+1..4 窗格、Alt+4 系统命令行均为按一次打开/展开、再按一次关闭/收起；Esc 可关闭所有弹层并取消语音输入。",
+        "• 凭据安全：在线模型服务器地址、API 令牌、DSH 地址/用户名/密码/token、Strata 地址/API key、MCP URL/请求头等敏感字段使用 AES-256-GCM 字段级认证加密（随机 nonce + AAD + 完整性校验，密文前缀 rmat-enc:v1:）；主密钥优先由系统 Secret Service（gnome-keyring/secret-tool）托管，其次 systemd-creds（host+TPM2）封装，最后回退 0600 master.key；也支持 RMAT_MASTER_KEY 环境变量。旧明文配置/凭据自动迁移为密文，配置文件与凭据文件保持 0600 原子写入，Debug 输出脱敏。",
+        "• 应用定位：RMAT 仅作为连接本地模型（Strata / 本机 OpenAI 兼容服务）与在线模型（DSH / OpenAI 兼容提供方）的终端前端与 Agent 工作台，不内置模型推理引擎；保留 Agent 模式、本地/ MCP 工具审批、上下文压缩、附件/语音/上传、真实 PTY 终端、队列、权限、会话/项目/导出等全部功能。rmat-demo 仅用于开发演示 Mock。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -398,7 +422,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 项目对话明细：每个项目自动维护 <项目>/.rmat/conversations/<会话ID>/ 文件夹，内含 conversation.md（全部轮次汇总与逐轮文件索引）与 round-NNN-<需求摘要>.md（每轮单独文件）。每轮记录用户需求（提交时间/总耗时）、附件名称/类型/大小/路径（不嵌入二进制）、完整模型思考过程、每个工具调用的名称/状态/call_id/摘要/参数/结果/开始结束时间/耗时、执行结果/错误、系统提示与 token/耗时统计。",
         "• 明细自动更新：启动恢复、保存本地会话、保存 DSH 缓存、项目/状态切换、工具执行、压缩上下文等触发保存时同步重写（旧逐轮文件会清理）；DSH 会话使用其项目地址，未设置项目时保存到数据目录 conversations/。可用 /detail 立即写入并显示路径；可直接打开单轮 markdown 查看，或用 /attach 附加某个轮次文件给模型精简提炼/优化（明细只保存附件元数据，不包含原始图片/音频字节）。",
         "• 窗格选择与详情：思考过程窗口聚焦后 ↑/↓ 在思考项间移动光标（❯/选中标记），Enter 打开「思考详情」；模型调用工具窗口聚焦后 ↑/↓ 在工具调用项间移动光标（▶ 标记），Enter 打开「工具详情」（完整参数/输出）。详情弹层内 ↑↓/PgUp/PgDn/Home/End 滚动，Esc 关闭；结果/工具数据本身仍可通过 /detail 导出明细文件或用 /attach 导入模型。",
-        "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示；Shift+←/→ 已取消；三个内容窗口 Esc 返回输入框保持不变。",
+        "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示，再按一次收起；Shift+←/→ 已取消；三个内容窗口 Esc 返回输入框保持不变。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));

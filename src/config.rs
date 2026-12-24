@@ -636,6 +636,63 @@ impl Default for UiConfig {
         }
     }
 }
+
+fn encrypt_field(path: &Path, value: &mut String) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    *value = crate::secret::encrypt_for_file(path, value)?;
+    Ok(())
+}
+
+fn decrypt_field(path: &Path, value: &mut String, legacy_plaintext: &mut bool) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if crate::secret::is_encrypted(value) {
+        *value = crate::secret::decrypt_for_file(path, value)
+            .with_context(|| format!("解密配置字段失败：{}", path.display()))?;
+    } else {
+        *legacy_plaintext = true;
+    }
+    Ok(())
+}
+
+fn encrypt_config_secrets(config: &mut Config, path: &Path) -> Result<()> {
+    encrypt_field(path, &mut config.strata.base_url)?;
+    encrypt_field(path, &mut config.strata.api_key)?;
+    encrypt_field(path, &mut config.dsh.url)?;
+    for provider in &mut config.providers {
+        encrypt_field(path, &mut provider.base_url)?;
+        encrypt_field(path, &mut provider.api_key)?;
+    }
+    for server in &mut config.mcp_servers {
+        encrypt_field(path, &mut server.url)?;
+        for value in server.headers.values_mut() {
+            encrypt_field(path, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn decrypt_config_secrets(config: &mut Config, path: &Path) -> Result<bool> {
+    let mut legacy = false;
+    decrypt_field(path, &mut config.strata.base_url, &mut legacy)?;
+    decrypt_field(path, &mut config.strata.api_key, &mut legacy)?;
+    decrypt_field(path, &mut config.dsh.url, &mut legacy)?;
+    for provider in &mut config.providers {
+        decrypt_field(path, &mut provider.base_url, &mut legacy)?;
+        decrypt_field(path, &mut provider.api_key, &mut legacy)?;
+    }
+    for server in &mut config.mcp_servers {
+        decrypt_field(path, &mut server.url, &mut legacy)?;
+        for value in server.headers.values_mut() {
+            decrypt_field(path, value, &mut legacy)?;
+        }
+    }
+    Ok(legacy)
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
@@ -648,6 +705,11 @@ impl Config {
                     server.normalize();
                 }
                 config.mcp_servers.retain(|s| !s.name.is_empty());
+                let legacy_plaintext = decrypt_config_secrets(&mut config, path)?;
+                if legacy_plaintext {
+                    // 旧版明文凭据自动迁移为加密存储（失败不阻止使用）。
+                    let _ = config.save(path);
+                }
                 Ok(config)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
@@ -659,7 +721,9 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = toml::to_string_pretty(self).context("序列化配置失败")?;
+        let mut stored = self.clone();
+        encrypt_config_secrets(&mut stored, path)?;
+        let text = toml::to_string_pretty(&stored).context("序列化配置失败")?;
         write_private_atomic(path, text.as_bytes(), 0o600)?;
         Ok(())
     }
@@ -824,6 +888,27 @@ pub struct WorkspaceState {
     pub dsh_title: String,
     #[serde(default)]
     pub updated_at: i64,
+    /// 当前激活的模型端点键（按模型隔离项目/会话/记录）。
+    #[serde(default)]
+    pub active_model_key: String,
+    /// 每个模型端点对应的项目与会话引用（会话内容存于 SessionStore）。
+    #[serde(default)]
+    pub model_workspaces: Vec<ModelWorkspaceState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct ModelWorkspaceState {
+    pub key: String,
+    pub backend: String,
+    pub model: String,
+    pub label: String,
+    pub local_session_id: String,
+    pub local_project_path: String,
+    pub dsh_session_id: String,
+    pub dsh_title: String,
+    pub dsh_project_path: String,
+    pub dsh_model: String,
 }
 
 pub fn load_workspace_state(path: &Path) -> Option<WorkspaceState> {
@@ -898,8 +983,17 @@ pub fn mask_secret(secret: &str) -> String {
 pub fn load_account(path: &Path) -> Result<Option<DshAccount>> {
     match fs::read_to_string(path) {
         Ok(text) => {
-            let account: DshAccount =
+            let mut account: DshAccount =
                 toml::from_str(&text).with_context(|| format!("解析凭据文件失败：{}", path.display()))?;
+            let mut legacy = false;
+            decrypt_field(path, &mut account.url, &mut legacy)?;
+            decrypt_field(path, &mut account.username, &mut legacy)?;
+            decrypt_field(path, &mut account.password, &mut legacy)?;
+            decrypt_field(path, &mut account.token, &mut legacy)?;
+            if legacy {
+                // 旧版明文凭据自动迁移为加密存储。
+                let _ = save_account(path, &account);
+            }
             if account.is_configured() { Ok(Some(account)) } else { Ok(None) }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -911,7 +1005,12 @@ pub fn save_account(path: &Path, account: &DshAccount) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let text = toml::to_string_pretty(account).context("序列化凭据失败")?;
+    let mut stored = account.clone();
+    encrypt_field(path, &mut stored.url)?;
+    encrypt_field(path, &mut stored.username)?;
+    encrypt_field(path, &mut stored.password)?;
+    encrypt_field(path, &mut stored.token)?;
+    let text = toml::to_string_pretty(&stored).context("序列化凭据失败")?;
     write_private_atomic(path, text.as_bytes(), 0o600)
 }
 
@@ -1183,10 +1282,18 @@ mod tests {
             let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("rmat-enc:v1:"), "凭据字段必须加密存储");
+        for secret in ["dsh.example.com", "alice", "s3cret", "tok-123456789"] {
+            assert!(!raw.contains(secret), "凭据明文不得落盘：{secret}");
+        }
         let debug = format!("{account:?}");
         assert!(!debug.contains("s3cret"));
         assert!(!debug.contains("tok-123456789"));
         let loaded = load_account(&file).unwrap().unwrap();
+        assert_eq!(loaded.url, account.url);
+        assert_eq!(loaded.username, account.username);
+        assert_eq!(loaded.password, account.password);
         assert_eq!(loaded.token, account.token);
         clear_account(&file).unwrap();
         assert!(load_account(&file).unwrap().is_none());
@@ -1204,6 +1311,9 @@ mod tests {
         cfg.ui.theme = "ember".into();
         let file = paths.config_file();
         cfg.save(&file).unwrap();
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("rmat-enc:v1:"), "在线服务器地址必须加密存储");
+        assert!(!raw.contains("https://dsh.example.com"));
         let loaded = Config::load(&file).unwrap();
         assert_eq!(loaded.dsh.url, "https://dsh.example.com");
         assert_eq!(loaded.ui.theme, "ember");
@@ -1260,6 +1370,10 @@ mod tests {
         cfg.params.reasoning_effort = "high".into();
         let file = paths.config_file();
         cfg.save(&file).unwrap();
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains("sk-super-secret"), "API key 必须加密存储");
+        assert!(!raw.contains("api.deepseek.com"), "在线模型服务器地址必须加密存储");
+        assert!(raw.matches("rmat-enc:v1:").count() >= 2);
         let loaded = Config::load(&file).unwrap();
         assert!(!loaded.params.auto);
         assert_eq!(loaded.params.temperature, 1.35);
@@ -1311,6 +1425,69 @@ mod tests {
         assert_eq!(bad.approval, "ask");
         assert_eq!(PermissionsConfig::default().approval_index(), 0);
         assert_eq!(PermissionsConfig::default().approval_label(), "每次询问（弹窗确认）");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_plaintext_config_and_account_are_migrated_to_ciphertext() {
+        let root = std::env::temp_dir().join(format!("rmat-config-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let config_file = paths.config_file();
+        let legacy = r#"
+[general]
+default_backend = "strata"
+
+[strata]
+base_url = "http://127.0.0.1:18080/v1"
+api_key = "strata-secret"
+
+[dsh]
+url = "https://legacy-dsh.example.com"
+
+[[providers]]
+id = "legacy"
+name = "Legacy"
+kind = "online"
+base_url = "https://legacy-api.example.com/v1"
+api_key = "sk-legacy-secret"
+default_model = "legacy-model"
+models = ["legacy-model"]
+enabled = true
+"#;
+        fs::write(&config_file, legacy).unwrap();
+        let loaded = Config::load(&config_file).unwrap();
+        assert_eq!(loaded.strata.api_key, "strata-secret");
+        assert_eq!(loaded.dsh.url, "https://legacy-dsh.example.com");
+        assert_eq!(loaded.providers[0].base_url, "https://legacy-api.example.com/v1");
+        assert_eq!(loaded.providers[0].api_key, "sk-legacy-secret");
+        let raw = fs::read_to_string(&config_file).unwrap();
+        assert!(raw.contains("rmat-enc:v1:"));
+        for secret in
+            ["strata-secret", "legacy-dsh.example.com", "legacy-api.example.com", "sk-legacy-secret"]
+        {
+            assert!(!raw.contains(secret), "旧明文应已迁移加密：{secret}");
+        }
+
+        let account_file = paths.credentials_file();
+        fs::write(
+            &account_file,
+            r#"url = "https://legacy-dsh.example.com"
+username = "legacy-user"
+password = "legacy-pass"
+token = "legacy-token"
+saved_at = 1
+"#,
+        )
+        .unwrap();
+        let account = load_account(&account_file).unwrap().unwrap();
+        assert_eq!(account.username, "legacy-user");
+        assert_eq!(account.token, "legacy-token");
+        let raw = fs::read_to_string(&account_file).unwrap();
+        assert!(raw.contains("rmat-enc:v1:"));
+        for secret in ["legacy-dsh.example.com", "legacy-user", "legacy-pass", "legacy-token"] {
+            assert!(!raw.contains(secret), "旧凭据明文应已迁移加密：{secret}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

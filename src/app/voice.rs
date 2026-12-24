@@ -556,7 +556,7 @@ impl App {
             return;
         }
         if self.voice.processing {
-            self.toast(ToastLevel::Info, "语音正在转写中，请稍候…");
+            self.cancel_voice_recording();
             return;
         }
         let (_, backend_label) = match detect_stt(&cfg) {

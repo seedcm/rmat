@@ -425,6 +425,7 @@ impl App {
         let messages = turn.api_messages.clone();
         let tools = turn.tools.clone();
         let seq = turn.seq;
+        self.active_local_seq = seq;
         let sid = self.local_session.id.clone();
         let tx = self.tx.clone();
         let http = self.http.clone();
@@ -454,7 +455,8 @@ impl App {
         assistant_id: String,
         result: Result<ChatOutcome, String>,
     ) {
-        if seq != self.local_seq || session_id != self.local_session.id {
+        if seq != self.active_local_seq_value() || session_id != self.local_session.id {
+            self.handle_background_local_done(&session_id, &assistant_id, result);
             return;
         }
         let turn_active = self.local_tool_turn.is_some();
@@ -604,6 +606,7 @@ impl App {
 
     fn finish_local_request(&mut self) {
         self.local_generating = false;
+        self.active_local_seq = 0;
         self.local_task = None;
         self.local_tool_turn = None;
         self.clear_local_pending_approvals();
@@ -880,7 +883,7 @@ impl App {
         let args = parse_tool_args(&call.arguments).unwrap_or_else(|_| json!({}));
         let command = arg_str(&args, "command").unwrap_or("").trim().to_string();
         let tx = self.tx.clone();
-        let seq = self.local_seq;
+        let seq = self.active_local_seq_value();
         let call_id = call.id.clone();
         tokio::task::spawn_blocking(move || {
             let (output, is_error) = run_local_shell(&root, &command);
@@ -895,7 +898,7 @@ impl App {
         output: String,
         is_error: bool,
     ) {
-        if seq != self.local_seq {
+        if seq != self.active_local_seq_value() {
             return;
         }
         let Some(mut turn) = self.local_tool_turn.take() else { return };

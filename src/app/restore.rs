@@ -173,6 +173,16 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
 
 impl App {
     pub fn workspace_state_snapshot(&self) -> WorkspaceState {
+        let mut links = self.model_workspace_links.clone();
+        for space in self.model_spaces.values() {
+            let link = Self::workspace_link_from_space(space);
+            links.insert(link.key.clone(), link);
+        }
+        let active = self.active_workspace_link();
+        let active_key = active.key.clone();
+        links.insert(active_key.clone(), active);
+        let mut model_workspaces: Vec<ModelWorkspaceState> = links.into_values().collect();
+        model_workspaces.sort_by(|a, b| a.key.cmp(&b.key));
         WorkspaceState {
             backend: self.backend.key(),
             local_session_id: if self.local_session.has_conversation() {
@@ -185,6 +195,8 @@ impl App {
             dsh_project_path: self.dsh_project_path.trim().to_string(),
             dsh_title: self.dsh_title.clone().unwrap_or_default(),
             updated_at: now_millis(),
+            active_model_key: active_key,
+            model_workspaces,
         }
     }
 

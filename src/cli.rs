@@ -20,8 +20,8 @@ use crate::tui;
 #[command(
     name = "rmat",
     version,
-    about = "RMAT (RUST-MY-AI-TUI) — 本地 Strata + 在线 DSH 的终端 AI 工作台",
-    long_about = "RMAT (RUST-MY-AI-TUI) 是一个 Rust 编写的终端 AI 工作台：\n• 内置 Strata 本地推理控制面（启动/停止/校验、流式对话、完全本地运行）\n• 可连接在线 DSH（用户名/密码 HTTP Basic Auth + API 令牌，经 /connect 与 /api/session/* Remote）\n• 直接运行 rmat 进入 TUI；doctor / login / ask 用于诊断、登录与脚本化调用。"
+    about = "RMAT (RUST-MY-AI-TUI) — 本地与在线模型统一 AI 工作台前端",
+    long_about = "RMAT (RUST-MY-AI-TUI) 是一个 Rust 编写的终端 AI 前端：\n• 连接本地模型（Strata / 本机 OpenAI 兼容服务）与在线模型（DSH / OpenAI 兼容提供方），不内置模型推理引擎\n• 多模型并发运行与独立项目/会话/记录，Ctrl+Tab 切换；Agent 工具与 MCP、附件/语音/上传、上下文管理、真实终端与导出\n• 直接运行 rmat 进入 TUI；doctor / login / ask 用于诊断、登录与脚本化调用。"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -155,6 +155,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
     println!("  凭据文件：{}", paths.credentials_file().display());
     println!("  数据目录：{}", paths.data_dir.display());
     println!("  默认后端：{}", config.general.default_backend.label());
+    println!("  凭据加密：AES-256-GCM（rmat-enc:v1）；主密钥托管：{}", crate::secret::key_backend_hint());
 
     println!();
     println!("[本地 Strata]");
