@@ -100,6 +100,29 @@ impl App {
             AppEvent::McpCallDone { seq, server, tool, result } => {
                 self.handle_mcp_call_done(seq, server, tool, result);
             }
+            AppEvent::ModelRunStream { run_id, item } => {
+                self.handle_model_run_stream(run_id, item);
+            }
+            AppEvent::ModelRunUpdate {
+                run_id,
+                content,
+                reasoning,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            } => {
+                self.handle_model_run_update(
+                    run_id,
+                    content,
+                    reasoning,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                );
+            }
+            AppEvent::ModelRunDone { run_id, result } => {
+                self.handle_model_run_done(run_id, result);
+            }
             AppEvent::DshConnected {
                 seq,
                 client,

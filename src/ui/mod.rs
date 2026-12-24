@@ -12,7 +12,10 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, DshConnStatus, OverlayKind, PaneFocus, TerminalLineKind, ToastLevel, UiRects};
+use crate::app::{
+    App, DshConnStatus, ModelStatusEntry, ModelStatusTone, OverlayKind, PaneFocus, TerminalLineKind,
+    ToastLevel, UiRects,
+};
 use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
 use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, ToolCallStatus, request_timing};
 use crate::strata::StrataLifecycle;
@@ -86,8 +89,21 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let header_area = Rect::new(main.x, main.y, main.width, header_h);
     let status_area = main.y.saturating_add(main.height.saturating_sub(status_h));
     let status_rect = Rect::new(main.x, status_area, main.width, status_h);
-    let body_h = main.height.saturating_sub(header_h + status_h);
-    let body = Rect::new(main.x, main.y + header_h, main.width, body_h);
+    let full_body_h = main.height.saturating_sub(header_h + status_h);
+    // 模型状态面板：显示在主界面顶部（头部下方、执行过程与结果/思考过程上方）。
+    let model_entries = app.model_status_entries();
+    let max_model_rows = if main.height >= 44 {
+        4
+    } else if main.height >= 32 {
+        3
+    } else {
+        2
+    };
+    let panel_rows = model_entries.len().clamp(1, max_model_rows) as u16;
+    let panel_h = (panel_rows + 2).min(full_body_h.saturating_sub(8)).max(3).min(full_body_h);
+    let panel_area = Rect::new(main.x, main.y + header_h, main.width, panel_h);
+    let body_h = full_body_h.saturating_sub(panel_h);
+    let body = Rect::new(main.x, main.y + header_h + panel_h, main.width, body_h);
     let left_col = Rect::new(body.x, body.y, left_w, body.height);
     let right_col = Rect::new(body.x + left_w, body.y, right_w, body.height);
 
@@ -108,6 +124,7 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
         UiRects { results: results_area, input: input_area, queue: queue_area, ..UiRects::default() };
 
     draw_header(frame, header_area, app, p);
+    draw_model_status_panel(frame, panel_area, app, p, &model_entries);
     let messages = app.active_messages().to_vec();
     draw_results_pane(frame, results_area, &messages, app, p);
     if let Some(area) = queue_area {
@@ -120,6 +137,75 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     if app.overlay.is_none() && app.pane_focus == PaneFocus::Input {
         draw_command_popup(frame, body, input_area, app, p);
     }
+}
+
+fn draw_model_status_panel(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    p: &Palette,
+    entries: &[ModelStatusEntry],
+) {
+    if area.width == 0 || area.height < 2 {
+        return;
+    }
+    let connected = entries.iter().filter(|e| e.connected).count();
+    let busy = entries.iter().filter(|e| e.busy).count();
+    let title = format!(" 模型状态 · 已连接 {connected} · 运行中 {busy} ");
+    let border = if busy > 0 { p.accent2 } else { p.border };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().bg(p.panel).fg(p.text))
+        .title(Span::styled(
+            truncate_display(&title, area.width.saturating_sub(2) as usize),
+            Style::default().fg(border).bg(p.panel).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let slots = inner.height as usize;
+    let overflow = entries.len() > slots && slots >= 2;
+    let take_n = if overflow { slots - 1 } else { slots };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for entry in entries.iter().take(take_n) {
+        let (icon, icon_color) = match entry.tone {
+            ModelStatusTone::Busy => (spinner_frame(app.tick).to_string(), p.accent),
+            ModelStatusTone::Connected => ("●".to_string(), p.green),
+            ModelStatusTone::Done => ("✔".to_string(), p.green),
+            ModelStatusTone::Error => ("✖".to_string(), p.red),
+            ModelStatusTone::Idle => ("○".to_string(), p.accent),
+            ModelStatusTone::Muted => ("○".to_string(), p.muted),
+        };
+        let detail = if entry.detail.is_empty() { String::new() } else { format!("  {}", entry.detail) };
+        let rest = format!(" {} · {}  [{}]{}", entry.label, entry.model, entry.state, detail);
+        let rest = truncate_display(&rest, width.saturating_sub(2));
+        let fg = if entry.busy {
+            p.accent
+        } else if entry.tone == ModelStatusTone::Error {
+            p.red
+        } else if entry.tone == ModelStatusTone::Muted {
+            p.muted
+        } else {
+            p.text
+        };
+        lines.push(Line::from(vec![
+            Span::styled(icon, Style::default().fg(icon_color).bg(p.panel)),
+            Span::styled(rest, Style::default().fg(fg).bg(p.panel)),
+        ]));
+    }
+    if overflow {
+        let rest = entries.len().saturating_sub(take_n);
+        lines.push(Line::from(Span::styled(
+            truncate_display(&format!("… 其余 {rest} 个模型/运行（/parallel status 查看）"), width),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), inner);
 }
 
 fn draw_compact_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {

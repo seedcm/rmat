@@ -364,6 +364,17 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
+    help_section(&mut lines, "多模型并行与模型状态面板", p);
+    for text in [
+        "• 主界面顶部（头部下方、执行过程与结果与思考过程上方）新增「模型状态」面板，标题显示 已连接 N / 运行中 M，并列出本地 Strata、在线 DSH、全部已启用自定义提供方与后台并行运行：状态图标（运行中 spinner / 已连接● / 完成✔ / 失败✖ / 未连接○）、模型名、当前任务摘要、实时 token（会话用量或流式估算 ≈）、tok/s、耗时与本地上下文 ctx 已用/设定；运行中的模型/并行任务始终排在前面，面板最多按终端高度显示 2–4 行，其余行提示用 /parallel status 查看完整列表。",
+        "• /parallel <任务>（别名 /multi、/broadcast）：同时向所有已连接模型（本地 Strata、已连接的自定义提供方、在线 DSH）发送同一任务并在后台并发运行；支持与主会话同时运行（主模型生成时也可启动，不阻塞主会话/队列）。在线 DSH 并行运行会创建独立会话并应用当前权限预设与所选模型，不干扰主 DSH 会话。未连接或没有可用模型的提供方会跳过并在 toast 中说明。",
+        "• 每个并行模型完成后以系统消息把结果（含模型标签、耗时、token 与 tok/s）写入当前会话，过长结果截断到 6000 字符；/parallel 或 /parallel status 把全部模型连接/运行状态与实时 token 写入当前会话；/parallel clear 清理已完成/失败记录；/parallel stop 取消所有后台并行运行（句柄 abort，记录标记已取消）。后台运行记录仅保存在当前进程内，不跨重启持久化。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
     help_section(&mut lines, "中文输入法、粘贴与鼠标支持", p);
     for text in [
         "• 中文输入：已禁用 Kitty 键盘增强协议，保留传统 UTF-8 输入通道，避免 foot 等终端在输入法模式下把中文提交编码成扩展键序列而丢失；中文/日文/韩文等非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也会作为普通文本插入当前输入框或系统命令行。终端粘贴使用 bracketed paste，多行粘贴到命令行会转为空格。",

@@ -26,6 +26,7 @@ src/
 │   ├── mouse.rs        鼠标点击聚焦、滚轮滚动窗格与弹层
 │   ├── agent.rs        Agent 模式、编程助手命令与 MCP 状态/命令
 │   ├── context.rs      附件上传、上下文用量估算与上下文压缩
+│   ├── models.rs       多模型并行运行、模型状态与实时 token 统计
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
 │   ├── restore.rs      启动自动恢复与退出状态持久化
 │   ├── terminal.rs     系统命令行状态与 shell 执行
@@ -239,6 +240,13 @@ src/
 - 上下文压缩：`/compact`（/compress）仅在空闲时执行，保留最近 6 条消息，把更早消息压缩为 `【上下文压缩摘要】` 系统消息（用户需求、助手结论、工具调用状态/摘要/参数/输出短摘要、旧摘要合并）；摘要构建循环丢弃更早摘要条目直到 `estimate_tokens(summary) < older_tokens`；新消息序列写入本地会话或 DSH 本地缓存并保存；本地 `build_local_api_messages` 仅把以该前缀开头的 System 消息作为 `system` 送入模型，普通提示不入模型上下文。
 - 导出：Markdown/纯文本在用户消息后列出附件摘要；JSON 导出保留完整附件字段。
 
+### 5.23 多模型并行运行与模型状态面板
+
+- 状态结构：`ModelRun { id, backend, label, model, prompt, status: ModelRunStatus(Running/Completed/Failed), content, reasoning, prompt_tokens, completion_tokens, total_tokens, tok_per_sec, started_at, elapsed_ms, error, finished_at }`；`App.model_runs: Vec<ModelRun>`、`model_run_seq` 与 `model_run_tasks: HashMap<u64, JoinHandle<()>>`（shutdown 与 `/parallel stop` abort）。`ModelStatusEntry { label, model, state, detail, tone: ModelStatusTone, busy, connected }` 为面板/报告共用行模型。
+- 并行启动：`/parallel <任务>`（别名 `/multi`/`/broadcast`）调用 `execute_parallel_command` → `collect_parallel_targets`：本地 Strata（reachable 或 Running，当前模型/参数/API key）、所有已启用且 reachable 且有可用模型的自定义提供方（各自 provider_choices/default 模型）、已连接在线 DSH（后台 `create_session` + 应用 `dsh_preset` + `select_model` + `run_prompt_turn` 独立会话）；不可用项进入 skipped 列表并在 toast 展示。每个目标创建 `ModelRun` 并 `tokio::spawn`，通过 `AppEvent::ModelRunStream`（OpenAI SSE 增量/usage）、`ModelRunUpdate`（DSH 轮询内容/用量）、`ModelRunDone` 回传；与主会话 `local_task`、队列互不占用，可与主生成/其他并行任务同时运行。
+- 实时 token：后台流式运行在无 usage 时用 `estimate_tokens(content+reasoning)` 估算（UI 显示 ≈），Usage 到达后更新 in/out/total；tok/s 运行中按 完成估算或 usage / 已耗时实时计算，完成后使用最终 completion_tokens / elapsed。主会话 Strata/提供方/DSH 行读取当前 pending assistant 的 stats 或流式估算、`current_request_text`、`active_request_submitted_at` 与 `context_usage`。完成后 `handle_model_run_done` 计算最终耗时/token/tok/s、调用 `prune_model_runs`（保留所有运行中 + 最近 6 条完成/失败）并把结果（>6000 字符截断）作为系统消息 `push_system_notice` 写入当前会话，toast 通知。
+- 状态面板：`draw_wide_main` 在头部与主体之间按 `app.model_status_entries()` 数量与终端高度动态分配 2–4 行（高度 = 行数 + 2，最少 3，最多保留主体 8 行）绘制 `draw_model_status_panel`；标题「模型状态 · 已连接 N · 运行中 M」；条目按 运行中 → 已连接 → 并行完成 → 失败 → 其余 排序，活跃并行任务优先展示；每行图标/状态/模型/详情（任务、实时 token、tok/s、耗时、ctx）；超出显示「… 其余 N 项（/parallel status 查看）」。报告命令 `/parallel status`、清理 `/parallel clear`、取消 `/parallel stop`；记录不持久化。
+
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 主体左右两列 + 状态栏 1 行：左列 = 执行过程与结果（Min 3）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致，聚焦时扩展占满右列）。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
@@ -261,6 +269,6 @@ src/
 
 ## 8. 测试策略
 
-- **103 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **104 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

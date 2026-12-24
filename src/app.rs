@@ -6,6 +6,7 @@ mod agent;
 mod context;
 mod events;
 mod keys;
+mod models;
 mod mouse;
 pub(crate) mod perm;
 mod project;
@@ -81,6 +82,55 @@ pub struct UiRects {
     pub terminal: Rect,
     pub input: Rect,
     pub queue: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelStatusTone {
+    Busy,
+    Connected,
+    Idle,
+    Error,
+    Muted,
+    Done,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelStatusEntry {
+    pub label: String,
+    pub model: String,
+    pub state: String,
+    pub detail: String,
+    pub tone: ModelStatusTone,
+    pub busy: bool,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRunStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// 后台并行模型运行记录（/parallel 启动，不占用主会话）。
+#[derive(Debug, Clone)]
+pub struct ModelRun {
+    pub id: u64,
+    pub backend: BackendKind,
+    pub label: String,
+    pub model: String,
+    pub prompt: String,
+    pub status: ModelRunStatus,
+    pub content: String,
+    pub reasoning: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub tok_per_sec: Option<f64>,
+    pub started_at: Instant,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+    pub finished_at: Option<i64>,
 }
 
 /// 主界面焦点：输入框或三个可滚动窗格（Shift+←/→ 循环切换）。
@@ -438,6 +488,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "compact", usage: "/compact", desc: "压缩上下文：较早消息生成摘要，保留最近消息"
     },
+    CommandSpec {
+        name: "parallel",
+        usage: "/parallel <任务>|status|clear|stop",
+        desc: "多模型并行：同时向所有已连接模型发任务，实时显示状态与 token",
+    },
     CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
     CommandSpec {
@@ -459,6 +514,7 @@ pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
         "upload" | "file" => "attach",
         "compress" => "compact",
         "ctx" => "context",
+        "multi" | "broadcast" | "parallel-run" => "parallel",
         other => other,
     };
     COMMANDS.iter().find(|c| c.name == canonical)
@@ -632,6 +688,22 @@ pub enum AppEvent {
         server: String,
         tool: String,
         result: Result<String, String>,
+    },
+    ModelRunStream {
+        run_id: u64,
+        item: ChatStreamItem,
+    },
+    ModelRunUpdate {
+        run_id: u64,
+        content: String,
+        reasoning: String,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    },
+    ModelRunDone {
+        run_id: u64,
+        result: Result<ChatOutcome, String>,
     },
     DshConnected {
         seq: u64,
@@ -913,6 +985,11 @@ pub struct App {
 
     // 待随下一条消息发送的附件（/attach 添加；发送后清空）
     pub pending_attachments: Vec<Attachment>,
+
+    // 多模型并行运行（/parallel）状态与任务句柄
+    pub model_runs: Vec<ModelRun>,
+    pub model_run_seq: u64,
+    pub model_run_tasks: HashMap<u64, JoinHandle<()>>,
 }
 
 impl App {
@@ -1099,6 +1176,9 @@ impl App {
             agent_mode: false,
             agent_plan: Vec::new(),
             pending_attachments: Vec::new(),
+            model_runs: Vec::new(),
+            model_run_seq: 0,
+            model_run_tasks: HashMap::new(),
         }
     }
 
@@ -1157,6 +1237,9 @@ impl App {
             task.abort();
         }
         if let Some(task) = self.dsh_forward_task.take() {
+            task.abort();
+        }
+        for (_, task) in self.model_run_tasks.drain() {
             task.abort();
         }
         if self.local_generating {
@@ -3380,6 +3463,7 @@ impl App {
             "attach" | "upload" | "file" => self.execute_attach_command(args),
             "context" | "ctx" => self.execute_context_command(),
             "compact" | "compress" => self.compact_context(),
+            "parallel" | "multi" | "broadcast" | "parallel-run" => self.execute_parallel_command(args),
             "queue" => self.open_queue_overlay(),
             "rename" => {
                 let arg = args.trim();
