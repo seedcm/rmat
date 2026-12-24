@@ -198,13 +198,16 @@ impl App {
                 // 启动 $events 转发事件流，用于接收审批请求并弹出确认菜单。
                 self.clear_pending_approvals();
                 self.spawn_dsh_event_stream();
+                let source = if account.local_managed {
+                    format!("本机 DSH · PID {}", account.local_pid.unwrap_or(0))
+                } else {
+                    format!("在线 DSH · {}", display_authority(&account.url))
+                };
                 self.toast(
                     ToastLevel::Success,
                     format!(
-                        "已连接在线 DSH（{}）：{} 个会话，{} 个模型",
-                        display_authority(&account.url),
-                        verify.session_count,
-                        verify.model_count
+                        "已连接{source}（复用 dst/dsh 登录凭据）：{} 个会话，{} 个模型",
+                        verify.session_count, verify.model_count
                     ),
                 );
             }

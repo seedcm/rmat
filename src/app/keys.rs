@@ -749,6 +749,7 @@ impl App {
                 self.login_form.focus = (self.login_form.focus + len - 1) % len;
             }
             KeyCode::Enter => self.submit_login(),
+            KeyCode::Char('l') if ctrl => self.submit_local_dsh_login(),
             KeyCode::Backspace => {
                 if let Some(f) = self.login_form.fields.get_mut(self.login_form.focus) {
                     f.backspace();

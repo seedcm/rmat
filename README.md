@@ -10,7 +10,7 @@
  ██ █ █   █ █   █  █       │╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
                            │ ╭ 执行过程与结果 ──────────────────────────────────────────────────────╮╭ 思考过程 ────────────────────────────────────╮
                            │ │ 你   22:22                                                           ││ ⋯ 思考   demo-strata-model  22:22  ⠧ 思考中… │
-  RUST-MY-AI-TUI v0.13.2   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
+  RUST-MY-AI-TUI v0.14.0   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
                            │ │                                                                      │││ 力，再附上一段可执行的命令。                │
  系统监控 · 实时           │ │ ✦ RMAT   demo-strata-model  ⠧ 生成中…                                  ││                                              │
  CPU  ░░░░░░░░ 2% 22核     │ │  本地优先的 AI 工作台                                                ││                                              │
@@ -49,7 +49,7 @@
   F9  权限   F10  队列     │  ℹ 已加入排队：第 2 项（共 2 项）                                                          ● Strata · demo-strata-model
 ```
 
-> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.13.2 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
+> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.14.0 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
 
 ---
 
@@ -114,6 +114,7 @@
 - **进度与预计剩余（ETA）**：主模型/后台停放模型/并行模型任务生成时，在待输出消息、思考窗格标题、顶部模型状态面板与左列模型列表显示进度条/百分比、已用时间、预计剩余（按本会话历史平均输出或 max_tokens 估算，流式 token 速率参与 ETA）；工具调用按已完成调用平均耗时估算预计并更新进度条；DSH 回合按历史平均回合耗时、工具完成比例或等待审批阶段展示进度/阶段；输入框标题显示录音/转写计时。估算值带 `~` 仅作预判，实际以模型/工具返回为准；等待审批无法估算时不显示虚假 ETA。
 - **多模型并发与独立工作区（左列模型列表）**：左列顶部实时显示所有已连接/运行中的模型（本地 Strata、在线 DSH、已启用自定义提供方与已保存工作区），当前模型带 `▶`、运行中带旋转图标；`Ctrl+Tab / Ctrl+Shift+Tab`、`Alt+. / Alt+,`（或 `Alt+]`）随时循环切换活动模型。每个模型端点按 `strata::<model>` / `dsh::<model>` / `provider:<id>::<model>` 隔离：各自拥有独立项目地址、会话 ID、消息内容/思考/工具/耗时记录与 `.rmat/sessions` 文件；切换时当前生成任务自动停放到该模型工作区并在后台继续流式运行，完成后写回其所属模型会话，切回即可看到结果；`/parallel <任务>` 同时向所有已连接模型发起并行任务，结果分别写入各自模型会话与记录（`workspace.json` 的 `model_workspaces` 持久化各模型工作区引用）。
 - **在线模型凭据加密与密钥托管**：在线模型服务器地址、API key、DSH 地址/用户名/密码/token、Strata 地址/API key、MCP URL/请求头等敏感字段均使用 **AES-256-GCM** 字段级认证加密（随机 nonce + AAD + 完整性校验，密文前缀 `rmat-enc:v1:`）；主密钥优先存入系统 Secret Service（gnome-keyring / secret-tool），其次使用 systemd-creds（host+TPM2）封装，最后回退 0600 `master.key`；也支持 `RMAT_MASTER_KEY` 环境变量。旧版明文配置/凭据在加载时自动迁移为密文；配置文件与凭据文件保持 0600 原子写入，Debug 输出脱敏，`rmat doctor` 显示主密钥托管方式。
+- **本机 DSH 一键连接（复用 dst/dsh 登录）**：`rmat login --local` 或 F6 登录弹层 `Ctrl+L` 自动启动 `dsh web --host 127.0.0.1 --port 0`，从启动横幅读取本地地址与临时 Web Token 并加密保存；复用 `~/.dsh` 中 dst/dsh 的 DeepSeek 账号/API Key 登录（RMAT 不复制凭据）；自动复用/重启本机实例，日志 0600，`/logout` 停止本机 dsh web。
 - **应用定位（模型前端 + Agent 工作台）**：RMAT 只作为连接本地与在线模型的前端，不内置模型推理引擎；本地 Strata 运行时/本机 OpenAI 兼容服务与在线 DSH/OpenAI 兼容提供方均由外部服务提供推理能力。RMAT 提供 Agent 模式、本地工具与 MCP 工具调用审批、上下文用量/压缩、附件/语音/上传、真实 PTY 终端、多模型并发、队列、权限、会话/项目/导出等全部前端与 Agent 能力。`rmat-demo` 仅用于开发演示 Mock。
 - **中文输入法与鼠标支持**：禁用 Kitty 键盘增强协议，保留传统 UTF-8 输入通道，foot 等终端切换中文/日文/韩文输入法后可正常提交（非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也按文本插入当前输入框/系统命令行）；bracketed paste 粘贴保留 Unicode。开启鼠标捕获：左键点击执行过程与结果/思考过程/模型调用工具/系统命令行/输入框切换焦点（点击排队区打开 F10）；滚轮在目标窗格上 ±3 行滚动，弹层内滚轮滚动帮助/历史预览/项目/历史对话/输入历史/全部命令列表；终端原生拖选需按住 Shift。
 - **Agent 模式与编程助手**：`/agent [任务|on|off|status]` 切换/提交自主多步任务（输入框标题显示 Agent 与计划步数）；系统提示要求先用 `update_plan` 记录步骤，自主连续调用文件/命令/MCP 工具、执行构建/测试并修复失败，最多 32 轮工具调用并报告实际修改文件与验证结果。编程助手命令 `/code`、`/explain`、`/review`、`/fix`、`/test` 提供创建/讲解/审查/修复/测试工作流。
@@ -142,7 +143,7 @@
 - Linux 或 macOS 终端（256 色 / TrueColor 效果最佳；tmux 可用）。
 - Rust `1.88+`（edition 2024；在 Rust 1.100.1 上开发与测试）。
 - **本地 Strata**（可选但默认）：已安装 Strata（Terminal 或 Desktop）、至少保存过一个 profile、下载好模型。RMAT 不捆绑 Strata 引擎或模型权重。
-- **在线 DSH**（可选）：可访问的 DSH Web 地址与 API 令牌；反向代理 Basic Auth 后还需要用户名/密码。
+- **在线 DSH**（可选）：可访问的 DSH Web 地址与 API 令牌（或使用 `Ctrl+L` / `rmat login --local` 自动启动本机 `dsh web` 并复用 dst/dsh 登录凭据）；反向代理 Basic Auth 后还需要用户名/密码。
 - **自定义在线/本地模型**（可选）：任何 OpenAI 兼容端点；常见本地服务会被自动探测。
 - 无 GPU / 未安装 Strata 时可用仓库自带的 Rust 演示 Mock 二进制 `rmat-demo`（源码 `src/bin/rmat-demo.rs`）预览全部界面与流式效果：`cargo run --bin rmat-demo -- --port 18082`。
 
@@ -153,7 +154,7 @@ cd rmat
 cargo test
 cargo build --release
 make install            # 安装 rmat（及演示工具 rmat-demo）到 ~/.local/bin
-rmat --version            # rmat 0.13.2
+rmat --version            # rmat 0.14.0
 ```
 
 ## 快速开始
@@ -189,6 +190,19 @@ rmat
 
 > **重要区分：在线 DSH ≠ DeepSeek 开放平台/API。** 在线 DSH 指自建的 **DeepSeek Harness Web（`dsh web`）**：服务器地址填 `http://127.0.0.1:39123` 或自建域名，API 令牌填 `dsh web` 启动日志中的 `?token=`（或 `DSH_WEB_TOKEN`），**不是 `platform.deepseek.com` 的 DeepSeek API Key**。`https://platform.deepseek.com`（平台网站）与 `https://api.deepseek.com`（OpenAI 兼容官方 API）都不是 DSH，RMAT 会在登录/连接前直接拒绝并给出指引，不再出现 `DSH session/modelCatalog 返回 HTTP 404` 的困惑。DeepSeek 官方 API 请按下一节配置 `[[providers]]`。
 >
+#### 推荐：本机 DSH 一键连接（复用 dst/dsh 登录凭据）
+
+如果本机已经安装并登录 **dst / dsh**（可在终端运行 `dst doctor` 查看，例如 DEEPSEEK_API_KEY / DeepSeek 账号凭据已设置），RMAT 可以直接复用同一套 `~/.dsh` 登录，不需要手动找服务器地址和 Web Token：
+
+- TUI：按 `F6` / `/login` 打开登录弹层后按 **Ctrl+L**（本机 DSH 一键连接）。
+- CLI：`rmat login --local`。
+- 行为：RMAT 自动启动 `dsh web --no-open --host 127.0.0.1 --port 0`，读取启动横幅中的本地地址与临时 DSH Web Token，走与手动 DSH 相同的 `/connect` + `/api/session/*` 协议；凭据地址/Token 仍加密保存到 `dsh_account.toml`（0600）。
+- 本机 `dsh web` 会在后台保持运行以复用（日志 `~/.local/share/rmat/dsh-web.log`，0600，包含临时 Token，请勿公开）；下次启动/重连/再次按 Ctrl+L 会优先复用已运行实例，若已退出或失效则自动重启。TUI 中 `/logout` 会停止该本机 dsh web。
+- 依赖：本机 `dsh` 命令与 `dst` / DSH 登录配置（`~/.dsh`）；可用环境变量 `RMAT_DSH_BIN` 指定 dsh 可执行文件。RMAT 不读取或复制 `~/.dsh/.credentials.yaml`，由 dsh web 使用其自身登录。
+- 之后：直接输入消息创建/续写 DSH 会话；`F3` 远端/缓存历史；`F5` 选模型与思考档位；`F6` 连接面板（R 重连、L 手动登录/切换账号、O 退出登录并停止本机 dsh web、S 刷新会话、N 新建会话、U 用量与余额）。
+
+#### 手动连接远程/自建 DSH Web
+
 > 按 `F6` 或输入 `/login` 打开登录弹层（服务器地址必须为 `dsh web` 启动地址；用户名/密码为反向代理 HTTP Basic Auth 可选；API 令牌必填且必须是 DSH Web Token）；登录成功后自动保存凭据并切换到在线 DSH。之后：
 
 - 直接输入消息创建/续写 DSH 会话；
@@ -351,7 +365,7 @@ default_model = "deepseek-chat"
 | 命令 | 说明 |
 | --- | --- |
 | `/help` | 快捷键与命令帮助 |
-| `/login` / `/logout` | 登录在线 DSH / 退出并清除凭据 |
+| `/login` / `/logout` | 登录在线 DSH（登录弹层 Ctrl+L 可本机一键连接，复用 dst/dsh 登录）/ 退出并清除凭据（并停止本机 dsh web） |
 | `/dsh` | 在线 DSH 连接面板 |
 | `/strata` | 打开本地 Strata 控制台 |
 | `/start` / `/stop` / `/restart` / `/verify` | 启动 / 停止 / 重启 / 校验本地 Strata 运行时 |
@@ -1068,7 +1082,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **126 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器/逻辑行光标/历史保留、配置路径与目录迁移/凭据权限脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析/DSH 地址拒绝 DeepSeek 平台与 API 校验/DSH 握手 dsh-auth Cookie 校验/提供方探测与余额、工具分类与权限、系统监控解析、聊天导出（Markdown/JSON/TXT、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/会话重命名/退出确认/项目地址与真实路径/项目会话迁移/导出限制/思考历史定位/提交时间耗时/启动恢复/窗格焦点与选择（Shift+←/→ 取消）/单功能快捷键开关（含 Alt+4 系统命令行开关）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/凭据 AES-256-GCM 加解密与旧明文迁移/底栏 F1–F10 网格对齐/真实 PTY Shell 执行与状态持久/中文输入/语音输入模板与自定命令实时/最终转写/上传面板多类型多文件暂存与类型校验/排队 b 光标绑定移动/旧 .mt 项目目录迁移/本地工具读写编辑越界审批/MCP/Agent/中文 IME/鼠标点击滚轮/附件多模态/上下文用量压缩/多模型并行状态与 token/对话明细文件夹/思考工具详情/自定义快捷键等。
+- **128 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器/逻辑行光标/历史保留、配置路径与目录迁移/凭据权限脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析/DSH 地址拒绝 DeepSeek 平台与 API 校验/DSH 握手 dsh-auth Cookie 校验/本机 dsh web 横幅解析与日志脱敏/提供方探测与余额、工具分类与权限、系统监控解析、聊天导出（Markdown/JSON/TXT、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/会话重命名/退出确认/项目地址与真实路径/项目会话迁移/导出限制/思考历史定位/提交时间耗时/启动恢复/窗格焦点与选择（Shift+←/→ 取消）/单功能快捷键开关（含 Alt+4 系统命令行开关）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/凭据 AES-256-GCM 加解密与旧明文迁移/底栏 F1–F10 网格对齐/真实 PTY Shell 执行与状态持久/中文输入/语音输入模板与自定命令实时/最终转写/上传面板多类型多文件暂存与类型校验/排队 b 光标绑定移动/旧 .mt 项目目录迁移/本地工具读写编辑越界审批/MCP/Agent/中文 IME/鼠标点击滚轮/附件多模态/上下文用量压缩/多模型并行状态与 token/对话明细文件夹/思考工具详情/自定义快捷键等。
 - **8 个集成测试**（`tests/integration.rs`，进程内 HTTP Mock）：
   - 本地 SSE 流式对话（含参数透传）+ `/v1/models`/`/v1/status` 探测 + API key 错误提示；
   - DSH Basic Auth 握手 + 模型目录/会话列表 + 错误令牌/密码；
@@ -1092,6 +1106,7 @@ cargo clippy --all-targets -- -D warnings
 - **审批事件流**：DSH `$events` WebSocket 使用独立 `/connect?interactions=answer` 握手获得的 Cookie，仅保存在内存中，供同 Peer 的 `$events/result` 回传审批结果；断开连接时清除待确认项。未知 waterfall 只回传 `next` 委托其它 answerer。
 - **导出与重命名**：`/save` 导出的聊天文件默认权限 0600，可能包含思考过程、工具调用与代码，请自行妥善保管；`/rename` 只修改当前会话标题。
 - 在线 DSH 仅支持 DeepSeek Harness Web（dsh web）的 /connect + /api/session/* 协议；DeepSeek 开放平台/官方 API（platform.deepseek.com、api.deepseek.com）不是 DSH，会被拒绝；DeepSeek API 必须配置为 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。
+- 本机 DSH 一键连接依赖本机 dsh 与 dst/dsh 的 ~/.dsh 登录配置；RMAT 自动启动的 dsh web 默认保持后台运行（日志含临时 Token，0600；/logout 停止），若使用自定义 web profile/端口或远程反代请改用手动填写地址+Token。
 - **权限边界**：RMAT 的权限面板既约束 DSH 主机返回的审批请求（预设/策略/类别/工作区），也约束本地模型工具的审批与类别开关；DSH 主机沙箱是 DSH 执行的最终边界，本地文件工具由 RMAT 限制在当前项目真实目录内，`run_command` 在项目目录通过系统 shell 执行（审批通过后 shell 仍具有当前用户权限）。
 - **前端边界**：RMAT 不内置推理引擎、不提供对外模型服务；推理请求只发送到用户配置的本地/在线模型端点；`rmat-demo` 仅用于本地演示/测试。
 

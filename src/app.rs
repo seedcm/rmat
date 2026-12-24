@@ -2533,8 +2533,14 @@ impl App {
             );
             return;
         }
-        let account =
-            DshAccount { url, username, password, token: token.trim().to_string(), saved_at: now_millis() };
+        let account = DshAccount {
+            url,
+            username,
+            password,
+            token: token.trim().to_string(),
+            saved_at: now_millis(),
+            ..Default::default()
+        };
         self.login_form.submitting = true;
         self.login_form.error = None;
         self.login_in_progress = true;
@@ -2552,6 +2558,34 @@ impl App {
         self.spawn_dsh_connect(account, true);
     }
 
+    /// 本机 DSH 一键连接：自动启动本机 dsh web 并复用 dst/dsh 在 ~/.dsh 中的登录凭据，
+    /// 不需要手动输入服务器地址或 Web Token（由 RMAT 自动读取 dsh web 横幅并保存到凭据文件）。
+    pub(crate) fn submit_local_dsh_login(&mut self) {
+        if self.login_form.submitting {
+            return;
+        }
+        self.login_form.submitting = true;
+        self.login_form.error = None;
+        self.login_in_progress = true;
+        if let Some(task) = self.dsh_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.dsh_forward_task.take() {
+            task.abort();
+        }
+        self.clear_pending_approvals();
+        self.dsh_forward_client_id = None;
+        self.dsh_forward_cookie = None;
+        self.dsh_polling = false;
+        self.dsh_turn_seq += 1;
+        let account = self
+            .dsh_account
+            .clone()
+            .filter(|a| a.local_managed && a.is_configured())
+            .unwrap_or(DshAccount { local_managed: true, ..Default::default() });
+        self.spawn_dsh_connect(account, true);
+    }
+
     pub(crate) fn spawn_dsh_connect(&mut self, account: DshAccount, from_login: bool) {
         self.dsh_connect_seq += 1;
         let seq = self.dsh_connect_seq;
@@ -2559,6 +2593,30 @@ impl App {
             self.dsh_status = DshConnStatus::Connecting;
         }
         self.dsh_account_loading = false;
+        if account.local_managed {
+            let paths = self.paths.clone();
+            let tx = self.tx.clone();
+            let previous = if account.is_configured() { Some(account) } else { None };
+            tokio::spawn(async move {
+                match crate::dsh_local::local_dsh_connect(previous.as_ref(), &paths).await {
+                    Ok(c) => {
+                        let _ = tx.send(AppEvent::DshConnected {
+                            seq,
+                            client: c.client,
+                            account: c.account,
+                            sessions: c.sessions,
+                            catalog: c.catalog,
+                            verify: c.verify,
+                            permission_catalog: c.permission_catalog,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(AppEvent::DshConnectFailed { seq, error });
+                    }
+                }
+            });
+            return;
+        }
         let client = match DshClient::new(&account, self.config.dsh.request_timeout_secs) {
             Ok(c) => c,
             Err(e) => {
@@ -2628,6 +2686,11 @@ impl App {
                 "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列后再退出登录",
             );
             return;
+        }
+        if let Some(account) = self.dsh_account.as_ref()
+            && account.local_managed
+        {
+            crate::dsh_local::stop_local_web(account.local_pid);
         }
         if let Some(task) = self.dsh_task.take() {
             task.abort();
@@ -3756,6 +3819,7 @@ mod tests {
             password: "pw".into(),
             token: "tok".into(),
             saved_at: 0,
+            ..Default::default()
         };
         let form = LoginForm::build(Some(&account), "");
         assert_eq!(form.fields[0].value, "https://dsh.example.com");
@@ -4176,6 +4240,7 @@ mod tests {
             password: String::new(),
             token: "tok".into(),
             saved_at: 0,
+            ..Default::default()
         };
         app.backend = BackendKind::Dsh;
         app.dsh_client = Some(DshClient::new(&account, 5).unwrap());

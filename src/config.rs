@@ -932,6 +932,12 @@ pub struct DshAccount {
     pub token: String,
     #[serde(default)]
     pub saved_at: i64,
+    /// 由 RMAT 自动启动的本机 dsh web（复用 ~/.dsh 的 dst/dsh 登录凭据），退出登录时停止其 PID。
+    #[serde(default)]
+    pub local_managed: bool,
+    /// 本机 dsh web 进程 PID（仅 local_managed）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pid: Option<u32>,
 }
 
 impl fmt::Debug for DshAccount {
@@ -941,6 +947,8 @@ impl fmt::Debug for DshAccount {
             .field("username", &self.username)
             .field("password", &if self.password.is_empty() { "" } else { "<redacted>" })
             .field("token", &if self.token.is_empty() { "" } else { "<redacted>" })
+            .field("local_managed", &self.local_managed)
+            .field("local_pid", &self.local_pid)
             .finish()
     }
 }
@@ -1312,6 +1320,7 @@ mod tests {
             password: "s3cret".into(),
             token: "tok-123456789".into(),
             saved_at: 1,
+            ..Default::default()
         };
         let file = paths.credentials_file();
         save_account(&file, &account).unwrap();

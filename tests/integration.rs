@@ -335,6 +335,7 @@ async fn dsh_handshake_basic_auth_and_verify() {
         password: "pass".into(),
         token: "good-token".into(),
         saved_at: 0,
+        ..Default::default()
     };
     let client = DshClient::new(&account, 10).unwrap();
     let info = client.verify_login().await.unwrap();
@@ -404,6 +405,7 @@ async fn dsh_prompt_turn_polls_until_idle_and_cancel_rpc_works() {
         password: String::new(),
         token: "tok".into(),
         saved_at: 0,
+        ..Default::default()
     };
     let client = DshClient::new(&account, 10).unwrap();
     let mut updates = Vec::new();
@@ -534,6 +536,7 @@ async fn dsh_account_info_reads_profile_and_wallets() {
         password: String::new(),
         token: "tok".into(),
         saved_at: 0,
+        ..Default::default()
     };
     let client = DshClient::new(&account, 10).unwrap();
     let info = client.account_info().await;
@@ -561,6 +564,7 @@ async fn dsh_account_info_reads_profile_and_wallets() {
         password: String::new(),
         token: "tok".into(),
         saved_at: 0,
+        ..Default::default()
     };
     let info = DshClient::new(&account, 10).unwrap().account_info().await;
     assert!(!info.signed_in);
@@ -726,6 +730,7 @@ async fn forwarded_event_result_uses_event_stream_cookie() {
         password: String::new(),
         token: "tok".into(),
         saved_at: 0,
+        ..Default::default()
     };
     let client = DshClient::new(&account, 10).unwrap();
     client

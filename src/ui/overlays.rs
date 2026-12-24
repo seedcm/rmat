@@ -307,7 +307,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "在线 DSH 与自定义模型提供方", p);
     for text in [
-        "• 在线 DSH 登录：地址必须为自建 dsh web 启动地址（如 http://127.0.0.1:39123 或自建域名），API 令牌为启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）；RMAT 以 /connect 换取 dsh-auth-* Cookie 后调用 /api/session/*。platform.deepseek.com / api.deepseek.com 是 DeepSeek 平台/API 而非 DSH，会被拒绝；DeepSeek 官方 API 请用 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。",
+        "• 在线 DSH 登录：按 Ctrl+L（或 rmat login --local）可自动启动本机 dsh web 并复用 dst/dsh 的 ~/.dsh 登录凭据，无需手动填写地址/Token（需已安装并登录 dsh，可用 dst doctor 检查）；也可手动填写自建 dsh web 启动地址（如 http://127.0.0.1:39123 或自建域名）与启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）。RMAT 以 /connect 换取 dsh-auth-* Cookie 后调用 /api/session/*。platform.deepseek.com / api.deepseek.com 是 DeepSeek 平台/API 而非 DSH，会被拒绝；DeepSeek 官方 API 请用 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。",
         "• 自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
         "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
@@ -526,7 +526,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 // ───────────────────────────── 登录 ─────────────────────────────
 
 pub(super) fn draw_login(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 90, 26, "登录在线 DSH", p.purple);
+    let modal = draw_modal(frame, p, 92, 30, "登录在线 DSH", p.purple);
     let inner = modal.inner;
     if inner.height < 8 || inner.width < 24 {
         return;
@@ -537,7 +537,7 @@ pub(super) fn draw_login(frame: &mut Frame, app: &mut App, p: &Palette) {
     let end_y = inner.y + content_h as u16;
     let mut cursor_pos: Option<(u16, u16)> = None;
 
-    let intro = "连接在线 DeepSeek Harness（DSH Web）：地址填 dsh web 启动地址，令牌是启动日志 ?token= 后的 Web Token（不是 DeepSeek API Key）。platform.deepseek.com / api.deepseek.com 不是 DSH；DeepSeek 官方 API 请改用 config.toml [[providers]]（base_url=https://api.deepseek.com/v1 + api_key）。反向代理 Basic Auth 时填写用户名/密码。";
+    let intro = "在线 DSH = 自建 DeepSeek Harness Web（dsh web）。推荐按 Ctrl+L 一键连接：自动启动本机 dsh web 并复用 dst/dsh 在 ~/.dsh 中的登录凭据，无需填写地址/Token。手动填写时：地址为 dsh web 启动地址，令牌是启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）；platform.deepseek.com / api.deepseek.com 不是 DSH，DeepSeek 官方 API 请用 config.toml [[providers]]（base_url=https://api.deepseek.com/v1 + api_key）。反向代理 Basic Auth 时填写用户名/密码。";
     for line in wrap_line(intro, width) {
         if y >= end_y {
             break;
@@ -681,7 +681,7 @@ pub(super) fn draw_login(frame: &mut Frame, app: &mut App, p: &Palette) {
                 Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  Tab/↑↓ 切换字段 · Ctrl+U 清空 · Esc 取消",
+                "  Tab/↑↓ 切换字段 · Ctrl+L 本机 DSH 一键连接（复用 dst/dsh 登录）· Ctrl+U 清空 · Esc 取消",
                 Style::default().fg(p.muted).bg(p.panel),
             ),
         ])

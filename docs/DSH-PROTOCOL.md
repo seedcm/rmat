@@ -23,6 +23,15 @@ RMAT ──HTTPS/HTTP──► 反向代理（可选 Basic Auth）──► dsh 
 - 反向代理的用户名/密码属于 **HTTP Basic Auth**，不是 DSH 原生账号系统。RMAT 把用户名/密码与 API 令牌一起放在登录弹层中，正是为了同时覆盖这两层。
 - 若通过 SSH 端口转发或反向代理访问，请保证地址中的路径前缀与代理配置一致（RMAT 在基础地址后拼接 `/connect` 与 `/api/...`）。
 
+## 1.1 本机一键连接（复用 dst/dsh 登录，可选）
+
+如果本机已安装并登录 DeepSeek Harness（`dst` / `dsh`，凭据位于 `~/.dsh`），可以不让用户手动输入 URL/Token：
+
+- TUI 登录弹层按 `Ctrl+L`（或 CLI `rmat login --local`）。
+- RMAT 执行 `dsh web --no-open --host 127.0.0.1 --port 0`（与 dst 使用同一套 DSH 凭据库/登录），从 stdout 横幅 `dsh web: http://127.0.0.1:PORT/?token=...` 提取地址与临时 Token，随后仍走本文的 `/connect` + `/api/session/*` 协议。
+- 本机 dsh web 保持后台运行以复用（PID 记录在 `dsh_account.toml` 的 `local_pid`；日志 `<data_dir>/dsh-web.log` 0600，包含临时 Token）；RMAT 启动/重连/再次一键连接会优先验证并复用，失效则自动重启；TUI `/logout` 会停止该进程。
+- RMAT 不读取、复制或解密 `~/.dsh/.credentials.yaml`；DeepSeek 账号/API Key 登录由本机 DSH 自己管理。
+
 ## 2. 认证与 Cookie 握手
 
 1. RMAT 发送：

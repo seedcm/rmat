@@ -4,6 +4,7 @@ pub mod app;
 pub mod cli;
 pub mod config;
 pub mod dsh;
+pub mod dsh_local;
 pub mod dsh_stream;
 pub mod export;
 pub mod hardware;

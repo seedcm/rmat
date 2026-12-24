@@ -32,11 +32,14 @@ pub struct Cli {
 pub enum Commands {
     /// 显示环境、Strata 与在线 DSH 的诊断信息
     Doctor,
-    /// 非交互式登录在线 DSH 并保存凭据（0600）
+    /// 登录在线 DSH 并保存凭据（0600）；--local 自动启动本机 dsh web 并复用 dst/dsh 的 ~/.dsh 登录
     Login {
-        /// DSH Web 地址，例如 https://dsh.example.com 或 http://127.0.0.1:39123
+        /// 本机 DSH 一键连接：自动启动本机 dsh web 并复用 dst/dsh 在 ~/.dsh 的登录凭据（无需 --url/--token）
         #[arg(long)]
-        url: String,
+        local: bool,
+        /// DSH Web 地址，例如 https://dsh.example.com 或 http://127.0.0.1:39123（非 --local 时必填）
+        #[arg(long)]
+        url: Option<String>,
         /// HTTP Basic Auth 用户名（可选）
         #[arg(long, default_value = "")]
         username: String,
@@ -72,8 +75,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             tui::run(paths, config).await
         }
         Some(Commands::Doctor) => doctor(&paths).await,
-        Some(Commands::Login { url, username, password, token }) => {
-            login(&paths, url, username, password, token).await
+        Some(Commands::Login { local, url, username, password, token }) => {
+            login(&paths, local, url, username, password, token).await
         }
         Some(Commands::Ask { backend, model, session, prompt }) => {
             ask(&paths, backend, model, session, prompt).await
@@ -95,12 +98,44 @@ fn nonempty(value: Option<String>) -> Option<String> {
 
 async fn login(
     paths: &Paths,
-    url: String,
+    local: bool,
+    url: Option<String>,
     username: String,
     password: String,
     token: Option<String>,
 ) -> Result<()> {
     paths.ensure()?;
+    if local {
+        let previous = load_account(&paths.credentials_file())?;
+        let connected =
+            crate::dsh_local::local_dsh_connect(previous.as_ref(), paths).await.map_err(|e| anyhow!(e))?;
+        let account = connected.account;
+        save_account(&paths.credentials_file(), &account)?;
+        println!("✔ 本机 DSH 登录成功并已保存凭据（0600）：{}", paths.credentials_file().display());
+        println!(
+            "  本机 dsh web：{}（PID {}，{}）",
+            account.url,
+            account.local_pid.unwrap_or(0),
+            if connected.reused { "复用已运行实例" } else { "已启动" }
+        );
+        println!("  API 令牌：{}", mask_secret(&account.token));
+        println!(
+            "  远端会话：{} 个；可用模型：{} 个（{} 个提供方）",
+            connected.verify.session_count, connected.verify.model_count, connected.verify.provider_count
+        );
+        if let Some(default) = &connected.verify.default_model {
+            println!("  默认模型：{}", default.display());
+        }
+        println!(
+            "  提示：复用 dst/dsh 的 ~/.dsh 登录凭据；在 TUI 中按 F2 选择在线 DSH，或 rmat ask --backend dsh ...；TUI /logout 会停止本机 dsh web。"
+        );
+        return Ok(());
+    }
+    let url = url.ok_or_else(|| {
+        anyhow!(
+            "缺少 --url：请提供 DSH Web 地址，或使用 rmat login --local 自动连接本机 DSH（复用 dst/dsh 登录）"
+        )
+    })?;
     let raw_token = token
         .or_else(|| std::env::var("DSH_API_TOKEN").ok())
         .or_else(|| std::env::var("DSH_WEB_TOKEN").ok())
@@ -115,6 +150,7 @@ async fn login(
         password,
         token: token.trim().to_string(),
         saved_at: now_millis(),
+        ..Default::default()
     };
     let client = DshClient::new(&account, 30).map_err(|e| anyhow!(e.to_string()))?;
     let verify = tokio::time::timeout(Duration::from_secs(25), client.verify_login())
@@ -270,7 +306,9 @@ async fn doctor(paths: &Paths) -> Result<()> {
                 Err(_) => println!("  连接：✖ 超时"),
             }
         }
-        None => println!("  凭据：未登录（在 TUI 输入 /login，或运行 rmat login）"),
+        None => println!(
+            "  凭据：未登录（在 TUI 输入 /login 后按 Ctrl+L 本机一键连接，或运行 rmat login --local；也可手动 rmat login --url ... --token ...）"
+        ),
     }
 
     println!();
@@ -570,7 +608,7 @@ async fn ask_dsh(
     prompt: &str,
 ) -> Result<()> {
     let account = load_account(&paths.credentials_file())?.ok_or_else(|| {
-        anyhow!("尚未登录在线 DSH：请先运行 rmat login --url ... --token ...，或在 TUI 中使用 /login")
+        anyhow!("尚未登录在线 DSH：请先运行 rmat login --local（复用 dst/dsh 登录）或 rmat login --url ... --token ...，或在 TUI 中使用 /login（Ctrl+L 本机连接）")
     })?;
     let client =
         DshClient::new(&account, config.dsh.request_timeout_secs).map_err(|e| anyhow!(e.to_string()))?;
