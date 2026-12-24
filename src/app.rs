@@ -863,6 +863,8 @@ pub struct App {
     pub should_quit: bool,
     pub needs_clear: bool,
     pub tick: u64,
+    /// 无按键/鼠标/粘贴操作的 tick 数（空闲后截断文本自动左滚）。
+    pub idle_ticks: u64,
     pub tx: UnboundedSender<AppEvent>,
     pub editor: InputEditor,
     pub menu_selected: usize,
@@ -1213,6 +1215,7 @@ impl App {
             should_quit: false,
             needs_clear: false,
             tick: 0,
+            idle_ticks: 0,
             tx,
             editor,
             menu_selected: 0,
@@ -1485,6 +1488,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.idle_ticks = self.idle_ticks.saturating_add(1);
         self.refresh_input_history_from_disk();
         self.voice_tick();
         if let Some(t) = &self.toast

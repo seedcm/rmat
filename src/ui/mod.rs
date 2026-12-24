@@ -21,9 +21,19 @@ use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, Tool
 use crate::strata::StrataLifecycle;
 use crate::sysmon;
 use crate::theme::Palette;
-use crate::util::{human_tokens, plain_title, spinner_frame, truncate_display, truncate_path, wrap_line};
+use crate::util::{
+    display_fit, human_tokens, plain_title, set_marquee_phase, spinner_frame, truncate_path, wrap_line,
+};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    // 约 1.2s 无按键/鼠标/粘贴操作后，截断文本自动向左滚动显示完整内容。
+    const MARQUEE_IDLE_TICKS: u64 = 10;
+    set_marquee_phase((app.idle_ticks >= MARQUEE_IDLE_TICKS).then(|| app.idle_ticks - MARQUEE_IDLE_TICKS));
+    draw_inner(frame, app);
+    set_marquee_phase(None);
+}
+
+fn draw_inner(frame: &mut Frame, app: &mut App) {
     let p = app.theme.palette();
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(p.bg).fg(p.text)), area);
@@ -197,7 +207,7 @@ fn draw_connected_models_pane(
         .border_style(Style::default().fg(border))
         .style(Style::default().bg(p.panel).fg(p.text))
         .title(Span::styled(
-            truncate_display(&title, area.width.saturating_sub(2) as usize),
+            display_fit(&title, area.width.saturating_sub(2) as usize),
             Style::default().fg(border).bg(p.panel).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
@@ -247,7 +257,7 @@ fn draw_connected_models_pane(
             " {marker} {icon} {} · {} [{}]{}{}",
             model.label, model.model, status, project, progress_text
         );
-        let text = truncate_display(&text, width);
+        let text = display_fit(&text, width);
         let style = if is_active {
             Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD)
         } else if model.running {
@@ -262,7 +272,7 @@ fn draw_connected_models_pane(
     }
     if overflow {
         lines.push(Line::from(Span::styled(
-            truncate_display(
+            display_fit(
                 &format!("… 其余 {} 个模型（Alt+. / Alt+, 可循环切换）", models.len() - take_n),
                 width,
             ),
@@ -292,7 +302,7 @@ fn draw_model_status_panel(
         .border_style(Style::default().fg(border))
         .style(Style::default().bg(p.panel).fg(p.text))
         .title(Span::styled(
-            truncate_display(&title, area.width.saturating_sub(2) as usize),
+            display_fit(&title, area.width.saturating_sub(2) as usize),
             Style::default().fg(border).bg(p.panel).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
@@ -316,7 +326,7 @@ fn draw_model_status_panel(
         };
         let detail = if entry.detail.is_empty() { String::new() } else { format!("  {}", entry.detail) };
         let rest = format!(" {} · {}  [{}]{}", entry.label, entry.model, entry.state, detail);
-        let rest = truncate_display(&rest, width.saturating_sub(2));
+        let rest = display_fit(&rest, width.saturating_sub(2));
         let fg = if entry.busy {
             p.accent
         } else if entry.tone == ModelStatusTone::Error {
@@ -334,7 +344,7 @@ fn draw_model_status_panel(
     if overflow {
         let rest = entries.len().saturating_sub(take_n);
         lines.push(Line::from(Span::styled(
-            truncate_display(&format!("… 其余 {rest} 个模型/运行（/parallel status 查看）"), width),
+            display_fit(&format!("… 其余 {rest} 个模型/运行（/parallel status 查看）"), width),
             Style::default().fg(p.muted).bg(p.panel),
         )));
     }
@@ -568,8 +578,7 @@ fn draw_terminal_pane(frame: &mut Frame, rect: Rect, app: &mut App, p: &Palette,
     }
     let border = if focused { p.accent2 } else { p.border };
     let shell = app.terminal.title_shell();
-    let cwd =
-        truncate_display(&app.terminal.cwd.display().to_string(), rect.width.saturating_sub(26) as usize);
+    let cwd = display_fit(&app.terminal.cwd.display().to_string(), rect.width.saturating_sub(26) as usize);
     let marker = if focused { "▶ " } else { "" };
     let title = if !app.terminal.started {
         format!(" {marker}系统命令行 · 系统终端（聚焦启动） ")
@@ -579,7 +588,7 @@ fn draw_terminal_pane(frame: &mut Frame, rect: Rect, app: &mut App, p: &Palette,
     } else {
         format!(" {marker}系统命令行 · {shell} · {cwd} ")
     };
-    let title = truncate_display(&title, rect.width.saturating_sub(2) as usize);
+    let title = display_fit(&title, rect.width.saturating_sub(2) as usize);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -869,7 +878,7 @@ fn sidebar_sessions(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
                 } else {
                     Style::default().fg(p.text)
                 };
-                let title = truncate_display(&plain_title(&meta.title), w.saturating_sub(2));
+                let title = display_fit(&plain_title(&meta.title), w.saturating_sub(2));
                 out.push(Line::from(vec![
                     Span::styled(marker, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
                     Span::styled(title, style),
@@ -882,7 +891,7 @@ fn sidebar_sessions(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
         BackendKind::Dsh => {
             if !matches!(app.dsh_status, DshConnStatus::Connected) {
                 out.push(Line::from(Span::styled(
-                    format!("  {}", truncate_display(&app.dsh_status.label(), w.saturating_sub(2))),
+                    format!("  {}", display_fit(&app.dsh_status.label(), w.saturating_sub(2))),
                     Style::default().fg(p.muted),
                 )));
                 out.push(Line::from(Span::styled("  按 F6 查看连接面板", Style::default().fg(p.muted))));
@@ -903,8 +912,7 @@ fn sidebar_sessions(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
                     Style::default().fg(p.text)
                 };
                 let suffix = if s.running { " ◌" } else { "" };
-                let title =
-                    truncate_display(&format!("{}{}", plain_title(&s.title), suffix), w.saturating_sub(2));
+                let title = display_fit(&format!("{}{}", plain_title(&s.title), suffix), w.saturating_sub(2));
                 out.push(Line::from(vec![
                     Span::styled(marker, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
                     Span::styled(title, style),
@@ -947,7 +955,7 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
             Span::styled(format!("  {}", if active { "当前" } else { " " }), Style::default().fg(p.muted)),
         ];
         out.push(compose_inside(line1, Line::from(Span::styled("│", Style::default().fg(border))), w));
-        let model = truncate_display(&app.effective_local_model(), w.saturating_sub(5));
+        let model = display_fit(&app.effective_local_model(), w.saturating_sub(5));
         let line2 = if app.strata_status.reachable {
             vec![
                 Span::raw("│ "),
@@ -957,7 +965,7 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
             vec![
                 Span::raw("│ "),
                 Span::styled(
-                    truncate_display(
+                    display_fit(
                         &format!("profile: {}", app.strata.profile.clone().unwrap_or_default()),
                         w.saturating_sub(4),
                     ),
@@ -998,15 +1006,14 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
             (Some(acct), DshConnStatus::Connected) => {
                 let who =
                     if acct.username.is_empty() { String::new() } else { format!("{}@", acct.username) };
-                let text = truncate_display(
+                let text = display_fit(
                     &format!("{who}{}", crate::config::display_authority(&acct.url)),
                     w.saturating_sub(4),
                 );
                 vec![Span::raw("│ "), Span::styled(text, Style::default().fg(p.text))]
             }
             (Some(acct), _) => {
-                let text =
-                    truncate_display(&crate::config::display_authority(&acct.url), w.saturating_sub(4));
+                let text = display_fit(&crate::config::display_authority(&acct.url), w.saturating_sub(4));
                 vec![Span::raw("│ "), Span::styled(text, Style::default().fg(p.muted))]
             }
             (None, _) => {
@@ -1025,7 +1032,7 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
         let border = p.accent2;
         let provider = app.find_provider(id);
         let title = provider.map(|p| p.name()).unwrap_or_else(|| format!("提供方 {id}"));
-        let label = format!("╭─ {} ", truncate_display(&title, w.saturating_sub(5)));
+        let label = format!("╭─ {} ", display_fit(&title, w.saturating_sub(5)));
         let fill = w.saturating_sub(UnicodeWidthStr::width(label.as_str()));
         out.push(Line::from(Span::styled(
             format!("{label}{}╮", "─".repeat(fill.saturating_sub(1))),
@@ -1042,7 +1049,7 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
             Span::styled("  当前", Style::default().fg(p.muted)),
         ];
         out.push(compose_inside(line1, Line::from(Span::styled("│", Style::default().fg(border))), w));
-        let model = truncate_display(&app.active_model_label(), w.saturating_sub(4));
+        let model = display_fit(&app.active_model_label(), w.saturating_sub(4));
         let line2 = vec![
             Span::raw("│ "),
             Span::styled(model, Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
@@ -1107,7 +1114,7 @@ fn truncate_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>>
         } else {
             let budget = width.saturating_sub(used);
             if budget > 0 {
-                let text = truncate_display(span.content.as_ref(), budget);
+                let text = display_fit(span.content.as_ref(), budget);
                 let style = span.style;
                 out.push(Span::styled(text, style));
             }
@@ -1431,7 +1438,7 @@ fn render_scroll_pane(
     }
     if lines.is_empty() {
         let line = Line::from(Span::styled(
-            truncate_display(placeholder, inner.width.saturating_sub(2) as usize),
+            display_fit(placeholder, inner.width.saturating_sub(2) as usize),
             Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC),
         ));
         let y = inner.y + (inner.height / 3).min(inner.height.saturating_sub(1));
@@ -1752,7 +1759,7 @@ fn build_tool_lines(
         let elapsed_w = UnicodeWidthStr::width(elapsed_text.as_str());
         let fixed = 3 + 1 + state_w + 1 + bar_w + 1 + 4 + elapsed_w + 1;
         let name_budget = width.saturating_sub(fixed).max(4);
-        let name_shown = truncate_display(&v.name, name_budget);
+        let name_shown = display_fit(&v.name, name_budget);
         let is_selected = selected == Some(view_idx);
         let mut spans = vec![
             Span::styled(
@@ -1806,7 +1813,7 @@ fn build_tool_lines(
             },
         };
         let detail = if eta_text.is_empty() { detail } else { format!("{detail}{eta_text}") };
-        let detail = truncate_display(&detail, width.saturating_sub(5).max(8));
+        let detail = display_fit(&detail, width.saturating_sub(5).max(8));
         let detail_color = if v.state == ToolUiState::Failed { p.red } else { p.muted };
         lines.push(Line::from(vec![
             Span::styled(
@@ -1849,7 +1856,7 @@ fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &mut 
             "暂无工具调用"
         };
         vec![Line::from(Span::styled(
-            truncate_display(text, width.saturating_sub(1)),
+            display_fit(text, width.saturating_sub(1)),
             Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
         ))]
     } else {
@@ -2053,7 +2060,7 @@ fn build_thinking_transcript(
             && !model.trim().is_empty()
         {
             head.push(Span::styled(
-                format!("  {}", truncate_display(model, width.saturating_sub(36).max(12))),
+                format!("  {}", display_fit(model, width.saturating_sub(36).max(12))),
                 Style::default().fg(p.muted).bg(card_bg),
             ));
         }
@@ -2198,7 +2205,7 @@ fn build_assistant_message(
         && !model.trim().is_empty()
     {
         head.push(Span::styled(
-            format!("  {}", truncate_display(model, width.saturating_sub(40).max(12))),
+            format!("  {}", display_fit(model, width.saturating_sub(40).max(12))),
             Style::default().fg(p.muted),
         ));
     }
@@ -2270,7 +2277,7 @@ fn build_assistant_message(
         if !tool.summary.is_empty() {
             let remaining = width.saturating_sub(5 + UnicodeWidthStr::width(tool.name.as_str()));
             spans.push(Span::styled(
-                format!("  {}", truncate_display(&tool.summary, remaining.max(8))),
+                format!("  {}", display_fit(&tool.summary, remaining.max(8))),
                 Style::default().fg(p.muted),
             ));
         }
@@ -2536,7 +2543,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         if app.strata.cli_installed { "strata CLI 已就绪" } else { "strata CLI 未找到" }
     );
     lines.push(Line::from(Span::styled(
-        format!("   {}", truncate_display(&model_line, width.saturating_sub(4))),
+        format!("   {}", display_fit(&model_line, width.saturating_sub(4))),
         Style::default().fg(p.text),
     )));
     let strata_hint = if app.strata_status.reachable {
@@ -2544,7 +2551,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     } else {
         "   按 F4 打开控制台后按 S 启动运行时；首次加载模型可能需要一两分钟。".to_string()
     };
-    lines.push(Line::from(Span::styled(truncate_display(&strata_hint, width), Style::default().fg(p.muted))));
+    lines.push(Line::from(Span::styled(display_fit(&strata_hint, width), Style::default().fg(p.muted))));
     lines.push(Line::from(""));
 
     // 在线 DSH 卡片
@@ -2626,7 +2633,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             Span::styled(format!(" {name}"), Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
         ]));
         lines.push(Line::from(Span::styled(
-            format!("   {}", truncate_display(&detail, width.saturating_sub(4))),
+            format!("   {}", display_fit(&detail, width.saturating_sub(4))),
             Style::default().fg(p.muted),
         )));
     } else if !app.providers.is_empty() {
@@ -2634,7 +2641,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             app.providers.iter().map(|p| format!("{}（{}）", p.name(), p.config.kind.label())).collect();
         let text = format!("   {} 个自定义模型提供方：{}；按 F2 切换", app.providers.len(), names.join("、"));
         lines.push(Line::from(Span::styled(
-            truncate_display(&format!(" 模型提供方 {text}"), width.saturating_sub(4)),
+            display_fit(&format!(" 模型提供方 {text}"), width.saturating_sub(4)),
             Style::default().fg(p.accent2),
         )));
     }
@@ -2654,11 +2661,11 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         Span::styled("  · F7 调整", Style::default().fg(p.muted)),
     ]));
     lines.push(Line::from(Span::styled(
-        format!("   {}", truncate_display(&hw_text, width.saturating_sub(4))),
+        format!("   {}", display_fit(&hw_text, width.saturating_sub(4))),
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
-        format!("   {}", truncate_display(&app.config.params.summary(), width.saturating_sub(4))),
+        format!("   {}", display_fit(&app.config.params.summary(), width.saturating_sub(4))),
         Style::default().fg(p.text),
     )));
     lines.push(Line::from(vec![
@@ -2838,7 +2845,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
         } else {
             "给 RMAT 发消息…  输入 / 打开命令 · Alt+↑历史 ↓命令 ←语音 →上传 · ? 帮助"
         };
-        let ph = truncate_display(placeholder, text_rect.width as usize);
+        let ph = display_fit(placeholder, text_rect.width as usize);
         frame.render_widget(
             Paragraph::new(Span::styled(ph, Style::default().fg(p.muted).bg(p.panel))),
             Rect::new(text_rect.x, text_rect.y, text_rect.width, 1),
@@ -2916,7 +2923,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             ToastLevel::Error => "✖",
         };
         vec![Span::styled(
-            format!(" {icon} {} ", truncate_display(&toast.text, width.saturating_sub(right_w + 4))),
+            format!(" {icon} {} ", display_fit(&toast.text, width.saturating_sub(right_w + 4))),
             Style::default().fg(color).bg(p.panel_alt).add_modifier(Modifier::BOLD),
         )]
     } else {
@@ -3006,11 +3013,11 @@ fn draw_command_popup(frame: &mut Frame, transcript: Rect, input: Rect, app: &mu
         let marker = if is_sel { "▸ " } else { "  " };
         let name_w = 11usize;
         let name = format!("/{:<width$}", cmd.name, width = name_w.saturating_sub(1));
-        let name = truncate_display(&name, name_w);
+        let name = display_fit(&name, name_w);
         let pad_name =
             format!("{name}{}", " ".repeat(name_w.saturating_sub(UnicodeWidthStr::width(name.as_str()))));
         let desc_budget = inner_w.saturating_sub(2 + name_w + 2);
-        let desc = truncate_display(cmd.desc, desc_budget);
+        let desc = display_fit(cmd.desc, desc_budget);
         let mut spans =
             vec![Span::styled(format!("{marker}{pad_name}"), row_style), Span::styled("  ", row_style)];
         let desc_style = if is_sel { row_style } else { Style::default().bg(p.panel).fg(p.muted) };
@@ -3109,7 +3116,7 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(truncate_display(&text, text_w), Style::default().fg(fg).bg(bg)),
+            Span::styled(display_fit(&text, text_w), Style::default().fg(fg).bg(bg)),
         ];
         if !stats.is_empty() {
             let used: usize = spans.iter().map(span_width).sum();
@@ -3186,7 +3193,7 @@ fn metric_row(label: &str, pct: Option<f32>, value: &str, w: usize, p: &Palette)
     let value_budget = 13usize;
     let bar_w = w.saturating_sub(label_w + 3 + value_budget).clamp(4, 8);
     let value_w = w.saturating_sub(label_w + 3 + bar_w);
-    let label_shown = truncate_display(label, label_w);
+    let label_shown = display_fit(label, label_w);
     let label_pad = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
     let ratio = pct.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
     let filled = ((ratio * bar_w as f32).round() as usize).min(bar_w);
@@ -3207,7 +3214,7 @@ fn metric_row(label: &str, pct: Option<f32>, value: &str, w: usize, p: &Palette)
         Span::styled("░".repeat(bar_w - filled), Style::default().fg(p.border)),
         Span::raw(" "),
         Span::styled(
-            truncate_display(value, value_w),
+            display_fit(value, value_w),
             Style::default().fg(if pct.is_some() { p.text } else { p.muted }),
         ),
     ];
@@ -3227,7 +3234,7 @@ fn metric_row_temp(
     let value_budget = 13usize;
     let bar_w = w.saturating_sub(label_w + 3 + value_budget).clamp(4, 8);
     let value_w = w.saturating_sub(label_w + 3 + bar_w);
-    let label_shown = truncate_display(label, label_w);
+    let label_shown = display_fit(label, label_w);
     let label_pad = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
     let ratio = pct.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
     let filled = ((ratio * bar_w as f32).round() as usize).min(bar_w);
@@ -3244,7 +3251,7 @@ fn metric_row_temp(
     };
     let temp_w = UnicodeWidthStr::width(temp_text.as_str());
     let base_budget = value_w.saturating_sub(1 + temp_w);
-    let base_shown = truncate_display(base, base_budget);
+    let base_shown = display_fit(base, base_budget);
     let base_pad = base_budget.saturating_sub(UnicodeWidthStr::width(base_shown.as_str()));
     let temp_color = match temp {
         None => p.muted,

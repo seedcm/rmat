@@ -18,7 +18,7 @@ use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
 use crate::theme::Palette;
 use crate::util::{
-    format_amount, human_tokens, plain_title, relative_time, spinner_frame, truncate_display, truncate_path,
+    display_fit, format_amount, human_tokens, plain_title, relative_time, spinner_frame, truncate_path,
     wrap_line,
 };
 
@@ -50,7 +50,7 @@ fn draw_modal(frame: &mut Frame, p: &Palette, width: u16, height: u16, title: &s
         .border_style(Style::default().fg(accent))
         .style(Style::default().bg(p.panel).fg(p.text))
         .title(Line::from(Span::styled(
-            format!(" {title} "),
+            format!(" {} ", display_fit(title, w.saturating_sub(4) as usize)),
             Style::default().fg(accent).bg(p.panel).add_modifier(Modifier::BOLD),
         )));
     let inner = block.inner(area);
@@ -145,7 +145,7 @@ fn help_section(lines: &mut Vec<Line<'static>>, title: &str, p: &Palette) {
 
 fn help_pair(lines: &mut Vec<Line<'static>>, key: &str, desc: &str, p: &Palette) {
     let key_w = 24usize;
-    let shown = truncate_display(key, key_w);
+    let shown = display_fit(key, key_w);
     let pad = key_w.saturating_sub(UnicodeWidthStr::width(shown.as_str()));
     lines.push(Line::from(vec![
         Span::styled(
@@ -369,7 +369,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
         "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：Alt+1..4 为开关，第一次聚焦并纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），再按一次收起回到输入框（Alt+4 打开/关闭系统命令行），取消激活后恢复默认大小与布局。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。顶部模型状态右侧同高的模型列表列出所有已连接/运行中的模型，Alt+. / Alt+, 或 Ctrl+Tab / Ctrl+Shift+Tab 随时切换活动模型。",
-        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时，命令菜单可见（输入以 / 开头且无空格）时 ↑↓ 上下选择命令；否则 ↑↓←→ 用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史）；历史输入记录用 Alt+↑（或 Shift+↑，仅用户输入文本），历史有效命令用 Alt+↓（仅有效斜杠命令），所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。截断文本自动左滚：约 1.2 秒无按键/鼠标移动/粘贴操作后，界面与弹层中所有被截断的文本自动向左循环滚动显示完整内容，任意操作后恢复省略号截断；焦点在输入框时，命令菜单可见（输入以 / 开头且无空格）时 ↑↓ 上下选择命令；否则 ↑↓←→ 用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史）；历史输入记录用 Alt+↑（或 Shift+↑，仅用户输入文本），历史有效命令用 Alt+↓（仅有效斜杠命令），所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Alt+↑ / Shift+↑ 打开「历史输入记录」列表：仅列出用户输入文本记录（不包含任何斜杠命令；最新在前），左侧摘要 + 右侧完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Alt+↓ 打开「历史有效命令」列表：仅列出已注册的有效斜杠命令（不包含历史需求文本），按执行顺序显示，Enter 立即执行选中命令。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -593,7 +593,7 @@ pub(super) fn draw_login(frame: &mut Frame, app: &mut App, p: &Palette) {
         let display = field.display_value();
         let text_rect = Rect::new(box_inner.x + 1, box_inner.y, box_inner.width.saturating_sub(2), 1);
         if display.is_empty() {
-            let hint = truncate_display(field.hint, text_rect.width as usize);
+            let hint = display_fit(field.hint, text_rect.width as usize);
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     hint,
@@ -602,7 +602,7 @@ pub(super) fn draw_login(frame: &mut Frame, app: &mut App, p: &Palette) {
                 text_rect,
             );
         } else {
-            let shown = truncate_display(&display, text_rect.width as usize);
+            let shown = display_fit(&display, text_rect.width as usize);
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     shown,
@@ -638,7 +638,7 @@ pub(super) fn draw_login(frame: &mut Frame, app: &mut App, p: &Palette) {
                     Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    truncate_display(field.hint, width.saturating_sub(6)),
+                    display_fit(field.hint, width.saturating_sub(6)),
                     Style::default().fg(p.muted).bg(p.panel),
                 ),
             ]);
@@ -773,7 +773,7 @@ pub(super) fn draw_deepseek_key(frame: &mut Frame, app: &mut App, p: &Palette) {
         if field.value.is_empty() {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    truncate_display(field.hint, text_rect.width as usize),
+                    display_fit(field.hint, text_rect.width as usize),
                     Style::default().fg(p.muted).bg(if focused { p.panel_alt } else { p.bg }),
                 )),
                 text_rect,
@@ -782,7 +782,7 @@ pub(super) fn draw_deepseek_key(frame: &mut Frame, app: &mut App, p: &Palette) {
             let display = field.display_value();
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    truncate_display(&display, text_rect.width as usize),
+                    display_fit(&display, text_rect.width as usize),
                     Style::default().fg(p.text).bg(if focused { p.panel_alt } else { p.bg }),
                 )),
                 text_rect,
@@ -877,7 +877,7 @@ pub(super) fn draw_account_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
                     Style::default().fg(p.purple).bg(p.panel).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    truncate_display(&status, width.saturating_sub(4)),
+                    display_fit(&status, width.saturating_sub(4)),
                     Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
                 ),
             ])),
@@ -1103,7 +1103,7 @@ pub(super) fn draw_strata(frame: &mut Frame, app: &mut App, p: &Palette) {
                 Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                truncate_display(
+                display_fit(
                     app.strata_op_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or(""),
                     width.saturating_sub(13),
                 ),
@@ -1259,7 +1259,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
                     Style::default().fg(p.accent).bg(base_bg).add_modifier(Modifier::BOLD),
                 ));
                 first.push(Span::styled(
-                    truncate_display(entry.title.trim_start_matches("＋ "), list_w.saturating_sub(4)),
+                    display_fit(entry.title.trim_start_matches("＋ "), list_w.saturating_sub(4)),
                     Style::default()
                         .fg(if selected { p.accent } else { p.text })
                         .bg(base_bg)
@@ -1276,7 +1276,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
                 }
                 let title_w = list_w.saturating_sub(if entry.current { 7 } else { 5 });
                 first.push(Span::styled(
-                    truncate_display(&plain_title(&entry.title), title_w),
+                    display_fit(&plain_title(&entry.title), title_w),
                     Style::default().fg(p.text).bg(base_bg).add_modifier(Modifier::BOLD),
                 ));
             }
@@ -1286,7 +1286,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
             let mut second = vec![
                 Span::styled("   ", Style::default().bg(base_bg)),
                 Span::styled(
-                    truncate_display(&entry.detail, list_w.saturating_sub(4)),
+                    display_fit(&entry.detail, list_w.saturating_sub(4)),
                     Style::default().fg(p.muted).bg(base_bg),
                 ),
             ];
@@ -1489,7 +1489,7 @@ fn build_preview_lines(messages: &[Message], width: usize, p: &Palette) -> Vec<L
                 }
                 out.push(Line::from(head));
                 if let Some(reasoning) = msg.reasoning.as_deref().filter(|r| !r.trim().is_empty()) {
-                    let snippet = truncate_display(reasoning, content_w.saturating_sub(8));
+                    let snippet = display_fit(reasoning, content_w.saturating_sub(8));
                     out.push(Line::from(Span::styled(
                         format!("⋯ 思考：{snippet}"),
                         Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::ITALIC),
@@ -1498,7 +1498,7 @@ fn build_preview_lines(messages: &[Message], width: usize, p: &Palette) -> Vec<L
                 for tool in &msg.tool_calls {
                     let line = format!("⚙ {}  {}", tool.name, tool.summary);
                     out.push(Line::from(Span::styled(
-                        format!("  {}", truncate_display(&line, content_w)),
+                        format!("  {}", display_fit(&line, content_w)),
                         Style::default().fg(p.accent2).bg(p.panel),
                     )));
                 }
@@ -1613,7 +1613,7 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
             lines.push(Line::from(vec![
                 Span::styled("─ ", Style::default().fg(p.border).bg(p.panel)),
                 Span::styled(
-                    truncate_display(&entry.title, width.saturating_sub(4)),
+                    display_fit(&entry.title, width.saturating_sub(4)),
                     Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
                 ),
             ]));
@@ -1633,7 +1633,7 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
         };
         let mut first = vec![
             Span::styled(marker, marker_style),
-            Span::styled(truncate_display(&entry.title, width.saturating_sub(12)), title_style),
+            Span::styled(display_fit(&entry.title, width.saturating_sub(12)), title_style),
         ];
         if entry.current {
             first.push(Span::styled(
@@ -1649,7 +1649,7 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
         let mut second = vec![
             Span::styled("    ", Style::default().bg(base_bg)),
             Span::styled(
-                truncate_display(&entry.detail, width.saturating_sub(5)),
+                display_fit(&entry.detail, width.saturating_sub(5)),
                 Style::default().fg(p.muted).bg(base_bg),
             ),
         ];
@@ -1818,7 +1818,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
     // 硬件摘要
     let hw_span = if app.hardware_ready {
         Span::styled(
-            format!(" {} ", truncate_display(&app.hardware.summary(), width.saturating_sub(10))),
+            format!(" {} ", display_fit(&app.hardware.summary(), width.saturating_sub(10))),
             Style::default().fg(p.bg).bg(p.green).add_modifier(Modifier::BOLD),
         )
     } else {
@@ -1916,10 +1916,10 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
             Style::default().fg(if selected { p.text } else { p.green }).bg(bg).add_modifier(Modifier::BOLD);
         let hint_style = Style::default().fg(p.muted).bg(bg);
         let label_w = 20usize;
-        let label_shown = truncate_display(label, label_w);
+        let label_shown = display_fit(label, label_w);
         let pad1 = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
         let value_w = 20usize;
-        let value_shown = truncate_display(value, value_w);
+        let value_shown = display_fit(value, value_w);
         let pad2 = value_w.saturating_sub(UnicodeWidthStr::width(value_shown.as_str()));
         let mut spans = vec![
             Span::styled(
@@ -1933,7 +1933,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
         let used: usize = spans.iter().map(span_width).sum();
         let hint_budget = width.saturating_sub(used);
         spans.push(Span::styled(
-            truncate_display(hint, hint_budget),
+            display_fit(hint, hint_budget),
             hint_style.add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
         ));
         fill_row_bg(&mut spans, width, bg);
@@ -2364,7 +2364,7 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
                 ),
                 Span::styled("◆ ", Style::default().fg(accent).bg(bg).add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    truncate_display(&entry.title, width.saturating_sub(16)),
+                    display_fit(&entry.title, width.saturating_sub(16)),
                     Style::default().fg(p.text).bg(bg).add_modifier(Modifier::BOLD),
                 ),
             ];
@@ -2544,10 +2544,10 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
         let value_style =
             Style::default().fg(if selected { p.text } else { p.green }).bg(bg).add_modifier(Modifier::BOLD);
         let label_w = 18usize;
-        let label_shown = truncate_display(&row_labels[idx], label_w);
+        let label_shown = display_fit(&row_labels[idx], label_w);
         let pad1 = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
         let value_w = 24usize;
-        let value_shown = truncate_display(&values[idx], value_w);
+        let value_shown = display_fit(&values[idx], value_w);
         let pad2 = value_w.saturating_sub(UnicodeWidthStr::width(value_shown.as_str()));
         let mut spans = vec![
             Span::styled(
@@ -2560,7 +2560,7 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
         ];
         let used: usize = spans.iter().map(span_width).sum();
         spans.push(Span::styled(
-            truncate_display(&hints[idx], width.saturating_sub(used)),
+            display_fit(&hints[idx], width.saturating_sub(used)),
             Style::default().fg(p.muted).bg(bg).add_modifier(if selected {
                 Modifier::BOLD
             } else {
@@ -2685,7 +2685,7 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &mut App, p: &Palette) {
         let mut spans = vec![
             Span::styled(prefix, Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)),
             Span::styled(
-                truncate_display(item.text.replace('\n', " ").as_str(), text_w),
+                display_fit(item.text.replace('\n', " ").as_str(), text_w),
                 Style::default().fg(fg).bg(bg),
             ),
         ];
@@ -2803,7 +2803,7 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
         lines.push(Line::from(Span::styled(
             format!(
                 " 本地模型 · 项目真实路径：{}",
-                truncate_display(&app.current_project_path(), width.saturating_sub(14))
+                display_fit(&app.current_project_path(), width.saturating_sub(14))
             ),
             Style::default().fg(p.muted).bg(p.panel),
         )));
@@ -2824,13 +2824,13 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     if !front.request_excerpt.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!(" 请求参数：{}", truncate_display(&front.request_excerpt, width.saturating_sub(12))),
+            format!(" 请求参数：{}", display_fit(&front.request_excerpt, width.saturating_sub(12))),
             Style::default().fg(p.muted).bg(p.panel),
         )));
     }
     if let Some(current) = &app.current_request_text {
         lines.push(Line::from(Span::styled(
-            format!(" 当前请求：{}", truncate_display(&current.replace('\n', " "), width.saturating_sub(12))),
+            format!(" 当前请求：{}", display_fit(&current.replace('\n', " "), width.saturating_sub(12))),
             Style::default().fg(p.muted).bg(p.panel),
         )));
     }
@@ -2871,7 +2871,7 @@ pub(super) fn draw_confirm(frame: &mut Frame, app: &mut App, p: &Palette) {
                 ),
                 Span::styled("  ", Style::default().bg(bg)),
                 Span::styled(
-                    truncate_display(desc, width.saturating_sub(34)),
+                    display_fit(desc, width.saturating_sub(34)),
                     Style::default().fg(desc_fg).bg(bg),
                 ),
             ];
@@ -3009,7 +3009,7 @@ pub(super) fn draw_save(frame: &mut Frame, app: &mut App, p: &Palette) {
                 if selected {
                     editor_with_cursor(&state.path).replace(['\r', '\n'], "")
                 } else {
-                    truncate_display(&state.path.text.replace(['\r', '\n'], ""), width.saturating_sub(16))
+                    display_fit(&state.path.text.replace(['\r', '\n'], ""), width.saturating_sub(16))
                 },
                 value_style,
             ),
@@ -3210,10 +3210,7 @@ pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
                 Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
             ),
             Span::styled("  ", Style::default().bg(bg)),
-            Span::styled(
-                truncate_display(desc, width.saturating_sub(34)),
-                Style::default().fg(desc_fg).bg(bg),
-            ),
+            Span::styled(display_fit(desc, width.saturating_sub(34)), Style::default().fg(desc_fg).bg(bg)),
         ];
         fill_row_bg(&mut spans, width, bg);
         lines.push(Line::from(spans));
@@ -3349,7 +3346,7 @@ pub(super) fn draw_projects(frame: &mut Frame, app: &mut App, p: &Palette) {
                 truncate_path(&entry.path, name_budget)
             };
             let name_shown =
-                if entry.all || entry.path.is_empty() { truncate_display(&name, name_budget) } else { name };
+                if entry.all || entry.path.is_empty() { display_fit(&name, name_budget) } else { name };
             let mut spans = vec![
                 Span::styled(
                     if selected { "▸ " } else { "  " },
@@ -3462,7 +3459,7 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
                 marker,
                 Span::styled(format!("{:02} ", idx + 1), Style::default().fg(p.muted).bg(base_bg)),
                 Span::styled(
-                    truncate_display(&plain_title(&round.demand), list_w.saturating_sub(8)),
+                    display_fit(&plain_title(&round.demand), list_w.saturating_sub(8)),
                     Style::default()
                         .fg(if selected { p.accent } else { p.text })
                         .bg(base_bg)
@@ -3504,7 +3501,7 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
                 meta.push_str(&format!(" · {model}"));
             }
             let mut second: Vec<Span<'static>> = vec![Span::styled(
-                format!("   {}", truncate_display(&meta, list_w.saturating_sub(3))),
+                format!("   {}", display_fit(&meta, list_w.saturating_sub(3))),
                 Style::default().fg(if has_thinking { p.accent2 } else { p.muted }).bg(base_bg),
             )];
             fill_row_bg(&mut second, list_w, base_bg);
@@ -3669,7 +3666,7 @@ pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) 
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                truncate_display(&plain_title(first_line), list_w.saturating_sub(8)),
+                display_fit(&plain_title(first_line), list_w.saturating_sub(8)),
                 Style::default()
                     .fg(if selected { p.accent } else { p.text })
                     .bg(base_bg)
@@ -3765,9 +3762,9 @@ pub(super) fn draw_commands(frame: &mut Frame, app: &mut App, p: &Palette) {
         let bg = if selected { p.panel_alt } else { p.panel };
         let marker_color = if selected { p.accent } else { p.border };
         let usage_w = 28usize;
-        let usage = truncate_display(cmd.usage, usage_w.saturating_sub(1));
+        let usage = display_fit(cmd.usage, usage_w.saturating_sub(1));
         let usage_pad = " ".repeat(usage_w.saturating_sub(UnicodeWidthStr::width(usage.as_str())));
-        let desc = truncate_display(cmd.desc, width.saturating_sub(3 + usage_w + 2));
+        let desc = display_fit(cmd.desc, width.saturating_sub(3 + usage_w + 2));
         let mut spans = vec![
             Span::styled(
                 if selected { "▸ " } else { "  " },
@@ -3931,7 +3928,7 @@ pub(super) fn draw_thinking_detail(frame: &mut Frame, app: &mut App, p: &Palette
             )));
             for call in &msg.tool_calls {
                 lines.push(Line::from(Span::styled(
-                    truncate_display(
+                    display_fit(
                         &format!(
                             "  • {} · {} · {}",
                             call.name,
@@ -4015,7 +4012,7 @@ pub(super) fn draw_tool_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
             lines.push(kv("call_id", call_id.to_string(), p));
         }
         if !call.summary.trim().is_empty() {
-            lines.push(kv("摘要", truncate_display(call.summary.trim(), width.saturating_sub(14)), p));
+            lines.push(kv("摘要", display_fit(call.summary.trim(), width.saturating_sub(14)), p));
         }
         if let Some(started) = call.started_at {
             lines.push(kv("开始时间", format_timestamp_secs(started), p));
@@ -4148,7 +4145,7 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
             meta.push_str(&format!(" · 附件 {} 个", item.attachments.len()));
         }
         lines.push(Line::from(Span::styled(
-            truncate_display(&meta, width),
+            display_fit(&meta, width),
             Style::default().fg(p.muted).bg(p.panel),
         )));
         lines.push(Line::from(""));
@@ -4189,7 +4186,7 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
             let bg = if selected { p.accent2 } else { p.panel };
             let fg = if selected { p.bg } else { p.text };
             let marker = if selected { "▸ " } else { "  " };
-            let line_text = truncate_display(&format!("{marker}{}. {label} — {desc}", i + 1), width);
+            let line_text = display_fit(&format!("{marker}{}. {label} — {desc}", i + 1), width);
             let option_style = if selected {
                 Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
             } else {
@@ -4282,7 +4279,7 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(truncate_display(&text, text_w), Style::default().fg(fg).bg(bg)),
+            Span::styled(display_fit(&text, text_w), Style::default().fg(fg).bg(bg)),
         ];
         let used: usize = spans.iter().map(|span| UnicodeWidthStr::width(span.content.as_ref())).sum();
         if width > used + UnicodeWidthStr::width(meta.as_str()) {
@@ -4354,10 +4351,7 @@ pub(super) fn draw_recent_commands(frame: &mut Frame, app: &mut App, p: &Palette
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                truncate_display(
-                    &plain_title(first_line),
-                    list_w.saturating_sub(4 + prefix.chars().count() + 4),
-                ),
+                display_fit(&plain_title(first_line), list_w.saturating_sub(4 + prefix.chars().count() + 4)),
                 Style::default()
                     .fg(if selected { p.accent } else { p.text })
                     .bg(base_bg)
@@ -4446,7 +4440,7 @@ pub(super) fn draw_upload_picker(frame: &mut Frame, app: &mut App, p: &Palette) 
             Span::styled(marker.to_string(), Style::default().fg(p.accent).bg(p.panel)),
             Span::styled(format!("[{key}] {name}  "), style),
             Span::styled(
-                truncate_display(desc, width.saturating_sub(12)),
+                display_fit(desc, width.saturating_sub(12)),
                 Style::default().fg(p.muted).bg(p.panel),
             ),
         ]));

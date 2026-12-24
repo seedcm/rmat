@@ -6,6 +6,7 @@ use super::*;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.idle_ticks = 0;
         if key.kind == KeyEventKind::Release {
             self.handle_voice_key_release(&key);
             return;
@@ -200,6 +201,7 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        self.idle_ticks = 0;
         match self.overlay {
             Some(OverlayKind::Login) => {
                 if !self.login_form.submitting

@@ -15,6 +15,7 @@ fn hit(rect: Rect, col: u16, row: u16) -> bool {
 
 impl App {
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        self.idle_ticks = 0;
         match mouse.kind {
             MouseEventKind::ScrollUp => self.handle_mouse_scroll(mouse.column, mouse.row, true),
             MouseEventKind::ScrollDown => self.handle_mouse_scroll(mouse.column, mouse.row, false),

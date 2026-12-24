@@ -1,5 +1,6 @@
 //! 无依赖的小工具：按显示宽度折行、截断、相对时间与 spinner。
 
+use std::cell::Cell;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// 把一行文本按终端显示宽度折行。优先在空格处断开；CJK 等无空格文本按字符断开。
@@ -87,6 +88,66 @@ pub fn truncate_display(text: &str, max_width: usize) -> String {
         used += w;
     }
     out.push('…');
+    out
+}
+
+thread_local! {
+    static MARQUEE_PHASE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// 由 UI 绘制入口设置当前空闲滚动相位（None 时不滚动）。
+pub fn set_marquee_phase(phase: Option<u64>) {
+    MARQUEE_PHASE.with(|cell| cell.set(phase));
+}
+
+/// 显示用截断：非空闲时与 truncate_display 相同；空闲滚动时对超出宽度的文本
+/// 返回按显示宽度左移的窗口（保持原宽度并向左滚动显示完整内容）。
+pub fn display_fit(text: &str, max_width: usize) -> String {
+    let phase = MARQUEE_PHASE.with(|cell| cell.get());
+    let Some(phase) = phase else {
+        return truncate_display(text, max_width);
+    };
+    if max_width == 0 {
+        return String::new();
+    }
+    let single = collapse_ws(text);
+    let full_width = UnicodeWidthStr::width(single.as_str());
+    if full_width <= max_width {
+        return single;
+    }
+    let gap = "    ";
+    let cycle_width = full_width + 4;
+    let period = cycle_width + 4;
+    let col_step = (phase / 3) as usize;
+    let pos = col_step % period;
+    let start_col = if pos >= cycle_width { 0 } else { pos };
+    let doubled = format!("{single}{gap}{single}");
+    let mut acc = 0usize;
+    let mut start_char = 0usize;
+    for (i, ch) in doubled.chars().enumerate() {
+        if acc >= start_col {
+            start_char = i;
+            break;
+        }
+        acc += ch.width().unwrap_or(0);
+        start_char = i + 1;
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in doubled.chars().skip(start_char) {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max_width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+        if used >= max_width {
+            break;
+        }
+    }
+    if used < max_width {
+        out.push_str(&" ".repeat(max_width - used));
+    }
     out
 }
 
@@ -243,6 +304,23 @@ pub fn open_url(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_fit_marquees_only_when_phase_set() {
+        set_marquee_phase(None);
+        assert_eq!(display_fit("abcdef", 3), truncate_display("abcdef", 3));
+        set_marquee_phase(Some(0));
+        assert_eq!(display_fit("abcdef", 3), "abc");
+        set_marquee_phase(Some(6));
+        assert_eq!(display_fit("abcdef", 3), "cde");
+        set_marquee_phase(Some(300));
+        assert_eq!(UnicodeWidthStr::width(display_fit("abcdef", 3).as_str()), 3);
+        set_marquee_phase(Some(60));
+        assert!(!display_fit("中文测试内容", 5).is_empty());
+        set_marquee_phase(Some(0));
+        assert_eq!(display_fit("abc", 3), "abc");
+        set_marquee_phase(None);
+    }
 
     #[test]
     fn wraps_ascii_at_word_boundaries() {
