@@ -7,6 +7,7 @@ use super::*;
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
+            self.handle_voice_key_release(&key);
             return;
         }
         // 模型切换：Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（以及 Alt+]）随时切换活动模型。
@@ -936,26 +937,33 @@ impl App {
 
     fn is_valid_history_command(text: &str) -> bool {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let Some(rest) = trimmed.strip_prefix('/') else {
             return false;
-        }
-        if let Some(rest) = trimmed.strip_prefix('/') {
-            let name = rest.split_whitespace().next().unwrap_or("");
-            !name.is_empty() && find_command(name).is_some()
-        } else {
-            true
-        }
+        };
+        let name = rest.split_whitespace().next().unwrap_or("");
+        !name.is_empty() && find_command(name).is_some()
     }
 
-    pub(crate) fn recent_valid_commands(&self) -> Vec<String> {
+    fn is_history_input_record(text: &str) -> bool {
+        let trimmed = text.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('/')
+    }
+
+    /// 历史输入记录：仅用户输入文本（普通消息/多行输入），不包含任何斜杠命令。
+    pub(crate) fn history_input_records(&self) -> Vec<String> {
+        self.editor.history.iter().filter(|text| Self::is_history_input_record(text)).cloned().collect()
+    }
+
+    /// 历史有效命令：仅以 / 开头且已注册的有效斜杠命令，不包含历史需求文本。
+    pub(crate) fn valid_history_commands(&self) -> Vec<String> {
         self.editor.history.iter().filter(|text| Self::is_valid_history_command(text)).cloned().collect()
     }
 
     pub(crate) fn open_recent_commands_overlay(&mut self) {
         self.refresh_input_history_from_disk();
-        let entries = self.recent_valid_commands();
+        let entries = self.valid_history_commands();
         if entries.is_empty() {
-            self.toast(ToastLevel::Info, "暂无最近使用过的有效命令");
+            self.toast(ToastLevel::Info, "暂无历史有效命令");
             return;
         }
         self.recent_commands_selected = entries.len() - 1;
@@ -1107,9 +1115,9 @@ impl App {
 
     pub(crate) fn open_input_history_overlay(&mut self) {
         self.refresh_input_history_from_disk();
-        let entries = self.recent_valid_commands();
+        let entries = self.history_input_records();
         if entries.is_empty() {
-            self.toast(ToastLevel::Info, "暂无有效的历史用户输入记录");
+            self.toast(ToastLevel::Info, "暂无历史输入记录（不包含斜杠命令）");
             return;
         }
         self.input_history_entries = entries;

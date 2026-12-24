@@ -1,6 +1,6 @@
 [package]
 name = "rmat"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.88"
 description = "RMAT (RUST-MY-AI-TUI) — 本地与在线模型统一的终端 AI 前端与 Agent 工作台"

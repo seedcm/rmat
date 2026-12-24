@@ -237,7 +237,17 @@ fn draw_connected_models_pane(
                 .unwrap_or_else(|| model.project_path.clone());
             format!(" · 项目 {}", truncate_display(&name, 14))
         };
-        let text = format!(" {marker} {icon} {} · {} [{}]{}", model.label, model.model, status, project);
+        let progress_text = if model.running {
+            app.model_progress_for_key(&model.key)
+                .map(|info| format!(" · {}", info.compact()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let text = format!(
+            " {marker} {icon} {} · {} [{}]{}{}",
+            model.label, model.model, status, project, progress_text
+        );
         let text = truncate_display(&text, width);
         let style = if is_active {
             Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD)
@@ -500,10 +510,18 @@ fn draw_thinking_pane(frame: &mut Frame, rect: Rect, messages: &[Message], app: 
     };
     let thinking_tokens = if show_reasoning { thinking_tokens(messages) } else { 0 };
     let thinking_focused = show_reasoning && app.pane_focus == PaneFocus::Thinking;
+    let thinking_title = if show_reasoning {
+        match app.active_progress() {
+            Some(info) => format!("思考过程 · {}", info.compact()),
+            None => "思考过程".to_string(),
+        }
+    } else {
+        "思考过程（已隐藏）".to_string()
+    };
     render_scroll_pane(
         frame,
         rect,
-        if show_reasoning { "思考过程" } else { "思考过程（已隐藏）" },
+        &thinking_title,
         if show_reasoning { p.purple } else { p.border },
         lines,
         &mut scroll,
@@ -1686,6 +1704,17 @@ fn build_tool_lines(
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let bar_w = 5usize;
+    let completed_elapsed: Vec<i64> = views
+        .iter()
+        .filter(|v| matches!(v.state, ToolUiState::Completed | ToolUiState::Failed))
+        .filter_map(|v| v.elapsed_ms)
+        .filter(|ms| *ms > 0)
+        .collect();
+    let avg_completed = if completed_elapsed.is_empty() {
+        None
+    } else {
+        Some(completed_elapsed.iter().sum::<i64>() / completed_elapsed.len() as i64)
+    };
     for (view_idx, v) in views.iter().enumerate() {
         let (icon, color) = match v.state {
             ToolUiState::Running => (spinner_frame(tick).to_string(), p.accent),
@@ -1694,7 +1723,20 @@ fn build_tool_lines(
             ToolUiState::Failed => ("✖".to_string(), p.red),
             ToolUiState::Interrupted => ("⚠".to_string(), p.accent2),
         };
-        let pct_f = v.state.progress();
+        let mut pct_f = v.state.progress();
+        let mut eta_text = String::new();
+        if v.state == ToolUiState::Running
+            && let (Some(elapsed), Some(avg)) = (v.elapsed_ms, avg_completed)
+            && avg > 0
+        {
+            if elapsed < avg {
+                pct_f = (elapsed as f32 / avg as f32).clamp(0.05, 0.95);
+                eta_text = format!(" · 预计 ~{}", format_elapsed_ms(avg - elapsed));
+            } else {
+                pct_f = 0.95;
+                eta_text = " · 即将完成".to_string();
+            }
+        }
         let pct = (pct_f * 100.0).round() as u32;
         let filled = ((pct_f * bar_w as f32).round() as usize).min(bar_w);
         let elapsed = v.elapsed_ms.filter(|ms| !(v.state == ToolUiState::Interrupted && *ms == 0));
@@ -1756,6 +1798,7 @@ fn build_tool_lines(
                 None => format!("失败：{}", primary.unwrap_or("工具调用失败")),
             },
         };
+        let detail = if eta_text.is_empty() { detail } else { format!("{detail}{eta_text}") };
         let detail = truncate_display(&detail, width.saturating_sub(5).max(8));
         let detail_color = if v.state == ToolUiState::Failed { p.red } else { p.muted };
         lines.push(Line::from(vec![
@@ -2161,6 +2204,17 @@ fn build_assistant_message(
         head.push(Span::styled(format!("  {text}"), Style::default().fg(p.muted)));
     }
     out.push(Line::from(head));
+    if msg.pending
+        && let Some(info) = app.message_progress(&msg.id)
+    {
+        out.push(Line::from(vec![
+            Span::styled(
+                format!("  [{}] ", info.bar(8)),
+                Style::default().fg(p.accent).bg(p.bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(info.summary(), Style::default().fg(p.muted).bg(p.bg)),
+        ]));
+    }
 
     // 思考过程：仅在单栏合并模式下与结果放在一起；左右分栏时显示在右侧窗格。
     if include_reasoning {
@@ -2747,9 +2801,11 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
         format!("{} · 附件 {} ", title.trim_end(), app.pending_attachments.len())
     };
     let title = if app.voice.recording {
-        format!("{} · 🎙 录音中 Alt+←停止 ", title.trim_end())
+        let secs = app.voice.started_at.elapsed().as_secs_f64();
+        format!("{} · 🎙 录音中 {secs:.1}s · 松开 Alt 结束 ", title.trim_end())
     } else if app.voice.processing {
-        format!("{} · 🎙 转写中… ", title.trim_end())
+        let secs = app.voice.processing_started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        format!("{} · 🎙 转写中 {secs:.1}s ", title.trim_end())
     } else {
         title
     };

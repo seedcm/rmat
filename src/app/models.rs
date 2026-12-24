@@ -676,7 +676,9 @@ impl App {
                 if let Some(tps) = tps {
                     detail_parts.push(format!("{tps:.1} tok/s"));
                 }
-                if let Some(ms) = active_elapsed {
+                if let Some(info) = self.local_progress_active() {
+                    detail_parts.push(info.compact());
+                } else if let Some(ms) = active_elapsed {
                     detail_parts.push(fmt_duration_ms(ms));
                 }
                 detail_parts.push(format!(
@@ -749,7 +751,9 @@ impl App {
                 if let Some(tps) = tps {
                     detail.push(format!("{tps:.1} tok/s"));
                 }
-                if let Some(ms) = active_elapsed {
+                if let Some(info) = self.dsh_progress_active() {
+                    detail.push(info.compact());
+                } else if let Some(ms) = active_elapsed {
                     detail.push(fmt_duration_ms(ms));
                 }
             } else if let DshConnStatus::Error(err) = &self.dsh_status {
@@ -810,7 +814,9 @@ impl App {
                 if let Some(tps) = tps {
                     detail.push(format!("{tps:.1} tok/s"));
                 }
-                if let Some(ms) = active_elapsed {
+                if let Some(info) = self.local_progress_active() {
+                    detail.push(info.compact());
+                } else if let Some(ms) = active_elapsed {
                     detail.push(fmt_duration_ms(ms));
                 }
                 detail.push(format!(
@@ -873,7 +879,11 @@ impl App {
             if let Some(tps) = tps {
                 detail.push(format!("{tps:.1} tok/s"));
             }
-            detail.push(fmt_duration_ms(elapsed));
+            if let Some(info) = self.model_run_progress(run) {
+                detail.push(info.compact());
+            } else {
+                detail.push(fmt_duration_ms(elapsed));
+            }
             if let Some(err) = run.error.as_deref() {
                 detail.push(truncate_display(err, 42));
             }

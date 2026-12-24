@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
 use super::*;
@@ -23,6 +24,7 @@ pub struct VoiceState {
     pub join_prefix: String,
     pub last_partial: Instant,
     pub started_at: Instant,
+    pub processing_started_at: Option<Instant>,
     pub last_error: Option<String>,
     child: Option<Child>,
 }
@@ -42,6 +44,7 @@ impl VoiceState {
             join_prefix: String::new(),
             last_partial: Instant::now(),
             started_at: Instant::now(),
+            processing_started_at: None,
             last_error: None,
             child: None,
         }
@@ -64,6 +67,7 @@ impl VoiceState {
         self.stop_recorder();
         self.recording = false;
         self.processing = false;
+        self.processing_started_at = None;
         self.partial_inflight = false;
         self.cleanup_work_dir();
     }
@@ -497,6 +501,23 @@ async fn transcribe_audio(wav: &Path, cfg: &VoiceConfig) -> Result<String, Strin
 }
 
 impl App {
+    /// Alt/方向键释放事件：按住 Alt+← 录音时松开 Alt（或 ←）立即结束采集并转写。
+    pub(crate) fn handle_voice_key_release(&mut self, key: &KeyEvent) {
+        if !self.voice.recording {
+            return;
+        }
+        use crossterm::event::ModifierKeyCode;
+        let stop =
+            matches!(key.code, KeyCode::Modifier(ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt))
+                || key.modifiers.contains(KeyModifiers::ALT)
+                || key.code == KeyCode::Left;
+        if stop {
+            self.stop_voice_recording();
+        }
+    }
+}
+
+impl App {
     pub(crate) fn voice_tick(&mut self) {
         if !self.voice.recording {
             return;
@@ -597,6 +618,7 @@ impl App {
         self.voice.child = Some(child);
         self.voice.recording = true;
         self.voice.processing = false;
+        self.voice.processing_started_at = None;
         self.voice.raw_path = raw_path;
         self.voice.recorder_label = recorder.label;
         self.voice.backend_label = backend_label;
@@ -616,7 +638,7 @@ impl App {
         self.toast(
             ToastLevel::Info,
             format!(
-                "🎙 录音中（{} · {}）：Alt+← 停止并转写，Esc 取消",
+                "🎙 录音中（{} · {}）：按住 Alt+← 松开结束（或再按 Alt+←）；Esc 取消",
                 self.voice.recorder_label, self.voice.backend_label
             ),
         );
@@ -649,6 +671,7 @@ impl App {
         let _ = std::fs::remove_file(&raw);
         self.voice.seq = self.voice.seq.saturating_add(1);
         self.voice.processing = true;
+        self.voice.processing_started_at = Some(Instant::now());
         let seq = self.voice.seq;
         let tx = self.tx.clone();
         self.toast(ToastLevel::Info, "🎙 已停止录音，正在转写…");
@@ -667,6 +690,7 @@ impl App {
         self.voice.seq = self.voice.seq.saturating_add(1);
         self.voice.recording = false;
         self.voice.processing = false;
+        self.voice.processing_started_at = None;
         self.voice.partial_inflight = false;
         self.voice.partial_text.clear();
         self.editor.set_text(self.voice.join_prefix.trim_end().to_string());
@@ -706,6 +730,7 @@ impl App {
             return;
         }
         self.voice.processing = false;
+        self.voice.processing_started_at = None;
         self.voice.partial_inflight = false;
         match result {
             Ok(text) => {
@@ -759,6 +784,30 @@ mod tests {
         let bytes = std::fs::read(&wav).unwrap();
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(bytes.len(), 48);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn releasing_alt_or_left_stops_recording() {
+        use crossterm::event::{KeyEventKind, ModifierKeyCode};
+        let root = std::env::temp_dir().join(format!("rmat-voice-release-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        for (code, mods) in [
+            (KeyCode::Modifier(ModifierKeyCode::LeftAlt), KeyModifiers::NONE),
+            (KeyCode::Left, KeyModifiers::ALT),
+        ] {
+            app.voice.recording = true;
+            app.voice.join_prefix = "保留前缀".into();
+            app.editor.set_text("保留前缀");
+            app.voice.raw_path = root.join("missing.raw");
+            app.handle_key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Release));
+            assert!(!app.voice.recording, "松开 Alt 或 ← 应结束录音");
+            assert_eq!(app.editor.text, "保留前缀");
+        }
+        app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 

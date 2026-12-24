@@ -1,4 +1,4 @@
-# RMAT (RUST-MY-AI-TUI) 架构说明（v0.12）
+# RMAT (RUST-MY-AI-TUI) 架构说明（v0.13）
 
 ## 1. 设计目标
 
@@ -38,7 +38,8 @@ src/
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
 │   ├── restore.rs      启动自动恢复与退出状态持久化
 │   ├── terminal.rs     真实 PTY 系统终端（portable-pty + vt100、按键编码、回滚、尺寸/生命周期）
-│   ├── voice.rs        语音输入（Alt+←）：麦克风录音、WAV 快照、Superwhisper/Whisper/自定义命令实时与最终转写
+│   ├── voice.rs        语音输入（Alt+← 按住录音/松开结束）：麦克风录音、WAV 快照、Superwhisper/Whisper/自定义命令实时与最终转写
+│   ├── progress.rs     运行中过程进度与 ETA 估算（本地/DSH/后台/并行/工具/语音）
 │   └── tools.rs        本地模型工具定义、执行、审批与工具回合状态
 ├── permissions.rs 工具类别分类、权限预设展示与范围判断
 ├── mcp.rs         MCP 客户端（stdio/HTTP JSON-RPC、tools/list 与 tools/call）
@@ -207,7 +208,7 @@ src/
 
 - 焦点：`PaneFocus { Input, Results, Thinking, Tools, Terminal }`（默认 Input）；焦点切换使用 Alt+1/2/3/4（可配置）或鼠标点击（`Shift+←/→` 已取消，不切换焦点也不移动光标）；系统终端通过 Alt+4 或点击进入。焦点窗口边框高亮且标题带 ▶ 标记，输入框聚焦时标题同样带 ▶；三个内容窗口按 Esc 回到输入框（不清空输入/不取消生成），系统终端内 Esc 透传给 Shell，输入字符/回车/退格等编辑键自动回到输入框。
 - 滚动/选择：焦点在 Results 时普通 ↑/↓ 调用 `scroll_focused_pane` 滚动；焦点在 Thinking/Tools 时 ↑/↓ 改为逐项选择光标（Enter 详情），PageUp/PageDown 仍可滚动对应窗格；焦点在 Terminal 时按键全部交给 PTY Shell（PageUp/PageDown 仅在普通屏幕滚动回滚缓冲）；`Alt+1/2/3/4` 可配置聚焦各窗口；焦点在输入框时 ↑/↓ 移动光标。PgUp/PgDn、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 保留。
-- 历史输入弹层：`OverlayKind::InputHistory`（`draw_input_history`）列出 `app.input_history_entries`（由 `recent_valid_commands` 过滤未知斜杠命令后的历史有效用户输入，最新在前，左侧列表 + 右侧完整内容预览；预览可 PgUp/PgDn 滚动）；输入框焦点下 `Alt+↑`（或 `Shift+↑`）打开；↑↓ 选择、Enter 调用 `editor.set_text` 复制完整内容到输入框（不执行）、Esc 关闭。字段 `input_history_selected/scroll/preview_scroll`。
+- 历史输入弹层：`OverlayKind::InputHistory`（`draw_input_history`）列出 `app.input_history_entries`（由 `history_input_records` 过滤出的历史用户输入文本，**不包含任何斜杠命令**，最新在前，左侧列表 + 右侧完整内容预览；预览可 PgUp/PgDn 滚动）；输入框焦点下 `Alt+↑`（或 `Shift+↑`）打开；↑↓ 选择、Enter 调用 `editor.set_text` 复制完整内容到输入框（不执行）、Esc 关闭。字段 `input_history_selected/scroll/preview_scroll`。
 - 所有命令弹层：`OverlayKind::Commands`（`draw_commands`）列出全部 `COMMANDS`（usage/desc），↑↓/PgUp/PgDn/Home/End 选择，Enter 清空输入并以空参数执行选中命令（可打开其它弹层或执行动作），Esc 关闭；字段 `commands_selected/scroll`。
 - 统计与滚动条：`render_scroll_pane` 裁剪尾部空行后以 `content_line_stats` 统计总行数与非空白字符数，标题为「base · 行 N · 字 M · X tok」；左窗格 token 为 `TokenTotals::from_messages(messages).total_tokens`，右窗格 token 为 `thinking_tokens`（带思考助手消息 `completion_tokens.or(total_tokens)` 之和）。`draw_scrollbar` 在右边框列绘制轨道与滑块（溢出时按 top/total/visible 计算位置，不足一屏显示完整滑块）；工具窗格溢出时同样绘制。工具高度仍按 `2*count+2` 自适应并受思考窗格最小高度约束。
 
@@ -272,8 +273,8 @@ src/
 
 ### 5.26 输入框方向键、历史有效输入/命令面板、排队快捷面板与窗口纵向展开
 
-- 输入框方向键与输入快捷键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`。`Shift+←/→` 已取消（直接忽略，不切换焦点/不移动光标）；`Shift+↑/↓` 仍打开历史有效输入记录/所有命令定义列表。输入框焦点下：`Alt+↑` 打开历史有效用户输入记录（`input_history_entries`，再按关闭），`Alt+↓` 开放最近有效命令（`RecentCommands`，Enter 直接执行，再按关闭），`Alt+←` 开关语音输入（录音中停止/转写中取消，Esc 取消恢复），`Alt+→` 开关上传面板（UploadPicker/AttachPath，再按关闭）；非输入框焦点不触发（系统终端内透传给 Shell）。`overlay_shortcut_target` / `overlay_matches_shortcut` 统一实现 F1..F10、?、Alt+反引号、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 与当前弹层的开关/切换；`close_overlay_by_toggle` 清空 AttachPath 编辑与类型。
-- 历史后台同步与 Alt+↑/↓：`load_history/save_history` 不截断 200 条，完整保存所有提交命令；`InputEditor::push_history` 去重连续相同项后追加。`App::push_history` 写入数据目录 `input_history.json`（0600）并记录 mtime；`on_tick` 调用 `refresh_input_history_from_disk`，文件 mtime 变化时自动重载；命令菜单执行也会 push_history。`recent_valid_commands` 过滤未知斜杠命令；`Alt+↑` 将有效历史存入 `input_history_entries` 并打开 `InputHistory`（Enter 只复制完整内容到输入框）；`Alt+↓` 调用 `open_recent_commands_overlay`，按执行顺序（旧→新）存入 `recent_commands_entries`，默认选中最末，`RecentCommands` 渲染 #001.. 编号与预览，Enter 写回输入框并调用 `handle_enter` 直接执行；`Shift+↑/↓` 保留兼容。
+- 输入框方向键与输入快捷键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`。`Shift+←/→` 已取消（直接忽略，不切换焦点/不移动光标）；`Shift+↑/↓` 仍打开历史输入记录/所有命令定义列表。输入框焦点下：`Alt+↑` 打开历史输入记录（`history_input_records`：仅用户输入文本，不含任何斜杠命令；`input_history_entries`），`Alt+↓` 打开历史有效命令（`valid_history_commands`：仅已注册有效斜杠命令，不含历史需求文本；`RecentCommands`，Enter 直接执行），`Alt+←` 开关语音输入（录音/转写中再按取消，Esc 取消恢复），`Alt+→` 开关上传面板（UploadPicker/AttachPath，再按关闭）；非输入框焦点不触发（系统终端内透传给 Shell）。`overlay_shortcut_target` / `overlay_matches_shortcut` 统一实现 F1..F10、?、Alt+反引号、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 与当前弹层的开关/切换；`close_overlay_by_toggle` 清空 AttachPath 编辑与类型。
+- 历史后台同步与 Alt+↑/↓：`load_history/save_history` 不截断 200 条，完整保存所有提交命令；`InputEditor::push_history` 去重连续相同项后追加。``App::push_history` 写入数据目录 `input_history.json`（0600）并记录 mtime；`on_tick` 调用 `refresh_input_history_from_disk`，文件 mtime 变化时自动重载；命令菜单执行也会 push_history。`history_input_records` 仅保留非空且不以 / 开头的用户输入；`valid_history_commands` 仅保留以 / 开头且 `find_command` 可识别的有效命令。`Alt+↑` 用 `history_input_records` 填充 `input_history_entries` 并打开 `InputHistory`（Enter 只复制完整内容到输入框）；`Alt+↓` 用 `valid_history_commands` 填充 `recent_commands_entries`（按旧→新执行顺序，默认选中最末），`RecentCommands` 渲染 #001.. 编号与预览，Enter 写回输入框并调用 `handle_enter` 直接执行；`Shift+↑/↓` 保留兼容。
 - 排队快捷面板与 b 绑定移动：`OverlayKind::QueueQuick`（总弹层 25 个）由 ``Alt+` `` 在 `handle_editor_key` 最前分支打开；字段 `queue_picker_selected/actions/action/move_mode/move_origin`。列表显示 `#执行序号` 并按从上到下执行；Enter 操作面板：`x/1` 取消移除、`a/3` 直接移到队尾、`b/2` 或选中「往上插队」进入 `move_mode`（记录 origin；↑/↓ 或 j/k 与相邻项 `swap` 并移动光标，可上可下任意行；Enter 确认保留当前位置；Esc 把当前项移回 origin 恢复原顺序）。确认/取消后同步 `queue_selected` 与固定区/F10 编号；空队列自动关闭。`dispatch_next_queued` 始终从 `queue.remove(0)` 取队首，保持 #1→#N 从上到下执行。
 - 窗口展开与左列模型列表：`draw_wide_main` 左列 55% / 右列 45%；左列顶部先切出「模型列表」面板（`draw_connected_models_pane`，高度 `min(模型数,6)+2`，显示已连接/运行中/当前模型与项目），下方内容区再按 `Results` / 排队区 / 输入框布局；`pane_focus == Results` 时结果占满左列内容区并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键；`Alt+1..4` 为开关（再次按下收起回 Input）。侧栏底部 F1–F10 使用固定宽度两列网格（`sidebar_footer_key` 4 列 + `sidebar_footer_label` 6 列），F8 与其余行纵向对齐。
 
@@ -285,11 +286,11 @@ src/
 ### 5.28 语音输入（Alt+←）与上传面板（Alt+→）
 
 - 配置：`Config.voice: VoiceConfig { enabled, backend, command, record_command, device, model, language, partial_interval_ms, sample_rate, channels, timeout_secs }`（默认 auto/zh/1800ms/16000Hz/1ch/60s）；`Config::load` 调用 `VoiceConfig::normalize` 规整后端、语言、间隔与采样率。
-- 语音状态与录音：`App.voice: VoiceState`（`src/app/voice.rs`）保存录制的子进程、原始 PCM 路径、工作目录 `<data_dir>/voice`、序号、实时转写快照前缀 `join_prefix`、`partial_inflight` 与 `last_partial`；录音器自动检测 `arecord` → `pw-record` → `ffmpeg`，或使用 `[voice].record_command`（`{output} {sample_rate} {channels}` 模板，须输出 s16le PCM）；默认设备为系统输入，`device` 可指定外接麦克风。`Alt+←` 开始/停止，`Esc` 取消并恢复录音前输入（`cancel_voice_recording`）。输入框标题显示 `🎙 录音中 Alt+←停止` / `🎙 转写中…`。
+- 语音状态与录音：`App.voice: VoiceState`（`src/app/voice.rs`）保存录制的子进程、原始 PCM 路径、工作目录 `Data_dir/voice`、序号、实时快照前缀 `join_prefix`、`partial_inflight`、`last_partial` 与 `processing_started_at`；录音器自动检测 `arecord` → `pw-record` → `ffmpeg`，或使用 `[voice].record_command`；默认系统输入，`device` 可指定外接设备。**按住 Alt+← 开始录音，松开 Alt（或 ←）结束采集并转写**：录音期间 TUI 临时 push `KeyboardEnhancementFlags::REPORT_EVENT_TYPES`（其他时间保持 legacy UTF-8 输入以兼容中文 IME），`App::handle_key` 收到 `KeyEventKind::Release` 时调用 `handle_voice_key_release`（Alt 修饰键/LeftAlt/RightAlt 或 Left 键释放）→ `stop_voice_recording`；不支持按键释放的终端仍可用再次按 Alt+←（toggle）或 Esc（取消并恢复原输入）结束。输入框标题显示 `🎙 录音中 X.Xs · 松开 Alt 结束` / `🎙 转写中 X.Xs`。
 - 实时与最终转写：`App::voice_tick` 在 120ms tick 中检查录音子进程存活，并按 `partial_interval_ms` 从当前原始 PCM 构造 RIFF/WAVE 快照（`write_wav_from_raw`），异步 `transcribe_audio` 通过 `tokio::process` 调用转写后端，发送 `AppEvent::VoicePartial { seq, result }` / `VoiceDone { seq, result }`；过期 seq 事件被忽略。停止时用完整录音生成 final WAV 做最终转写，成功用 `join_prefix + 文本` 更新输入框，空文本提示未识别到语音。
 - 转写后端：`detect_stt` 按 `[voice].backend`（auto/superwhisper/whisper/command）选择：自定义 `command` 模板（`{audio} {language} {model}`，stdout 文本）、Superwhisper CLI（`superwhisper transcribe <wav>` 排队后轮询 `superwhisper read` 匹配 session_id；未加载模型时先执行 `superwhisper models load`；不带 `--insert`，不触发自动粘贴/剪贴板）、`whisper-cli`（`-m model -f wav -l lang -nt`）或 `whisper` Python CLI（输出 txt）。所有子进程带超时与 kill_on_drop，退出时 `VoiceState::shutdown/Drop` 终止录音并清理临时目录。
 - 上传面板：`OverlayKind::UploadPicker`（`draw_upload_picker`）↑↓/j/k/Tab/1-3 选择 文件/图像/音频，Enter 进入 `OverlayKind::AttachPath`（`draw_attach_path`）；`attach_path_editor` 支持字符/粘贴/方向键/Home/End/Delete/Ctrl+U/K/W/A/E/C、Shift+Enter/Alt+Enter 换行；Enter 调用 `submit_attach_paths`，按行拆分路径、`load_attachment_for_staging` 校验扩展名类型（与所选类别一致）与 12 MiB/8 个限制，全部加入 `pending_attachments` 暂存区并关闭面板；失败保留面板并提示。附件类型/暂存区显示在输入框标题与两个面板底部。
-- 事件与快捷键：`handle_editor_key` 的输入框 Alt+方向键分支处理 ↑ 历史有效记录 / ↓ 最近有效命令 / ← 语音 / → 上传；`Shift+←/→` 在 shift 分支直接 return 取消；`Shift+↑/↓` 保持不变。`handle_paste` 在 `AttachPath` 中写入 `attach_path_editor`。
+- 事件与快捷键：`handle_editor_key` 的输入框 Alt+方向键分支处理 ↑ 历史输入记录（仅用户文本）/ ↓ 历史有效命令（仅有效斜杠命令）/ ← 语音（按住/松开或 toggle）/ → 上传；`Shift+←/→` 在 shift 分支直接 return 取消；`Shift+↑/↓` 保持不变。`handle_paste` 在 `AttachPath` 中写入 `attach_path_editor`。
 
 ### 5.29 多模型并发工作区与模型切换
 
@@ -310,6 +311,14 @@ src/
 - 单功能快捷键开关：`handle_key` 在路由弹层前检查 `overlay_shortcut_target`（F1..F10、?、Alt+反引号、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 等）并匹配当前 OverlayKind：相同则关闭（`close_overlay_by_toggle`），不同则先关闭后由后续逻辑切换到新面板；`handle_editor_key` 对配置窗格快捷键（Alt+1..4 默认）执行开关（再次按下回 `Input`）；语音 `Alt+←` 录音中停止、转写中取消、Esc 取消；弹层内 Esc 关闭。`draw_connected_models_pane` 标题显示循环切换快捷键。
 - 底栏 F1–F10：`sidebar_footer_row` 以 `sidebar_footer_key`（键帽固定 4 列，F10 为 3+1 空格）与 `sidebar_footer_label`（按 UnicodeWidthStr 补齐到 6 列）排成 5 行两列网格：F1/F2、F3/F4、F5/F6、F7/F8、F9/F10；保证 F8 与其它功能键纵向统一，整体宽度 23 列适配侧栏内宽。
 - 应用定位：RMAT 是模型前端 + Agent 工作台，不包含推理引擎/模型权重/对外模型服务；推理由外部 Strata/Ollama/LM Studio/vLLM/llama.cpp 或在线 DSH/OpenAI 兼容提供方完成；F4 Strata 控制台只调用外部 `strata` CLI 做启动/停止/重启/校验，`rmat-demo` 只是开发演示 Mock。现有 Agent/MCP/工具审批/上下文/附件/语音/上传/PTY 终端/队列/权限/会话/项目/导出/余额等前端与 Agent 功能全部保留。
+
+### 5.32 运行过程进度与预计剩余（ETA）
+
+- 模块 `src/app/progress.rs`：`ProgressInfo { label, stage, elapsed_ms, progress: Option<f64>, eta_ms, tokens, target_tokens, tok_per_sec }`；`summary()` / `compact()` 输出「进度 N% · 阶段 · 已用 X · 预计 ~Y · tok/s · token/target」，`bar(width)` 生成方块进度条；无历史/等待审批时 `progress/eta` 为 `None`，不显示虚假 ETA。
+- 本地/后台/并行模型生成：`active_local_progress` / `active_dsh_progress` / `model_run_progress_value` 计算：目标 token 取本会话已完成助手消息历史平均 completion（最多最近 8 条，≥32），否则 `max_tokens.clamp(96,512)`；当前 completion 优先 stats.completion_tokens，否则 `estimate_tokens(content+reasoning)`；tok/s 取 stats 或按已用时间估算；`token_progress` 计算百分比（0.02–0.95，接近/超过目标标「接近完成」并给安全 ETA）与剩余 token/tok/s 的 ETA（最小约 0.8s）。
+- DSH 回合：`active_dsh_progress` 依据 `approval_queue` / `run_state.pending_input` / 工具 WaitingApproval 显示「等待审批/输入」（无 ETA）；运行中工具显示「调用工具 i/n」与完成比例，ETA 用本会话已完成工具平均耗时（最多 8 个）减去当前工具已用；否则用本会话已完成助手平均 elapsed_ms 估算回合进度与剩余（超过平均标「接近完成」并给 ~1.2s 安全 ETA）；无历史则仅显示已用与阶段。
+- UI 集成：主界面待输出助手消息插入 `[████░░░░] 进度条 + summary`（`message_progress`）；思考窗格标题附 `active_progress().compact()`；顶部模型状态面板（`models.rs`）与左列模型列表（`model_progress_for_key`）为运行中模型附 `compact()`；工具面板 `build_tool_lines` 用已完成工具平均耗时计算运行中工具的进度与「预计 ~ / 即将完成」；输入框标题显示录音/转写计时 `VoiceState.started_at` / `processing_started_at`；`active_progress_entries` 汇总活动/后台工作区/并行任务/语音转写进度。
+- 测试：`local_progress_uses_history_average_and_streaming_tokens`、`dsh_progress_handles_average_and_tool_stages`、`model_run_progress_reports_tokens_and_eta`、`releasing_alt_or_left_stops_recording` 及历史过滤断言；共 124 个单元测试。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
@@ -333,6 +342,6 @@ src/
 
 ## 8. 测试策略
 
-- **120 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点与快捷键开关（含 Alt+4 开关系统命令行）/多模型独立工作区并发切换与后台完成路由/历史有效输入与最近有效命令与后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **124 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点与快捷键开关（含 Alt+4 开关系统命令行）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
-- **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；多模型并发实测（两个在线提供方同时流式运行、Ctrl+Tab/Alt+./Alt+, 切换后项目/会话/记录独立、后台完成写回、左列模型列表运行状态、F8 侧栏底栏网格对齐、Alt+4 系统命令行开关）；凭据加密迁移实测（旧明文配置启动后自动变为 rmat-enc:v1 密文且无明文残留）。`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。
+- **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；多模型并发实测（两个在线提供方同时流式运行、Ctrl+Tab/Alt+./Alt+, 切换后项目/会话/记录独立、后台完成写回、左列模型列表运行状态、F8 侧栏底栏网格对齐、Alt+4 系统命令行开关）；凭据加密迁移实测（旧明文配置启动后自动变为 rmat-enc:v1 密文且无明文残留）；进度/ETA 实测（慢速流式模型运行中显示进度条、已用、预计 ~Xs 与 tok/s；松开 Alt 结束录音由单元测试与终端按键释放协议接入验证）；历史面板仅展示过滤后的输入记录/有效命令。`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

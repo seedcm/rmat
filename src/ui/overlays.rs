@@ -198,7 +198,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Shift+↑ / Shift+↓",
-        "弹出历史有效用户输入记录列表 / 弹出所有命令列表（Enter 复制到输入框 / 执行命令）",
+        "历史输入记录列表（仅用户输入文本，不含命令）/ 所有命令定义列表（Enter 复制到输入框 / 执行命令）",
         p,
     );
     help_pair(
@@ -230,13 +230,13 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Alt+↑ / Alt+↓（输入框）",
-        "Alt+↑ 历史有效用户输入记录面板（过滤无效斜杠命令；↑↓ 选择，Enter 复制完整内容到输入框）；Alt+↓ 历史有效命令面板（按执行顺序；Enter 直接执行）",
+        "Alt+↑ 历史输入记录面板（仅用户输入文本，不含斜杠命令；↑↓ 选择，Enter 复制完整内容到输入框）；Alt+↓ 历史有效命令面板（仅有效斜杠命令，不含历史需求；按执行顺序；Enter 直接执行）",
         p,
     );
     help_pair(
         &mut lines,
         "Alt+←（输入框）",
-        "语音输入：按一次开始录音（系统/外接麦克风，录音期间实时转写写入输入框），再按一次停止并完成转写；Esc 取消并恢复录音前输入；自动使用 Superwhisper / Whisper / [voice].command",
+        "语音输入：按住 Alt+← 开始录音（或按一次开始），松开 Alt 结束采集并转写（不支持按键释放的终端可再次按 Alt+← 或 Esc 结束）；实时转写写入输入框；自动使用 Superwhisper / Whisper / [voice].command",
         p,
     );
     help_pair(
@@ -356,8 +356,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
         "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：Alt+1..4 为开关，第一次聚焦并纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），再按一次收起回到输入框（Alt+4 打开/关闭系统命令行），取消激活后恢复默认大小与布局。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。左列顶部模型列表列出所有已连接/运行中的模型，Alt+. / Alt+, 或 Ctrl+Tab / Ctrl+Shift+Tab 随时切换活动模型。",
-        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单）；历史有效用户输入用 Alt+↑（或 Shift+↑），历史有效命令用 Alt+↓，所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
-        "• Alt+↑ / Shift+↑ 打开「历史有效输入记录」列表：过滤无效斜杠命令，左侧列出有效历史用户输入（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Alt+↓ 打开「最近有效命令」列表：按执行顺序显示所有有效命令（过滤无效斜杠命令），Enter 立即执行选中命令。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
+        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单）；历史输入记录用 Alt+↑（或 Shift+↑，仅用户输入文本），历史有效命令用 Alt+↓（仅有效斜杠命令），所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件仅在输入框焦点生效。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• Alt+↑ / Shift+↑ 打开「历史输入记录」列表：仅列出用户输入文本记录（不包含任何斜杠命令；最新在前），左侧摘要 + 右侧完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Alt+↓ 打开「历史有效命令」列表：仅列出已注册的有效斜杠命令（不包含历史需求文本），按执行顺序显示，Enter 立即执行选中命令。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
     ] {
@@ -384,6 +384,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 多模型并发：左侧模型列表展示所有已连接/运行中的本地与在线模型；每个模型端点拥有独立的项目地址、会话 ID、消息记录与工作区引用（workspace.json 的 model_workspaces），并在 .rmat/sessions 中各自保存记录。Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（或 Alt+]）随时切换；切换时当前生成任务自动转入后台继续运行，后台完成后写回其所属模型会话；/parallel <任务> 同时向所有已连接模型发起任务，结果分别写入各自模型会话。",
         "• 单功能快捷键开关：F1..F10、?、Alt+`、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 上传、Alt+← 语音、Alt+1..4 窗格、Alt+4 系统命令行均为按一次打开/展开、再按一次关闭/收起；Esc 可关闭所有弹层并取消语音输入。",
         "• 凭据安全：在线模型服务器地址、API 令牌、DSH 地址/用户名/密码/token、Strata 地址/API key、MCP URL/请求头等敏感字段使用 AES-256-GCM 字段级认证加密（随机 nonce + AAD + 完整性校验，密文前缀 rmat-enc:v1:）；主密钥优先由系统 Secret Service（gnome-keyring/secret-tool）托管，其次 systemd-creds（host+TPM2）封装，最后回退 0600 master.key；也支持 RMAT_MASTER_KEY 环境变量。旧明文配置/凭据自动迁移为密文，配置文件与凭据文件保持 0600 原子写入，Debug 输出脱敏。",
+        "• 进度与预计剩余（ETA）：主模型/后台模型/并行任务生成按历史平均输出或 max_tokens 估算当前进度条、已用时间与预计剩余；DSH 回合按历史平均回合耗时、工具完成比例或等待审批阶段展示进度/阶段；工具调用按已完成调用平均耗时估算预计并显示进度条百分比；结果待输出消息、思考窗格标题、模型状态面板、左列模型列表与语音转写标题同步显示已用/预计（估算值以 ~ 标示，仅作参考，实际以模型返回/工具完成为准）。",
         "• 应用定位：RMAT 仅作为连接本地模型（Strata / 本机 OpenAI 兼容服务）与在线模型（DSH / OpenAI 兼容提供方）的终端前端与 Agent 工作台，不内置模型推理引擎；保留 Agent 模式、本地/ MCP 工具审批、上下文压缩、附件/语音/上传、真实 PTY 终端、队列、权限、会话/项目/导出等全部功能。rmat-demo 仅用于开发演示 Mock。",
     ] {
         for line in wrap_line(text, width) {
@@ -431,7 +432,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     for text in [
         "• 附件上传：输入框聚焦按 Alt+→ 打开上传面板，选择 文件 / 图像 / 音频 类型后 Enter，再输入路径和文件名（支持绝对路径、~/ 与相对项目根目录；每行一个，可一次添加多个，Shift+Enter 换行）并 Enter 加入待发送暂存区；也可使用 /attach <文件路径>（相对当前项目真实目录或绝对/~ 路径）添加；支持图片 png/jpg/jpeg/gif/webp/bmp、音频 mp3/wav/ogg/flac/m4a/aac、文本/代码文件（内联为文本）及其他二进制文件；单文件上限 12 MiB、最多 8 个。输入框标题显示待发送附件数量，用户消息下方显示附件摘要；/attach 查看列表、/attach remove <序号> 移除、/attach clear 清空。附件随下一条消息上传（忙碌时随排队请求一起排队）。",
-        "• 语音输入：输入框聚焦按 Alt+← 开始/停止录音（Esc 取消并恢复原输入）；使用系统默认或 [voice].device 指定的麦克风，默认 16kHz 单声道，录音期间按 partial_interval_ms 定时生成 WAV 快照实时转写并写入输入框，停止后进行最终转写。转写后端自动优先使用 Superwhisper CLI（系统配置的模型/语言，不触发自动粘贴），也可使用 whisper-cli / whisper（需 [voice].model）或 [voice].command 模板；全部可在 config.toml 的 [voice] 配置（enabled/backend/command/record_command/device/model/language/partial_interval_ms/sample_rate/channels/timeout_secs）。",
+        "• 语音输入：输入框聚焦按住 Alt+← 开始录音，松开 Alt 结束采集并完成转写（Esc 取消并恢复原输入；不支持按键释放的终端可再次按 Alt+← 结束）；使用系统默认或 [voice].device 指定的麦克风，默认 16kHz 单声道，录音期间按 partial_interval_ms 定时生成 WAV 快照实时转写并写入输入框，停止后进行最终转写。转写后端自动优先使用 Superwhisper CLI（系统配置的模型/语言，不触发自动粘贴），也可使用 whisper-cli / whisper（需 [voice].model）或 [voice].command 模板；全部可在 config.toml 的 [voice] 配置（enabled/backend/command/record_command/device/model/language/partial_interval_ms/sample_rate/channels/timeout_secs）。",
         "• 多模态协议：图片以 image_url（data URL）、mp3/wav 音频以 input_audio、文本文件以文本片段、其他二进制以 file data URL 发送给本地 Strata / OpenAI 兼容模型。在线 DSH 文本接口仅发送文本附件内容与二进制附件说明（不发送原始图片/音频字节）。会话 JSON 会保存附件数据以便恢复后继续发送；导出 Markdown/纯文本只列出附件摘要，JSON 保留附件字段。",
         "• 上下文用量：顶部状态栏实时显示 ctx 已用/设定 (百分比)（超过 70% 黄色、90% 红色）；已用量按当前系统提示、工具定义、会话消息、思考/工具调用、附件估算，随流式生成与工具执行实时更新。/context（别名 /ctx）在会话中输出已用、设定（[params].context_budget 与 max_tokens）、使用率、剩余、消息数与附件统计。",
         "• 上下文压缩：/compact（别名 /compress）把较早消息压缩为「【上下文压缩摘要】」并保留最近 6 条消息，摘要包含较早的用户需求、助手结论与工具调用摘要，并在压缩后保证摘要 token 小于被压缩消息；摘要会作为 system 消息继续发送给本地模型。仅在当前请求/队列空闲时可执行；消息不超过 6 条时提示无需压缩。DSH 后端压缩本地显示/缓存历史（服务端上下文由远端管理）。",
@@ -3350,7 +3351,7 @@ pub(super) fn draw_rounds(frame: &mut Frame, app: &mut App, p: &Palette) {
 
 pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) {
     let len = app.input_history_entries.len();
-    let title = format!("历史有效输入记录 · 共 {len} 条 · Enter 复制到输入框");
+    let title = format!("历史输入记录（不含命令）· 共 {len} 条 · Enter 复制到输入框");
     let modal = draw_modal(frame, p, 116, 30, &title, p.accent);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 40 {
@@ -3368,7 +3369,7 @@ pub(super) fn draw_input_history(frame: &mut Frame, app: &mut App, p: &Palette) 
     if len == 0 {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "暂无有效的历史用户输入记录。",
+                "暂无历史输入记录（不包含斜杠命令）。",
                 Style::default().fg(p.muted).bg(p.panel),
             )),
             list_rect,
@@ -4047,7 +4048,7 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
 
 pub(super) fn draw_recent_commands(frame: &mut Frame, app: &mut App, p: &Palette) {
     let len = app.recent_commands_entries.len();
-    let title = format!("最近使用的有效命令 · 共 {len} 条 · 按执行顺序 · Enter 执行");
+    let title = format!("历史有效命令（不含需求文本）· 共 {len} 条 · 按执行顺序 · Enter 执行");
     let modal = draw_modal(frame, p, 116, 30, &title, p.accent2);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 40 {

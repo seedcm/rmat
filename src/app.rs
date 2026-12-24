@@ -17,6 +17,8 @@ mod restore;
 mod selection;
 mod session_ops;
 pub use self::multi_model::{ConnectedModel, ModelRuntime, ModelWorkspace};
+mod progress;
+pub use self::progress::ProgressInfo;
 mod terminal;
 pub use self::terminal::TerminalPane;
 mod voice;
@@ -4552,7 +4554,7 @@ mod tests {
         app.handle_editor_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
         assert_eq!(app.pane_focus, PaneFocus::Results);
         // 输入框快捷键在非输入框焦点时不触发
-        app.editor.history = vec!["/help".into()];
+        app.editor.history = vec!["/help".into(), "普通输入".into()];
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         assert_eq!(app.overlay, None);
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));

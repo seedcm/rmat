@@ -296,25 +296,24 @@ mod history_panel_tests {
         app.strata_last_probe = Some(Instant::now());
         app.on_tick();
         assert_eq!(app.editor.history.len(), 4);
-        assert_eq!(app.recent_valid_commands(), vec!["/help", "你好 RMAT", "/queue"]);
+        assert_eq!(app.history_input_records(), vec!["你好 RMAT"]);
+        assert_eq!(app.valid_history_commands(), vec!["/help", "/queue"]);
 
-        // Alt+↑：历史有效用户输入记录面板（过滤无效 /unknown）；Enter 复制到输入框但不执行
+        // Alt+↑：仅历史输入记录（不包含斜杠命令）；Enter 复制到输入框但不执行
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
-        assert_eq!(app.input_history_entries, vec!["/help", "你好 RMAT", "/queue"]);
-        // 最新条目在最前（/queue），第二条为普通消息
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.input_history_entries, vec!["你好 RMAT"]);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
         assert_eq!(app.editor.text, "你好 RMAT");
         assert!(app.local_session.messages.is_empty(), "Alt+↑ 只复制到输入框不发送");
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // Alt+↓：最近有效命令面板（按执行顺序，已过滤无效 /unknown）
+        // Alt+↓：仅历史有效命令（不包含普通需求文本），按执行顺序
         app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
         assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
-        assert_eq!(app.recent_commands_entries, vec!["/help", "你好 RMAT", "/queue"]);
-        assert_eq!(app.recent_commands_selected, 2);
+        assert_eq!(app.recent_commands_entries, vec!["/help", "/queue"]);
+        assert_eq!(app.recent_commands_selected, 1);
         app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         assert_eq!(app.recent_commands_selected, 0);
         // Enter 执行选中的 /help：打开帮助弹层，输入框清空
