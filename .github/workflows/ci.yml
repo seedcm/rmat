@@ -1,4 +1,4 @@
-name: CI
+name: RMAT CI
 
 on:
   push:

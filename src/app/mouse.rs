@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn mouse_click_focuses_panes_and_wheel_scrolls_under_cursor() {
-        let root = std::env::temp_dir().join(format!("mt-mouse-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-mouse-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

@@ -123,8 +123,8 @@ fn build_body(
         let value = ((tp as f64) * 100.0).round() / 100.0;
         obj.insert("top_p".into(), json!(value));
     }
-    if let Some(mt) = p.max_tokens.filter(|v| *v > 0) {
-        obj.insert("max_tokens".into(), json!(mt));
+    if let Some(max_tokens) = p.max_tokens.filter(|v| *v > 0) {
+        obj.insert("max_tokens".into(), json!(max_tokens));
     }
     if endpoint.flavor == EndpointFlavor::Strata {
         if let Some(tk) = p.top_k.filter(|v| *v > 0) {
