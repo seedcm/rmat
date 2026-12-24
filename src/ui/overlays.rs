@@ -160,7 +160,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "输入与发送", p);
     help_pair(&mut lines, "Enter", "发送消息；生成中或队列非空时自动加入排队；命令菜单中执行选中命令", p);
     help_pair(&mut lines, "Shift+Enter / Ctrl+J", "插入换行（Alt+Enter 亦可）", p);
-    help_pair(&mut lines, "Tab", "补全 / 命令；↑↓ 在命令菜单或输入历史中移动", p);
+    help_pair(
+        &mut lines,
+        "Tab",
+        "输入框补全 / 命令菜单；系统命令行补全系统命令与文件/目录路径（支持中文路径）",
+        p,
+    );
     help_pair(&mut lines, "Esc", "取消当前生成 → 关闭弹层 → 清空输入（按序优先）", p);
     help_pair(&mut lines, "Ctrl+C", "生成中=取消当前生成并暂停队列；有输入=清空；空闲不再退出", p);
     help_pair(
@@ -187,7 +192,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "↑ / ↓（焦点在窗格时）",
-        "执行过程与结果/系统命令行滚动（±3 行）；思考过程/模型调用工具移动选择光标（Enter 查看详情）；输入框保持历史/光标功能",
+        "结果/命令行滚动（±3 行）；思考/工具逐项移动选择光标（Enter 详情）；输入框只移动单段/多段内容光标（不切换历史/菜单）",
         p,
     );
     help_pair(
@@ -199,7 +204,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "Alt+1 / Alt+2 / Alt+3 / Alt+4",
-        "聚焦 执行过程与结果 / 思考过程 / 模型调用工具 / 系统命令行（默认快捷键，可在 [ui.pane_shortcuts] 配置）",
+        "聚焦并纵向展开 执行过程与结果 / 思考过程 / 模型调用工具 / 系统命令行（默认快捷键，可在 [ui.pane_shortcuts] 配置；失焦恢复默认大小；Shift+数字不移动焦点）",
         p,
     );
     help_pair(
@@ -210,6 +215,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     );
     help_pair(&mut lines, "PgUp / PgDn", "滚动左侧「执行过程与结果」窗格（±10 行）", p);
     help_pair(&mut lines, "Ctrl+PgUp / PgDn", "滚动右侧「思考过程」窗格（±10 行）", p);
+    help_pair(
+        &mut lines,
+        "Alt+`",
+        "排队快捷面板：显示全部排队需求，↑↓/PgUp/PgDn 滚动选择，Enter 打开操作面板（取消 / 往上插队到队首 / 往后插队到队尾）",
+        p,
+    );
     help_pair(
         &mut lines,
         "Alt+H",
@@ -279,7 +290,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "排队需求与审批确认", p);
     for text in [
         "• 模型思考/执行期间（或队列非空时）在输入框回车提交的需求会进入队列，当前需求完成（含失败/拒绝）后自动执行下一条；排队区固定在输入框上方，每条带编号。",
-        "• F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+E/D 编辑/删除当前选中的排队需求（选择在 F10 弹层中调整）。",
+        "• F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+E/D 编辑/删除当前选中的排队需求（选择在 F10 弹层中调整）。Alt+` 可随时弹出排队快捷面板：↑↓/PgUp/PgDn 滚动选择全部排队需求，Enter 弹出操作面板选择「取消」「往上插队（移到队首）」「往后插队（移到队尾）」，Esc 返回/关闭。",
         "• 手动取消当前生成（Esc/Ctrl+C）会暂停队列，避免误跑后续请求；在 F10 中按 P 或 R 恢复。切换后端、新建/打开历史会话在队列未清空时会被阻止，防止串后端。",
         "• 在线 DSH 需要工具审批时自动弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；补充要求会拒绝当前操作并把「原请求 + 补充要求」放到队列最前，当前回合结束后优先执行。",
         "• 权限不足或审批策略为自动拒绝/自动批准时，MT 会直接向 DSH 回传决定并提示；工具类别不允许时自动拒绝。",
@@ -314,8 +325,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
-        "• Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框」之间循环切换焦点；焦点窗口的边框高亮且标题带 ▶ 标记，输入框聚焦时标题也带 ▶ 标记。除系统命令行外的窗格聚焦时按 Esc 回到输入框（不清空输入、不取消生成）；输入字符/回车/退格等编辑键也会自动回到输入框。",
-        "• 窗格内：执行过程与结果 / 系统命令行焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。焦点在输入框时 ↑/↓ 保持历史/光标行为不变。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• 右列窗格相对左列加宽（左列 55%、右列 45%）。Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框」之间循环切换焦点；Alt+1/2/3/4（可配置）聚焦对应窗口并使其纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），取消激活（Esc/切换焦点）后恢复默认大小与布局。焦点窗口的边框高亮且标题带 ▶ 标记；Shift+数字不再移动焦点。",
+        "• 窗格内：执行过程与结果 / 系统命令行焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单），历史输入改用 Shift+↑，所有命令改用 Shift+↓。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Shift+↑ 打开「历史输入」内容（完整内容）列表：左侧列出历史输入条目（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -433,8 +444,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "系统命令行窗口", p);
     for text in [
-        "• 位置与尺寸：系统命令行窗口位于输入框右侧、模型调用工具窗格正下方，宽度与模型调用工具窗口一致；默认高度与左侧输入框对齐（底部对齐）。当焦点移到该窗口（Shift+←/→ 或 Esc 返回前）时，窗口向上延伸至占满右侧主面板可用高度（不超过主面板高度），宽度保持不变；焦点离开后恢复默认高度。",
-        "• 交互：焦点在系统命令行时，字符/退格/Delete/←→/Home/End 编辑命令行（支持粘贴与 Ctrl+A/E/U/K/W/H 行编辑），Enter 执行命令；↑/↓ 滚动输出（或 PgUp/PgDn ±10 行）；Esc 返回输入框。运行中标题显示 spinner，完成后显示 stdout/stderr 与退出码。",
+        "• 位置与尺寸：系统命令行窗口位于输入框右侧、模型调用工具窗格正下方，随右侧主列加宽（左 55% / 右 45%）；默认高度与左侧输入框对齐（底部对齐）。当焦点移到该窗口（Alt+4、Shift+←/→）时，窗口向上延伸至占满右侧主面板可用高度，宽度保持不变；焦点离开后恢复默认高度。",
+        "• 交互：焦点在系统命令行时，字符/退格/Delete/←/→/Home/End 编辑命令行（支持粘贴、中文/IME 输入与 Ctrl+A/E/U/K/W/H 行编辑），Enter 执行命令；Tab 补全系统命令/文件路径：命令位置补全 PATH 可执行文件 + shell 内建命令，参数位置补全当前项目 cwd 下的文件与目录（支持 ~、相对/绝对路径和中文文件名；多候选时扩展公共前缀并在终端输出候选列表，唯一候选自动补全并在文件后加空格、目录后加 /）；↑/↓ 滚动输出（或 PgUp/PgDn ±10 行）；Esc 返回输入框。运行中标题显示 spinner，完成后显示 stdout/stderr 与退出码。",
         "• 工作目录：命令行严格使用当前会话的项目地址作为 cwd（未设置项目地址或目录不可用时回退到 MT 进程当前目录）；切换项目地址或会话时自动同步工作目录并在输出区写入提示。命令通过系统 shell（Unix 为 sh -c，Windows 为 cmd /C）一次性执行并捕获输出，不支持需要交互式 stdin/PTY 的程序。",
     ] {
         for line in wrap_line(text, width) {
@@ -3781,4 +3792,177 @@ pub(super) fn draw_tool_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
         footer_keys(&[("Esc", "关闭")], p)
     };
     frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+fn queue_backend_label(app: &App, backend: &BackendKind) -> String {
+    match backend {
+        BackendKind::Strata => "本地".to_string(),
+        BackendKind::Dsh => "DSH".to_string(),
+        BackendKind::Provider(id) => app
+            .providers
+            .iter()
+            .find(|provider| provider.id() == id)
+            .map(|provider| provider.name())
+            .unwrap_or_else(|| id.clone()),
+    }
+}
+
+pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
+    if app.queue.is_empty() {
+        app.overlay = None;
+        return;
+    }
+    let len = app.queue.len();
+    if app.queue_picker_actions {
+        let idx = app.queue_picker_selected.min(len - 1);
+        let item = &app.queue[idx];
+        let title = format!("排队操作 · 第 {}/{} 项", idx + 1, len);
+        let modal = draw_modal(frame, p, 78, 18, &title, p.accent2);
+        let inner = modal.inner;
+        if inner.height < 4 || inner.width < 24 {
+            return;
+        }
+        let width = inner.width as usize;
+        let content_h = inner.height.saturating_sub(1) as usize;
+        let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+        let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let waited = (now_millis() - item.created_at).max(0) as u64;
+        let mut meta = format!(
+            "后端：{} · 提交 {} · 已等待 {}",
+            queue_backend_label(app, &item.backend),
+            format_clock_secs(item.created_at),
+            format_duration_ms(waited)
+        );
+        if !item.attachments.is_empty() {
+            meta.push_str(&format!(" · 附件 {} 个", item.attachments.len()));
+        }
+        lines.push(Line::from(Span::styled(
+            truncate_display(&meta, width),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "用户需求：",
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        let demand = item.text.replace(['\r', '\n'], " ");
+        let mut demand_lines: Vec<String> = Vec::new();
+        for part in wrap_line(&demand, width.saturating_sub(4).max(8)) {
+            demand_lines.push(part);
+        }
+        let max_demand_lines = 4usize;
+        for line_text in demand_lines.iter().take(max_demand_lines) {
+            lines.push(Line::from(Span::styled(
+                format!("  {line_text}"),
+                Style::default().fg(p.text).bg(p.panel),
+            )));
+        }
+        if demand_lines.len() > max_demand_lines {
+            lines.push(Line::from(Span::styled(
+                "  …（需求较长，已省略显示）",
+                Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::ITALIC),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "请选择操作（↑↓ 选择，Enter 确认，Esc 返回列表）：",
+            Style::default().fg(p.panel).bg(p.accent2).add_modifier(Modifier::BOLD),
+        )));
+        let options = [
+            ("取消", "取消该排队需求（从队列移除）"),
+            ("往上插队", "移到队首，优先执行"),
+            ("往后插队", "移到队尾，最后执行"),
+        ];
+        for (i, (label, desc)) in options.iter().enumerate() {
+            let selected = app.queue_picker_action == i;
+            let bg = if selected { p.accent2 } else { p.panel };
+            let fg = if selected { p.bg } else { p.text };
+            let marker = if selected { "▸ " } else { "  " };
+            let line_text = truncate_display(&format!("{marker}{}. {label} — {desc}", i + 1), width);
+            let option_style = if selected {
+                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(fg).bg(bg)
+            };
+            lines.push(Line::from(Span::styled(line_text, option_style)));
+        }
+        render_window(frame, content_rect, lines, p);
+        frame.render_widget(
+            Paragraph::new(footer_keys(
+                &[("↑↓", "选择操作"), ("1/2/3", "快捷选择"), ("Enter", "确认"), ("Esc", "返回列表")],
+                p,
+            )),
+            footer_rect,
+        );
+        return;
+    }
+
+    let state = if app.queue_paused {
+        "已暂停"
+    } else if app.any_generating() {
+        "当前完成后自动执行"
+    } else {
+        "等待执行"
+    };
+    let title = format!("排队需求 · {} 项 · {} · Alt+` 操作", len, state);
+    let modal = draw_modal(frame, p, 104, 28, &title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 4 || inner.width < 24 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let selected = app.queue_picker_selected.min(len - 1);
+    app.queue_picker_selected = selected;
+    let visible = content_h;
+    let start = if selected >= visible { selected + 1 - visible } else { 0 };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (offset, item) in app.queue.iter().skip(start).take(visible).enumerate() {
+        let idx = start + offset;
+        let is_sel = idx == selected;
+        let bg = if is_sel { p.accent } else { p.panel };
+        let fg = if is_sel { p.bg } else { p.text };
+        let marker = if is_sel { " ▸ " } else { "   " };
+        let number = format!("{:>2}. ", idx + 1);
+        let mut meta =
+            format!("{} · {}", queue_backend_label(app, &item.backend), format_clock_secs(item.created_at));
+        if !item.attachments.is_empty() {
+            meta.push_str(&format!(" · 附件{}", item.attachments.len()));
+        }
+        let meta_w = UnicodeWidthStr::width(meta.as_str());
+        let prefix_w = 5 + UnicodeWidthStr::width(number.as_str());
+        let reserve = meta_w + 2;
+        let text_w = width.saturating_sub(prefix_w + reserve).max(8);
+        let text = item.text.replace(['\r', '\n'], " ");
+        let mut spans = vec![
+            Span::styled(
+                marker.to_string(),
+                Style::default().fg(if is_sel { p.bg } else { p.accent }).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                number,
+                Style::default()
+                    .fg(if is_sel { p.bg } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(truncate_display(&text, text_w), Style::default().fg(fg).bg(bg)),
+        ];
+        let used: usize = spans.iter().map(|span| UnicodeWidthStr::width(span.content.as_ref())).sum();
+        if width > used + UnicodeWidthStr::width(meta.as_str()) {
+            let gap = width - used - UnicodeWidthStr::width(meta.as_str());
+            spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bg)));
+            spans.push(Span::styled(meta, Style::default().fg(if is_sel { p.bg } else { p.muted }).bg(bg)));
+        }
+        lines.push(Line::from(spans));
+    }
+    render_window(frame, content_rect, lines, p);
+    frame.render_widget(
+        Paragraph::new(footer_keys(&[("↑↓", "滚动选择"), ("Enter", "取消/插队"), ("Esc", "关闭")], p))
+            .style(Style::default().bg(p.panel)),
+        footer_rect,
+    );
 }

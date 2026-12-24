@@ -75,6 +75,7 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::Commands) => overlays::draw_commands(frame, app, p),
         Some(OverlayKind::ThinkingDetail) => overlays::draw_thinking_detail(frame, app, p),
         Some(OverlayKind::ToolDetail) => overlays::draw_tool_detail(frame, app, p),
+        Some(OverlayKind::QueueQuick) => overlays::draw_queue_picker(frame, app, p),
         None => {}
     }
 }
@@ -83,7 +84,7 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let header_h = 3u16;
     let status_h = 1u16;
     let total_w = main.width;
-    let left_w = ((((total_w as u32) * 60) / 100).max(46).min(total_w.saturating_sub(30) as u32)) as u16;
+    let left_w = ((((total_w as u32) * 55) / 100).max(46).min(total_w.saturating_sub(30) as u32)) as u16;
     let right_w = total_w.saturating_sub(left_w);
     let input_inner_w = left_w.saturating_sub(4).max(8) as usize;
     let input_layout = layout_input(&app.editor.text, app.editor.cursor, input_inner_w, 6);
@@ -109,19 +110,26 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let left_col = Rect::new(body.x, body.y, left_w, body.height);
     let right_col = Rect::new(body.x + left_w, body.y, right_w, body.height);
 
-    // 左列：执行过程与结果 + 排队区（可选） + 输入框
-    let raw_queue_h = queue_panel_height(app);
-    let queue_h = if raw_queue_h > 0 { raw_queue_h.min(body.height.saturating_sub(input_h + 3)) } else { 0 };
-    let mut constraints = vec![Constraint::Min(3)];
-    if queue_h > 0 {
-        constraints.push(Constraint::Length(queue_h));
-    }
-    constraints.push(Constraint::Length(input_h));
-    let left_chunks =
-        Layout::default().direction(Direction::Vertical).constraints(constraints).split(left_col);
-    let results_area = left_chunks[0];
-    let queue_area = (queue_h > 0).then(|| left_chunks[1]);
-    let input_area = left_chunks[1 + usize::from(queue_h > 0)];
+    // 左列：焦点在「执行过程与结果」时纵向展开占满左列（隐藏排队区/输入框），失焦后恢复默认布局。
+    let expand_results = app.pane_focus == PaneFocus::Results;
+    let (results_area, queue_area, input_area) = if expand_results {
+        (left_col, None, Rect::default())
+    } else {
+        let raw_queue_h = queue_panel_height(app);
+        let queue_h =
+            if raw_queue_h > 0 { raw_queue_h.min(body.height.saturating_sub(input_h + 3)) } else { 0 };
+        let mut constraints = vec![Constraint::Min(3)];
+        if queue_h > 0 {
+            constraints.push(Constraint::Length(queue_h));
+        }
+        constraints.push(Constraint::Length(input_h));
+        let left_chunks =
+            Layout::default().direction(Direction::Vertical).constraints(constraints).split(left_col);
+        let results = left_chunks[0];
+        let queue = (queue_h > 0).then(|| left_chunks[1]);
+        let input = left_chunks[1 + usize::from(queue_h > 0)];
+        (results, queue, input)
+    };
     app.ui_rects =
         UiRects { results: results_area, input: input_area, queue: queue_area, ..UiRects::default() };
 
@@ -132,7 +140,9 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     if let Some(area) = queue_area {
         draw_queue_panel(frame, area, app, p);
     }
-    draw_input(frame, input_area, app, p, &input_layout);
+    if !expand_results {
+        draw_input(frame, input_area, app, p, &input_layout);
+    }
     // 右列：思考过程 + 模型调用工具 + 系统命令行（终端默认高度与左侧输入框对齐）
     draw_right_column(frame, right_col, &messages, app, p, input_h);
     draw_status_bar(frame, status_rect, app, p);
@@ -279,16 +289,35 @@ fn draw_right_column(
     if rect.width == 0 || rect.height == 0 {
         return;
     }
-    // 焦点在系统命令行时，终端自我向上延伸占满右列（不超过主面板内容高度），宽度不变。
-    if app.pane_focus == PaneFocus::Terminal {
-        app.ui_rects.thinking = Rect::default();
-        app.ui_rects.tools = Rect::default();
-        app.ui_rects.terminal = rect;
-        frame.render_widget(Clear, rect);
-        draw_terminal_pane(frame, rect, app, p, true);
-        return;
-    }
     let tool_views = collect_tool_views(messages, app);
+    // 焦点窗口纵向展开占满右列；取消激活（焦点移走）恢复默认分栏大小。
+    match app.pane_focus {
+        PaneFocus::Terminal => {
+            app.ui_rects.thinking = Rect::default();
+            app.ui_rects.tools = Rect::default();
+            app.ui_rects.terminal = rect;
+            frame.render_widget(Clear, rect);
+            draw_terminal_pane(frame, rect, app, p, true);
+            return;
+        }
+        PaneFocus::Thinking if app.show_reasoning => {
+            app.ui_rects.thinking = rect;
+            app.ui_rects.tools = Rect::default();
+            app.ui_rects.terminal = Rect::default();
+            frame.render_widget(Clear, rect);
+            draw_thinking_pane(frame, rect, messages, app, p);
+            return;
+        }
+        PaneFocus::Tools => {
+            app.ui_rects.thinking = Rect::default();
+            app.ui_rects.tools = rect;
+            app.ui_rects.terminal = Rect::default();
+            frame.render_widget(Clear, rect);
+            draw_tools_pane(frame, rect, &tool_views, app, p);
+            return;
+        }
+        _ => {}
+    }
     let terminal_h = terminal_default_h.max(3).min(rect.height.saturating_sub(6).max(3));
     let remaining = rect.height.saturating_sub(terminal_h).max(4);
     let desired_tools_h = if tool_views.is_empty() {
@@ -315,21 +344,28 @@ fn draw_right_column(
     app.ui_rects.tools = tools_rect;
     app.ui_rects.terminal = terminal_rect;
 
-    let show_reasoning = app.show_reasoning;
-    let right_inner_w = thinking_rect.width.saturating_sub(2).max(8) as usize;
-    let (mut right_lines, highlight_start, selected_start) =
-        build_thinking_transcript(messages, right_inner_w, app, p);
-    if !show_reasoning {
-        right_lines.clear();
+    draw_thinking_pane(frame, thinking_rect, messages, app, p);
+    draw_tools_pane(frame, tools_rect, &tool_views, app, p);
+    draw_terminal_pane(frame, terminal_rect, app, p, false);
+}
+
+fn draw_thinking_pane(frame: &mut Frame, rect: Rect, messages: &[Message], app: &mut App, p: &Palette) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
     }
-    while right_lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
-        right_lines.pop();
+    let show_reasoning = app.show_reasoning;
+    let inner_w = rect.width.saturating_sub(2).max(8) as usize;
+    let (mut lines, highlight_start, selected_start) = build_thinking_transcript(messages, inner_w, app, p);
+    if !show_reasoning {
+        lines.clear();
+    }
+    while lines.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
+        lines.pop();
     }
     if app.think_scroll_to_focus {
         if show_reasoning && let Some(line_idx) = highlight_start {
-            let visible_h = thinking_rect.height.saturating_sub(2) as usize;
-            let total = right_lines.len();
-            let max_scroll = total.saturating_sub(visible_h);
+            let visible_h = rect.height.saturating_sub(2) as usize;
+            let max_scroll = lines.len().saturating_sub(visible_h);
             let top = line_idx.min(max_scroll);
             app.think_scroll = max_scroll.saturating_sub(top);
         }
@@ -337,15 +373,14 @@ fn draw_right_column(
     }
     if app.think_scroll_to_selection {
         if show_reasoning && let Some(line_idx) = selected_start {
-            let visible_h = thinking_rect.height.saturating_sub(2) as usize;
-            let total = right_lines.len();
-            let max_scroll = total.saturating_sub(visible_h);
+            let visible_h = rect.height.saturating_sub(2) as usize;
+            let max_scroll = lines.len().saturating_sub(visible_h);
             let top = line_idx.min(max_scroll);
             app.think_scroll = max_scroll.saturating_sub(top);
         }
         app.think_scroll_to_selection = false;
     }
-    let mut right_scroll = app.think_scroll;
+    let mut scroll = app.think_scroll;
     let placeholder = if show_reasoning {
         "暂无思考过程（模型未返回思考内容）"
     } else {
@@ -355,19 +390,17 @@ fn draw_right_column(
     let thinking_focused = show_reasoning && app.pane_focus == PaneFocus::Thinking;
     render_scroll_pane(
         frame,
-        thinking_rect,
+        rect,
         if show_reasoning { "思考过程" } else { "思考过程（已隐藏）" },
         if show_reasoning { p.purple } else { p.border },
-        right_lines,
-        &mut right_scroll,
+        lines,
+        &mut scroll,
         placeholder,
         thinking_tokens,
         thinking_focused,
         p,
     );
-    app.think_scroll = right_scroll;
-    draw_tools_pane(frame, tools_rect, &tool_views, app, p);
-    draw_terminal_pane(frame, terminal_rect, app, p, false);
+    app.think_scroll = scroll;
 }
 
 fn draw_terminal_pane(frame: &mut Frame, rect: Rect, app: &mut App, p: &Palette, expanded: bool) {
@@ -1088,7 +1121,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
 
 fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], app: &mut App, p: &Palette) {
     let total_w = area.width;
-    let left_w = ((((total_w as u32) * 60) / 100).max(46).min(total_w.saturating_sub(30) as u32)) as u16;
+    let left_w = ((((total_w as u32) * 55) / 100).max(46).min(total_w.saturating_sub(30) as u32)) as u16;
     let right_w = total_w.saturating_sub(left_w);
     let left_rect = Rect::new(area.x, area.y, left_w, area.height);
     let right_rect = Rect::new(area.x + left_w, area.y, right_w, area.height);
@@ -2785,7 +2818,8 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     } else {
         "即将执行"
     };
-    let title = format!(" 排队请求 · {} 项 · {} · F10 管理 · Alt+E 编辑 ", app.queue.len(), state);
+    let title =
+        format!(" 排队请求 · {} 项 · {} · F10 管理 · Alt+E 编辑 · Alt+` 快捷面板 ", app.queue.len(), state);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

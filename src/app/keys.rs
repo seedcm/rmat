@@ -31,6 +31,7 @@ impl App {
                 OverlayKind::InputHistory => self.handle_input_history_key(key),
                 OverlayKind::Commands => self.handle_commands_key(key),
                 OverlayKind::ThinkingDetail | OverlayKind::ToolDetail => self.handle_detail_key(key),
+                OverlayKind::QueueQuick => self.handle_queue_picker_key(key),
             }
             return;
         }
@@ -141,6 +142,11 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         const PANE_SCROLL_STEP: usize = 3;
+        // Alt+`：打开排队需求快捷面板（展示全部排队项，Enter 选择取消/插队/后排）
+        if alt && !ctrl && matches!(key.code, KeyCode::Char('`')) {
+            self.open_queue_picker_overlay();
+            return;
+        }
         // 可配置的窗格聚焦快捷键（默认 Alt+1 执行结果 / Alt+2 思考 / Alt+3 工具 / Alt+4 系统命令行）
         if let Some(focus) = self.configured_pane_shortcut(&key) {
             self.focus_pane(focus);
@@ -310,7 +316,9 @@ impl App {
                 KeyCode::PageDown => {
                     self.terminal.scroll = self.terminal.scroll.saturating_sub(10);
                 }
-                KeyCode::Tab => {}
+                KeyCode::Tab => {
+                    self.complete_terminal_input();
+                }
                 KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
                     'c' => self.terminal.editor.clear(),
                     'u' => self.terminal.editor.kill_to_start(),
@@ -526,21 +534,15 @@ impl App {
     }
 
     pub(crate) fn handle_editor_up(&mut self) {
-        let matches = command_matches(&self.editor.text);
-        if !matches.is_empty() {
-            self.menu_selected = self.menu_selected.saturating_sub(1);
-        } else if !self.editor.text.contains('\n') || self.editor.hist_pos.is_some() {
-            self.editor.history_prev();
+        // 输入框焦点下 ↑↓ 只移动已输入（单段/多段）内容的光标，不再浏览历史/切换命令菜单。
+        if !self.editor.is_empty() {
+            self.editor.move_up();
         }
     }
 
     pub(crate) fn handle_editor_down(&mut self) {
-        let matches = command_matches(&self.editor.text);
-        if !matches.is_empty() {
-            let max = matches.len().saturating_sub(1);
-            self.menu_selected = (self.menu_selected + 1).min(max);
-        } else if !self.editor.text.contains('\n') || self.editor.hist_pos.is_some() {
-            self.editor.history_next();
+        if !self.editor.is_empty() {
+            self.editor.move_down();
         }
     }
 

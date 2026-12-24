@@ -101,6 +101,57 @@ impl InputEditor {
         }
     }
 
+    /// 光标上移一个逻辑行，尽量保持列位置；已在首行返回 false。
+    pub fn move_up(&mut self) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let mut line_start = 0usize;
+        for (i, ch) in chars.iter().enumerate().take(cursor) {
+            if *ch == '\n' {
+                line_start = i + 1;
+            }
+        }
+        if line_start == 0 {
+            return false;
+        }
+        let col = cursor - line_start;
+        let prev_end = line_start - 1;
+        let prev_start = chars[..prev_end].iter().rposition(|ch| *ch == '\n').map(|i| i + 1).unwrap_or(0);
+        let prev_len = prev_end - prev_start;
+        self.cursor = prev_start + col.min(prev_len);
+        true
+    }
+
+    /// 光标下移一个逻辑行，尽量保持列位置；已在末行返回 false。
+    pub fn move_down(&mut self) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let Some(offset) = chars[cursor..].iter().position(|ch| *ch == '\n') else {
+            return false;
+        };
+        let current_line_end = cursor + offset;
+        let line_start = chars[..cursor].iter().rposition(|ch| *ch == '\n').map(|i| i + 1).unwrap_or(0);
+        let col = cursor - line_start;
+        let next_start = current_line_end + 1;
+        let next_len =
+            chars[next_start..].iter().position(|ch| *ch == '\n').unwrap_or(chars.len() - next_start);
+        self.cursor = next_start + col.min(next_len);
+        true
+    }
+
+    /// 按字符下标区间替换文本并更新光标（供系统命令行 TAB 补全使用）。
+    pub fn replace_char_range(&mut self, start_char: usize, end_char: usize, replacement: &str) -> usize {
+        let len = self.char_count();
+        let start = start_char.min(len);
+        let end = end_char.min(len).max(start);
+        let byte_start = byte_index(&self.text, start);
+        let byte_end = byte_index(&self.text, end);
+        self.text.replace_range(byte_start..byte_end, replacement);
+        self.cursor = start + char_len(replacement);
+        self.reset_browse();
+        self.cursor
+    }
+
     pub fn home(&mut self) {
         // 逻辑行首（上一个换行之后）
         let before = &self.text[..self.byte_cursor()];
@@ -318,5 +369,40 @@ mod tests {
         ed.insert_str("a\r\nb\rc\u{0007}\td");
         assert_eq!(ed.text, "a\nb\nc    d");
         assert_eq!(ed.cursor, char_len(&ed.text));
+    }
+
+    #[test]
+    fn vertical_cursor_moves_across_logical_lines() {
+        let mut ed = InputEditor::default();
+        ed.set_text("第一行abc\n第二行de\n末行");
+        // 末行第 1 列（列 1）
+        ed.cursor = ed.char_count() - 1;
+        assert_eq!(ed.text.chars().nth(ed.cursor), Some('行'));
+        assert!(ed.move_up());
+        assert_eq!(ed.text.chars().nth(ed.cursor), Some('二')); // 第二行列 1
+        assert!(ed.move_up());
+        assert_eq!(ed.text.chars().nth(ed.cursor), Some('一')); // 第一行列 1
+        assert!(!ed.move_up());
+        assert!(ed.move_down());
+        assert_eq!(ed.text.chars().nth(ed.cursor), Some('二'));
+        assert!(ed.move_down());
+        assert_eq!(ed.text.chars().nth(ed.cursor), Some('行'));
+        assert!(!ed.move_down());
+        // 列超出行长时贴齐行尾
+        ed.set_text("ab\ncd");
+        ed.cursor = 2; // 第一行行尾
+        assert!(ed.move_down());
+        assert_eq!(ed.cursor, 5); // 第二行行尾
+        // 单行内容：上下键不移动光标、不改变文本
+        ed.set_text("单段内容");
+        ed.cursor = 2;
+        assert!(!ed.move_up());
+        assert!(!ed.move_down());
+        assert_eq!(ed.cursor, 2);
+        // 区间替换
+        ed.set_text("cat 测");
+        let cur = ed.replace_char_range(4, 5, "测试文件.txt ");
+        assert_eq!(ed.text, "cat 测试文件.txt ");
+        assert_eq!(cur, ed.char_count());
     }
 }

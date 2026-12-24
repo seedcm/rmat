@@ -26,7 +26,8 @@ impl TerminalPane {
         );
         pane.push_line(
             TerminalLineKind::Info,
-            "输入命令后 Enter 执行 · ↑/↓ 滚动输出 · Esc 返回输入框".to_string(),
+            "输入命令后 Enter 执行 · Tab 补全命令/路径 · 支持中文输入 · ↑/↓ 滚动输出 · Esc 返回输入框"
+                .to_string(),
         );
         pane
     }

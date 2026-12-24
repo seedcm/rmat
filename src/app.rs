@@ -16,6 +16,7 @@ mod restore;
 mod selection;
 mod session_ops;
 mod terminal;
+mod terminal_complete;
 mod thinking;
 mod tools;
 
@@ -245,6 +246,7 @@ pub enum OverlayKind {
     Commands,
     ThinkingDetail,
     ToolDetail,
+    QueueQuick,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1009,6 +1011,11 @@ pub struct App {
     pub detail_scroll: usize,
     pub thinking_detail_index: Option<usize>,
     pub tool_detail_index: Option<usize>,
+
+    // Alt+` 排队快捷面板
+    pub queue_picker_selected: usize,
+    pub queue_picker_actions: bool,
+    pub queue_picker_action: usize,
 }
 
 impl App {
@@ -1205,6 +1212,9 @@ impl App {
             detail_scroll: 0,
             thinking_detail_index: None,
             tool_detail_index: None,
+            queue_picker_selected: 0,
+            queue_picker_actions: false,
+            queue_picker_action: 0,
         }
     }
 

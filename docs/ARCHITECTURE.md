@@ -17,7 +17,7 @@ src/
 ├── tui.rs         终端初始化、EventStream + mpsc + tick 循环、清理
 ├── app.rs         App 状态、构造、硬件/参数、提供方、Strata、DSH、历史、命令入口
 ├── app/
-│   ├── keys.rs    所有键位处理、输入编辑与 21 个弹层交互
+│   ├── keys.rs    所有键位处理、输入编辑与 22 个弹层交互
 │   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名）
 │   ├── queue.rs   排队、自动续跑、编辑/排序/删除、DSH 审批弹窗与回传
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
@@ -32,6 +32,7 @@ src/
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
 │   ├── restore.rs      启动自动恢复与退出状态持久化
 │   ├── terminal.rs     系统命令行状态与 shell 执行
+│   ├── terminal_complete.rs 系统命令行 TAB 补全（命令、PATH、文件/目录与中文路径）
 │   └── tools.rs        本地模型工具定义、执行、审批与工具回合状态
 ├── permissions.rs 工具类别分类、权限预设展示与范围判断
 ├── mcp.rs         MCP 客户端（stdio/HTTP JSON-RPC、tools/list 与 tools/call）
@@ -208,8 +209,8 @@ src/
 
 - 状态：`TerminalPane { editor: InputEditor, lines: Vec<TerminalLine>, scroll, scroll_max, running, cwd, seq }` 与 `TerminalLineKind { Command, Output, Error, Info }`；`App.terminal` 在启动时以恢复会话的项目地址初始化工作目录（`resolve_project_path(project).filter(is_dir)`，否则进程当前目录），`sync_terminal_cwd` 在 `reset_thinking_view`（切换/新建/加载会话）与 `set_current_project_path` 时同步。
 - 执行：焦点在 Terminal 时编辑键/粘贴路由到 `terminal.editor`（不修改主输入框），Enter 调用 `execute_terminal_command`：取命令行、记录 `$ command`、自增 `seq`、`tokio::task::spawn_blocking` 用系统 shell（Unix `sh -c` / Windows `cmd /C`）在 `terminal.cwd` 执行并捕获 stdout/stderr/exit code，发送 `AppEvent::TerminalDone`；事件按 seq 匹配后追加 Output/Error/Info 行（最多 2000 行）与退出码，running=false 并跟随底部。运行时 Enter 提示等待；↑/↓ 通过 `scroll_focused_pane` 滚动终端输出（±3 行）。
-- 布局与尺寸：宽屏（主区 ≥78 列）主区重新布局为左右两列：左列（60%，与执行过程与结果同宽）为执行过程与结果 + 可选排队区 + 输入框；右列（40%，与模型调用工具同宽）为思考过程 + 模型调用工具 + 系统命令行。终端默认高度与左侧输入框高度一致（底部对齐在输入框右侧、模型调用工具下方）；当 `pane_focus == Terminal` 时，`draw_right_column` 用 `Clear` 后在整列右列矩形绘制终端（向上延伸占满右侧主面板内容高度，不超过主面板高度；宽度不变），失焦后恢复默认高度并重新显示思考/工具窗格。窄屏保持原单栏布局不显示独立终端。
-- 渲染：`draw_terminal_pane` 绘制圆角边框（聚焦 accent2/带 ▶、失焦 border）、标题「系统命令行 · cwd（运行中 spinner）」、上方可滚动输出（按 `TerminalLineKind` 着色并折行）、底部固定输入行（`$ ` + 编辑文本，聚焦时显示 ▌ 光标）；焦点在输入框时才显示主输入框光标。
+- 布局与尺寸：宽屏（主区 ≥78 列）主区重新布局为左右两列：左列（55%，与执行过程与结果同宽）为执行过程与结果 + 可选排队区 + 输入框；右列（45%，与模型调用工具同宽）为思考过程 + 模型调用工具 + 系统命令行。终端默认高度与左侧输入框高度一致（底部对齐在输入框右侧、模型调用工具下方）；当 `pane_focus == Terminal` 时，`draw_right_column` 用 `Clear` 后在整列右列矩形绘制终端（向上延伸占满右侧主面板内容高度；宽度不变），失焦后恢复默认高度并重新显示思考/工具窗格。焦点为 Thinking/Tools 时同样用整列右列展开对应窗格；焦点为 Results 时左列整列展开结果（隐藏排队区/输入框），失焦恢复。窄屏保持原单栏布局。
+- TAB 补全与中文输入：`terminal_complete.rs` 的 `App::complete_terminal_input` 读取 `terminal.editor` 文本/光标，定位当前 token（按空白与 `|&;()<>` 分隔；支持前导单/双引号），命令位置用 `PATH` 可执行扫描（`OnceLock` 缓存）+ `SHELL_BUILTINS` 补全，参数/含斜杠 token 用 `path_completions` 读取 `terminal.cwd`（支持 `~`、绝对/相对路径、隐藏文件与 Unicode 文件名，目录保留尾随 `/`）；多候选取公共前缀并在终端输出补全候选列表，唯一候选替换并追加空格（目录不加）；使用 `InputEditor::replace_char_range` 按字符下标替换。非 ASCII/IME 字符经 `handle_editor_key` 的直接插入分支写入 `terminal.editor`；Tab 在 Terminal 按键路由中调用补全。- 渲染：`draw_terminal_pane` 绘制圆角边框（聚焦 accent2/带 ▶、失焦 border）、标题「系统命令行 · cwd（运行中 spinner）」、上方可滚动输出（按 `TerminalLineKind` 着色并折行）、底部固定输入行（`$ ` + 编辑文本，聚焦时显示 ▌ 光标）；焦点在输入框时才显示主输入框光标。
 
 ### 5.19 本地模型工具调用与真实项目路径
 
@@ -257,17 +258,23 @@ src/
 
 ### 5.25 窗格选择、详情弹层与可配置聚焦快捷键
 
-- 配置：`UiConfig.pane_shortcuts: PaneShortcutsConfig { results, thinking, tools, terminal }`，默认 `alt+1/2/3/4`；`shortcut_matches` 解析 alt/ctrl/shift + 单字符/方向键/Home/End/PgUp/PgDn/Enter/Esc/Tab/F1–F12，空值回退默认；`handle_editor_key` 在最前匹配后调用 `focus_pane`（Alt+2 自动显示被隐藏的思考窗格）。Shift+←/→ 循环仍经 `focus_pane`。
+- 配置：`UiConfig.pane_shortcuts: PaneShortcutsConfig { results, thinking, tools, terminal }`，默认 `alt+1/2/3/4`；`shortcut_matches` 解析 alt/ctrl/shift + 单字符/方向键/Home/End/PgUp/PgDn/Enter/Esc/Tab/F1–F12（要求修饰键精确匹配，Shift+数字不会聚焦），空值回退默认；`handle_editor_key` 在最前匹配后调用 `focus_pane`（Alt+2 自动显示被隐藏的思考窗格，并在宽屏自动展开聚焦窗口）。Shift+←/→ 循环仍经 `focus_pane`。
 - 选择状态：`thinking_selected` / `tool_selected`、`think_scroll_to_selection` / `tool_scroll_to_selection`、`detail_scroll`、`thinking_detail_index` / `tool_detail_index`，在 `reset_thinking_view` 中重置。`thinking_item_ids` 按右侧思考项过滤规则（带 reasoning 或 pending 的 assistant），`tool_item_count` 统计活跃消息 tool_calls；`↑/↓` 在 Thinking/Tools 焦点下调用 `move_*_selection`（逐项移动、clamp、自动滚到选中），`Enter` 打开对应详情；Results/Terminal 仍由 `scroll_focused_pane` 滚动（Thinking/Tools 的 PageUp/PageDown 也可滚动）。
 - 渲染：`build_thinking_transcript` 返回 `(lines, highlight_start, selected_start)`，焦点在 Thinking 时选中卡片使用 `❯` 标记、`◀ 选中` 与面板底色高亮，`draw_right_column` 根据 `selected_start` 调整 `think_scroll`；`build_tool_lines` 接收 `selected` 并在选中工具首行显示 `▶` 与高亮名称，`draw_tools_pane` 按 `tool_selected*2` 调整 `tool_scroll`。
-- 详情弹层：`OverlayKind::ThinkingDetail` / `ToolDetail`（总弹层 21 个）由 `overlays::draw_thinking_detail` / `draw_tool_detail` 绘制；显示完整需求/思考/关联工具或工具状态/参数/输出/耗时等；`handle_detail_key` 支持 Esc 关闭、↑↓/j/k、PgUp/PgDn、Home/End 滚动，`detail_scroll` 在弹层内 clamp 回写。
+- 详情弹层：`OverlayKind::ThinkingDetail` / `ToolDetail`（总弹层 22 个）由 `overlays::draw_thinking_detail` / `draw_tool_detail` 绘制；显示完整需求/思考/关联工具或工具状态/参数/输出/耗时等；`handle_detail_key` 支持 Esc 关闭、↑↓/j/k、PgUp/PgDn、Home/End 滚动，`detail_scroll` 在弹层内 clamp 回写。
+
+### 5.26 输入框方向键、排队快捷面板与窗口纵向展开
+
+- 输入框方向键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`；历史/命令列表仍通过 Shift+↑/↓ 弹层。`replace_char_range` 提供按字符区间的替换与光标更新（供命令行补全）。
+- 排队快捷面板：`OverlayKind::QueueQuick`（总弹层 22 个）由 `Alt+``` 在 `handle_editor_key` 最前分支调用 `open_queue_picker_overlay` 打开；字段 `queue_picker_selected/actions/action`；`handle_queue_picker_key` 处理列表 ↑↓/PgUp/PgDn/Home/End/Enter/Esc 与操作面板 ↑↓/j/k/Tab/1-3/Enter/Esc；`app.queue_picker_action` 执行取消（移除）、往上插队（移动到 0）、往后插队（移动到末尾），同步 `queue_selected` 与 `queue_paused`，空队列自动关闭；`overlays::draw_queue_picker` 绘制列表与操作面板，标题/提示含 `Alt+```。
+- 窗口展开：`draw_wide_main` 左列 55% / 右列 45%；`pane_focus == Results` 时结果占满左列并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键，Shift+数字不再匹配；Shift+←/→ 循环仍经 `focus_pane`。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
-- 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 主体左右两列 + 状态栏 1 行：左列 = 执行过程与结果（Min 3）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致，聚焦时扩展占满右列）。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
-- 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 60% 执行过程与结果、右栏上下分为思考过程与模型调用工具面板），独立滚动（`scroll` / `think_scroll`，工具面板自动跟随最新）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
+- 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 模型状态面板 + 主体左右两列 + 状态栏 1 行：左列 55% = 执行过程与结果（Min 3，聚焦时占满整列）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 45% = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致），焦点为 Thinking/Tools/Terminal 时对应窗格占满整列右列，失焦恢复。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
+- 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 55% 执行过程与结果、右 45% 上下分为思考过程/模型调用工具/系统命令行），独立滚动（`scroll` / `think_scroll`，工具面板自动跟随最新）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
 - 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、状态和快捷键提示；行内容为选中标记 + 编号 + 摘要文本，选中行反色。
-- 弹层共 21 个：帮助、登录、Strata、历史、历史对话、历史输入、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
+- 弹层共 22 个：帮助、登录、Strata、历史、历史对话、历史输入、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情、排队快捷面板。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
 - 系统监控侧栏与欢迎页信息（硬件/参数/权限/队列/导出提示）均实时读取 App 状态。
 
 ## 7. 持久化
@@ -284,6 +291,6 @@ src/
 
 ## 8. 测试策略
 
-- **106 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **109 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

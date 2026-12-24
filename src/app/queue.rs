@@ -1,5 +1,6 @@
 //! 请求队列与 DSH 审批确认：排队、自动续跑、排序/编辑/删除与审批弹窗逻辑。
 
+use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::{Value, json};
 
 use super::*;
@@ -646,5 +647,196 @@ impl App {
             let _ = tokio::time::timeout(Duration::from_secs(2), client.cancel(&sid)).await;
             let _ = tx.send(AppEvent::QuitAfterStop);
         });
+    }
+
+    // ───────────────────────────── Alt+` 排队快捷面板 ─────────────────────────────
+
+    pub(crate) fn open_queue_picker_overlay(&mut self) {
+        if self.queue.is_empty() {
+            self.toast(ToastLevel::Info, "当前没有排队请求；模型运行时提交的需求会自动排队");
+            return;
+        }
+        self.queue_picker_selected = self.queue_selected.min(self.queue.len() - 1);
+        self.queue_picker_actions = false;
+        self.queue_picker_action = 0;
+        self.overlay = Some(OverlayKind::QueueQuick);
+    }
+
+    pub(crate) fn handle_queue_picker_key(&mut self, key: KeyEvent) {
+        if self.queue.is_empty() {
+            self.overlay = None;
+            self.queue_picker_actions = false;
+            return;
+        }
+        let len = self.queue.len();
+        self.queue_picker_selected = self.queue_picker_selected.min(len - 1);
+        if !self.queue_picker_actions {
+            match key.code {
+                KeyCode::Esc => {
+                    self.overlay = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.queue_picker_selected = self.queue_picker_selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.queue_picker_selected = (self.queue_picker_selected + 1).min(len - 1);
+                }
+                KeyCode::PageUp => {
+                    self.queue_picker_selected = self.queue_picker_selected.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.queue_picker_selected = (self.queue_picker_selected + 8).min(len - 1);
+                }
+                KeyCode::Home => self.queue_picker_selected = 0,
+                KeyCode::End => self.queue_picker_selected = len - 1,
+                KeyCode::Enter => {
+                    self.queue_picker_actions = true;
+                    self.queue_picker_action = 0;
+                }
+                _ => {}
+            }
+            self.queue_selected = self.queue_picker_selected.min(self.queue.len().saturating_sub(1));
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.queue_picker_actions = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.queue_picker_action = (self.queue_picker_action + 2) % 3;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.queue_picker_action = (self.queue_picker_action + 1) % 3;
+            }
+            KeyCode::Char('1') => self.apply_queue_picker_action(0),
+            KeyCode::Char('2') => self.apply_queue_picker_action(1),
+            KeyCode::Char('3') => self.apply_queue_picker_action(2),
+            KeyCode::Enter => self.apply_queue_picker_action(self.queue_picker_action),
+            _ => {}
+        }
+    }
+
+    fn apply_queue_picker_action(&mut self, action: usize) {
+        if self.queue.is_empty() {
+            self.overlay = None;
+            self.queue_picker_actions = false;
+            return;
+        }
+        let idx = self.queue_picker_selected.min(self.queue.len() - 1);
+        match action {
+            0 => {
+                let removed = self.queue.remove(idx);
+                let label: String = plain_title(&removed.text).chars().take(24).collect();
+                self.adjust_queue_selection_after_remove(idx);
+                if self.queue.is_empty() {
+                    self.queue_selected = 0;
+                    self.queue_picker_selected = 0;
+                    self.queue_paused = false;
+                    self.overlay = None;
+                    self.queue_picker_actions = false;
+                    self.toast(ToastLevel::Info, format!("已取消排队需求：{label}"));
+                    return;
+                }
+                self.queue_picker_selected = idx.min(self.queue.len() - 1);
+                self.queue_selected = self.queue_picker_selected;
+                self.toast(ToastLevel::Info, format!("已取消排队需求：{label}"));
+            }
+            1 => {
+                if idx > 0 {
+                    let item = self.queue.remove(idx);
+                    self.queue.insert(0, item);
+                }
+                self.queue_picker_selected = 0;
+                self.queue_selected = 0;
+                self.toast(ToastLevel::Info, "已将该需求插队到队首（优先执行）");
+            }
+            _ => {
+                let last = self.queue.len() - 1;
+                if idx < last {
+                    let item = self.queue.remove(idx);
+                    self.queue.push(item);
+                }
+                self.queue_picker_selected = self.queue.len() - 1;
+                self.queue_selected = self.queue_picker_selected;
+                self.toast(ToastLevel::Info, "已将该需求移到队尾（最后执行）");
+            }
+        }
+        self.queue_picker_actions = false;
+        self.queue_picker_action = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> (App, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("mt-queue-picker-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        (App::new(paths, Config::default(), tx), root)
+    }
+
+    #[test]
+    fn queue_picker_alt_backtick_actions() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        app.queue_paused = true;
+        let make = |id: u64, text: &str| QueueItem {
+            id,
+            text: text.to_string(),
+            backend: BackendKind::Strata,
+            created_at: now_millis(),
+            attachments: Vec::new(),
+        };
+        app.queue = vec![make(1, "第一项"), make(2, "第二项"), make(3, "第三项")];
+        // Alt+` 打开排队列表
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::QueueQuick));
+        // 选择第二项 -> Enter 打开操作面板 -> 选择往上插队（移到队首）
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.queue_picker_selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.queue_picker_actions);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.queue_picker_action, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.queue_picker_actions);
+        assert_eq!(
+            app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            vec!["第二项", "第一项", "第三项"]
+        );
+        assert_eq!(app.queue_picker_selected, 0);
+        // 选择第二项 -> 往后插队（移到队尾）
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.queue_picker_selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.queue_picker_action, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            vec!["第二项", "第三项", "第一项"]
+        );
+        assert_eq!(app.queue_picker_selected, 2);
+        // 取消一项
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), vec!["第二项", "第三项"]);
+        assert_eq!(app.queue_picker_selected, 1);
+        // Esc 返回列表、再 Esc 关闭
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.queue_picker_actions);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.queue_picker_actions);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        // 空队列按 Alt+` 不打开弹层
+        app.queue.clear();
+        app.handle_editor_key(KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT));
+        assert_eq!(app.overlay, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

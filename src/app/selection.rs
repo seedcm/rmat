@@ -246,6 +246,26 @@ mod tests {
         assert_eq!(app.pane_focus, PaneFocus::Input);
         press(&mut app, KeyCode::Char('9'), KeyModifiers::ALT);
         assert_eq!(app.pane_focus, PaneFocus::Results);
+        // Shift+数字不再移动焦点到任何窗口
+        for ch in ['1', '2', '3', '4'] {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::SHIFT);
+            assert_eq!(app.pane_focus, PaneFocus::Results);
+        }
+        // 输入框焦点：↑↓ 只移动已输入多段内容光标，不切换历史，也不滚动窗格
+        app.pane_focus = PaneFocus::Input;
+        app.editor.history = vec!["old history".into()];
+        app.editor.set_text("第一段\n第二段");
+        app.editor.cursor = app.editor.char_count();
+        app.scroll = 0;
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text, "第一段\n第二段");
+        assert_eq!(app.editor.cursor, 3);
+        assert_eq!(app.scroll, 0);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.editor.cursor, app.editor.char_count());
+        app.editor.clear();
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text, "");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
