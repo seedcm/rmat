@@ -136,7 +136,7 @@ pub struct ModelRun {
     pub finished_at: Option<i64>,
 }
 
-/// 主界面焦点：输入框、三个内容窗口（Shift+←/→ 循环切换）或系统终端。
+/// 主界面焦点：输入框或三个可滚动窗格（Shift+←/→ 循环切换）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneFocus {
     Input,
@@ -221,6 +221,7 @@ pub enum OverlayKind {
     ThinkingDetail,
     ToolDetail,
     QueueQuick,
+    RecentCommands,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -989,8 +990,10 @@ pub struct App {
     pub queue_picker_move_mode: bool,
     pub queue_picker_move_origin: usize,
 
-    // 输入历史后台同步（Alt+↑ 历史输入内容完整列表）
+    // 历史命令后台同步与 Alt+↓ 最近有效命令面板
     pub history_file_mtime: Option<std::time::SystemTime>,
+    pub recent_commands_entries: Vec<String>,
+    pub recent_commands_selected: usize,
 }
 
 impl App {
@@ -1195,6 +1198,8 @@ impl App {
             queue_picker_move_mode: false,
             queue_picker_move_origin: 0,
             history_file_mtime,
+            recent_commands_entries: Vec::new(),
+            recent_commands_selected: 0,
         }
     }
 
@@ -4390,7 +4395,7 @@ mod tests {
         }
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // Shift+→ / Shift+← 仅在 执行过程与结果 → 思考过程 → 模型调用工具 三个窗口间循环
+        // Shift+→ / Shift+← 在 输入→结果→思考→工具→终端→输入 间循环
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Results);
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
@@ -4431,28 +4436,18 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
 
-        // 向右循环回到结果窗口；向左反向循环
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Results);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Tools);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Thinking);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Results);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Tools);
+        assert_eq!(app.pane_focus, PaneFocus::Terminal);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Input);
 
-        // 系统终端通过 Alt+4 / 点击进入；Shift+←/→ 从终端退出并进入三个内容窗口
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
-        assert_eq!(app.pane_focus, PaneFocus::Terminal);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
-        assert_eq!(app.pane_focus, PaneFocus::Results);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Terminal);
         app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Tools);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(app.pane_focus, PaneFocus::Terminal);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
         // 焦点在窗格时 Esc 回到输入框（不清空输入）
@@ -4493,12 +4488,13 @@ mod tests {
         assert_eq!(app.think_scroll, 0);
         assert_eq!(app.tool_scroll, 2);
         assert_eq!(app.overlay, None);
-        // Alt+↑：历史输入内容完整列表（Enter 复制到输入框）；Alt+↓ 不再绑定面板
+        // Alt+↑/↓：历史命令面板（写入输入框）与最近有效命令面板（执行）
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-        assert_eq!(app.overlay, None);
+        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         let _ = std::fs::remove_dir_all(&root);
     }
 
