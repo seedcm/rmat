@@ -373,6 +373,9 @@ pub struct Config {
     pub ui: UiConfig,
     #[serde(default)]
     pub params: ModelParams,
+    /// 本地模型上下文自动压缩（手动压缩命令 /compact 始终可用）。
+    #[serde(default)]
+    pub context: ContextConfig,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     /// 模型工具执行权限（DSH 权限预设、工作区范围、审批策略与工具类别开关）。
@@ -384,6 +387,30 @@ pub struct Config {
     /// 语音输入（Alt+←）：麦克风录音与系统转写后端（Superwhisper / Whisper / 自定义命令）。
     #[serde(default)]
     pub voice: VoiceConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// 本地模型请求前/完成后上下文达到阈值时自动压缩较早消息。
+    pub auto_compact: bool,
+    /// 自动压缩触发阈值：占提示预算（context_budget - max_tokens）的百分比（30–95）。
+    pub auto_compact_threshold: u8,
+    /// 压缩时默认保留最近消息条数（2–40；手动 /compact N 可单次覆盖）。
+    pub keep_messages: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self { auto_compact: true, auto_compact_threshold: 80, keep_messages: 6 }
+    }
+}
+
+impl ContextConfig {
+    pub fn normalize(&mut self) {
+        self.auto_compact_threshold = self.auto_compact_threshold.clamp(30, 95);
+        self.keep_messages = self.keep_messages.clamp(2, 40);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -704,6 +731,7 @@ impl Config {
                     toml::from_str(&text).with_context(|| format!("解析配置文件失败：{}", path.display()))?;
                 config.permissions.normalize();
                 config.voice.normalize();
+                config.context.normalize();
                 for server in &mut config.mcp_servers {
                     server.normalize();
                 }

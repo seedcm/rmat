@@ -10,7 +10,7 @@
  ██ █ █   █ █   █  █       │╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
                            │ ╭ 执行过程与结果 ──────────────────────────────────────────────────────╮╭ 思考过程 ────────────────────────────────────╮
                            │ │ 你   22:22                                                           ││ ⋯ 思考   demo-strata-model  22:22  ⠧ 思考中… │
-  RUST-MY-AI-TUI v0.20.0   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
+  RUST-MY-AI-TUI v0.21.0   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
                            │ │                                                                      │││ 力，再附上一段可执行的命令。                │
  系统监控 · 实时           │ │ ✦ RMAT   demo-strata-model  ⠧ 生成中…                                  ││                                              │
  CPU  ░░░░░░░░ 2% 22核     │ │  本地优先的 AI 工作台                                                ││                                              │
@@ -49,7 +49,7 @@
   F9  权限   F10  队列     │  ℹ 已加入排队：第 2 项（共 2 项）                                                          ● Strata · demo-strata-model
 ```
 
-> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.20.0 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
+> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.21.0 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
 
 ---
 
@@ -105,7 +105,7 @@
 - **本地模型真实落盘工具**：交互式本地 Strata / 自定义 OpenAI 兼容模型会收到工具定义与当前项目真实绝对路径系统提示；工具包括 `list_dir` / `read_file` / `write_file` / `edit_file` / `run_command` / `update_plan`，创建项目/文件时模型调用写入/命令工具真正写入硬盘并执行，不再只是输出代码文本。写入/修改与命令执行前弹出「本地模型工具审批」确认框（确认 / 拒绝 / 补充要求后重试）；补充要求直接作为工具结果回传给模型调整重试，无需重新排队。工具调用、参数、耗时与结果同步显示在「模型调用工具」面板并随会话保存；普通模式最多 16 轮、Agent 模式最多 32 轮工具调用，单次命令输出最多 20000 字符。若提供方不支持 OpenAI `tools` 字段会自动回退为纯对话（无法落盘）。
 - **附件上传（文件/图片/音频）**：输入框聚焦按 `Alt+→` 打开上传面板：选择 文件 / 图像 / 音频 → Enter → 输入路径和文件名（支持绝对路径、`~` 与相对项目根目录；每行一个，可一次添加多个）→ Enter 加入待发送暂存区；也可使用 `/attach <路径>` 添加（图片 png/jpg/jpeg/gif/webp/bmp、音频 mp3/wav/ogg/flac/m4a/aac、文本/代码内联、其他二进制），单文件上限 12 MiB、最多 8 个；`/attach` 查看列表、`/attach remove <序号>` 移除、`/attach clear` 清空。输入框标题显示附件数量、用户消息下方显示附件摘要；随下一条消息上传（忙碌时随排队项一起排队）。本地模型按 OpenAI 多模态 content parts 发送：图片 `image_url` data URL、mp3/wav 音频 `input_audio`、文本文件文本片段、其他二进制 `file` data URL；在线 DSH 文本接口发送文本附件内容与二进制说明。会话 JSON 保存附件数据，导出 Markdown/纯文本列附件摘要、JSON 保留附件字段。
 - **语音输入（Alt+←）**：输入框聚焦**按住 Alt+← 开始录音，松开 Alt（或 ←）立即结束采集并转写**（录音开始时立即启用 Kitty REPORT_EVENT_TYPES 获取按键释放；按住期间终端自动重复事件被忽略，不会误提前结束录音；不支持按键释放的终端可再次按 Alt+← 或 Esc 结束；Esc 取消并恢复录音前输入）；录音标题与转写标题实时显示计时。使用系统默认麦克风或 `[voice].device` 指定设备（`arecord` / `pw-record` / `ffmpeg` 自动检测，也可自定义 `record_command`），默认 16kHz 单声道。录音期间按 `partial_interval_ms` 定时生成 WAV 快照并**实时转写写入输入框**，松开/停止后最终转写。转写后端 `auto` 依次选择自定义 `[voice].command`、Superwhisper CLI（使用系统配置的模型与语言，调用 `transcribe` 不触发自动粘贴/剪贴板）、`whisper-cli` / `whisper`（需 `[voice].model`）；支持 `[voice].backend` = auto / superwhisper / whisper / command，以及 `language`、`sample_rate`、`channels`、`timeout_secs`、`enabled` 配置。
-- **实时上下文用量与压缩**：顶部状态栏实时显示 `ctx 已用/设定 (百分比)`（70% 黄色、90% 红色），用量按系统提示、工具定义、会话消息、思考/工具调用与附件估算并随生成/工具执行实时更新；`/context`（/ctx）输出已用、设定（`[params].context_budget`、max_tokens）、使用率、剩余、消息数与附件数。`/compact`（/compress）把较早消息压缩为「【上下文压缩摘要】」并保留最近 6 条消息（摘要含较早需求/助手结论/工具调用摘要，压缩后保证比原早期消息更小，并作为 system 消息继续发送给本地模型）；仅空闲时可执行，消息 ≤6 条时提示无需压缩；DSH 后端压缩本地显示/缓存历史。
+- **实时上下文用量与压缩（自动 + 手动）**：顶部状态栏实时显示 `ctx 已用/设定 (百分比)`（70% 黄色、90% 红色），用量按系统提示、工具定义、会话消息、思考/工具调用与附件估算并随生成/工具执行实时更新；`/context`（/ctx）输出已用、设定（`[params].context_budget`、max_tokens）、使用率、剩余、提示预算、消息数、附件数与自动压缩状态/阈值。自动压缩：本地模型（Strata / 自定义提供方）在构建本地请求前和回合正常完成后检查上下文，达到提示预算（`context_budget - max_tokens`）的 `[context].auto_compact_threshold`%（默认 80，范围 30–95）时自动把较早消息压缩为「【上下文压缩摘要】」并保留最近 `keep_messages` 条（默认 6，2–40；仍超阈值时再保留最近 2 条压缩一次）；默认开启，`/autocompact on|off|toggle|threshold <30-95>|keep <2-40>|status` 配置并保存到 `[context]`，自动压缩发生时会显示 toast 与「【自动压缩】」系统提示（该提示不进入模型上下文）。手动压缩：`/compact [保留条数]`（/compress）立即压缩较早消息并保留最近 N 条（默认 `keep_messages`，仅空闲时可执行），`/compact auto ...` 可直接转交自动压缩命令；DSH 后端不自动压缩（服务端上下文由远端管理），手动 /compact 仍只压缩本地显示/缓存历史。
 - **多模型并行与模型状态面板**：主界面顶部「模型状态」面板实时展示本地 Strata、在线 DSH、全部已启用自定义提供方的连接与运行状态、当前任务、实时 token、tok/s、耗时与本地 ctx 已用/设定；其右侧同高齐平显示「模型列表」（展示所有已连接/运行中的模型）。`/parallel <任务>`（别名 /multi、/broadcast）同时向所有已连接模型发起后台并行运行，每个模型的结果写入其自己的模型工作区会话（不再混入当前会话）；支持 `/parallel status`、`/parallel clear`、`/parallel stop`。
 - **项目对话明细文件夹**：每个项目自动维护 `<项目>/.rmat/conversations/<会话ID>/` 文件夹，包含 `conversation.md`（全部轮次汇总与逐轮索引）与 `round-NNN-<需求摘要>.md`（每轮单独文件）；详细记录用户每次需求（提交时间/总耗时/附件元数据）、完整模型思考过程、工具调用名称/状态/call_id/摘要/参数/结果/起止时间/耗时、执行结果/错误、系统提示与 token/耗时统计。启动恢复、保存会话、工具执行、上下文压缩、项目切换时自动更新；`/detail` 立即写入并显示路径；单轮文件可直接查看或用 `/attach` 附加给模型精简提炼/优化。未设置项目时保存到数据目录 `conversations/`；不嵌入附件二进制。
 - **窗格选择与详情弹层**：思考过程窗口激活后 `↑/↓` 在思考项上移动选择光标（`❯` / 选中标记），`Enter` 打开「思考详情」弹层（完整需求、完整思考内容、关联工具调用）；模型调用工具窗口激活后 `↑/↓` 在工具项上移动选择光标（`▶` 标记），`Enter` 打开「工具详情」弹层（状态、模型、call_id、摘要、起止时间/耗时、完整参数与输出）；详情弹层支持 ↑↓/PgUp/PgDn/Home/End 滚动、Esc 关闭；选中项自动滚动到可见。
@@ -158,7 +158,7 @@ cd rmat
 cargo test
 cargo build --release
 make install            # 安装 rmat（及演示工具 rmat-demo）到 ~/.local/bin
-rmat --version            # rmat 0.20.0
+rmat --version            # rmat 0.21.0
 ```
 
 ## 快速开始
@@ -402,8 +402,9 @@ default_model = "deepseek-chat"
 | `/explain` / `/review` / `/fix` / `/test` | 编程助手快捷提示：讲解 / 审查 / 修复 / 测试 |
 | `/mcp [list|refresh|call|add|remove|enable|disable]` | MCP 外部工具管理：挂载 stdio/HTTP 服务器、刷新、主动调用工具 |
 | `/attach <路径>`（/upload） | 上传图片/音频/文本/二进制附件，随下一条消息发送给模型；`/attach list|clear|remove <N>` |
-| `/context`（/ctx） | 查看实时上下文已用量、当前设定与使用率，并提示 /compact |
-| `/compact`（/compress） | 压缩上下文：把较早消息生成摘要并保留最近 6 条消息 |
+| `/context`（/ctx） | 查看实时上下文已用量、当前设定、使用率、自动压缩开关/阈值与手动压缩提示 |
+| `/compact [保留最近消息数]`（/compress） | 手动压缩上下文：较早消息生成摘要并保留最近 N 条（默认 `[context].keep_messages`=6，N 范围 2–40；`/compact status` 查看自动压缩状态，`/compact auto ...` 转交自动压缩命令） |
+| `/autocompact [on\|off\|toggle\|threshold <30-95>\|keep <2-40>\|status]` | 本地模型上下文自动压缩：开关、触发阈值（提示预算百分比）、默认保留条数、状态；保存到 `[context]` |
 | `/parallel <任务>`（/multi、/broadcast） | 多模型并行：同时向所有已连接模型发送任务，实时显示状态与 token，结果自动写入会话 |
 | `/parallel status|clear|stop` | 查看完整模型状态 / 清理已完成记录 / 取消后台并行运行 |
 | `/detail`（/details、/conversations） | 立即把当前对话明细写入项目 `.rmat/conversations/<会话ID>/` 并显示路径 |
@@ -708,17 +709,22 @@ timeout_secs = 60
 - 顶部状态栏始终显示 `ctx 已用/设定 (百分比)`：设定值取当前后端上下文预算（本地为 `min([params].context_budget, 模型/服务上下文上限)`，最低 1024；DSH 使用 `[params].context_budget`）；已用量按当前系统提示（本地工具/Agent 提示）、工具定义（含 MCP 工具 schema）、会话消息内容（含压缩摘要）、思考/工具调用参数与输出、附件（图片/音频按 512 tokens，文本按实际估算）实时估算，流式生成与工具执行期间每帧刷新。
 - 使用率 ≥70% 显示黄色、≥90% 显示红色；`/context`（/ctx）在会话中输出已用/设定值、`[params].context_budget`、max_tokens、使用率、剩余、提示预算、消息数、附件数与待发送附件数，并在 ≥70%/≥90% 时给出压缩/新建提示。
 
-### 上下文压缩（/compact）
+### 上下文自动压缩与手动压缩（/autocompact、/compact）
 
-- 仅当当前没有生成且队列为空时可执行；消息不超过 6 条时提示无需压缩。
-- 算法：保留最近 6 条消息，将其余较早消息压缩为一条 `【上下文压缩摘要】` 系统消息：
-  - 每条较早用户需求提取摘要（含附件名称）；
-  - 助手结论提取摘要；
-  - 工具调用提取名称、状态、摘要、参数与输出短摘要；
-  - 若已有旧压缩摘要则合并摘要内容；
-  - 自动裁剪摘要条目，确保摘要估算 token 严格小于被压缩的早期消息（摘要头部写明压缩条数、原 token 与保留条数）。
-- 新会话序列 = [压缩摘要系统消息] + 最近 6 条消息；本地模型的 `build_local_api_messages` 会把该 `【上下文压缩摘要】` 作为 `system` 消息发送给模型，确保压缩后模型仍了解早期需求/结论；普通系统提示（如 /context、/status 输出）不会进入模型上下文。
-- 保存会话并刷新头部上下文用量；DSH 后端压缩本地显示/缓存历史（服务端上下文由 DSH 远端管理），toast 会说明；压缩为确定性摘要提取，不额外调用模型。
+**自动压缩（本地模型，默认开启）**
+- 触发时机：
+  - 本地模型（Strata / 自定义提供方）构建请求前：新用户消息加入会话后、构建 API 消息前检查上下文用量；
+  - 本地回合正常完成后：助手最终回复写入会话后再次检查（无工具调用待续的最终回合），便于下一轮或排队请求直接使用压缩后的上下文。
+  - DSH 后端上下文由远端服务器管理，不做自动压缩（手动 /compact 仍可压缩本地显示/缓存历史）。
+- 触发阈值：上下文估算用量（系统提示 + 工具定义 + 会话消息/摘要/工具调用/附件）≥ 提示预算（`context_budget - max_tokens`）的 `[context].auto_compact_threshold`%（默认 80，配置/命令范围 30–95；对应 `/autocompact threshold N`）。`/context` 与 `/autocompact status` 显示当前提示预算、触发线 tokens、是否达到阈值/下次请求是否触发。
+- 压缩策略：首次保留最近 `[context].keep_messages` 条（默认 6，范围 2–40；至少 2 条）；若压缩后仍超过阈值，再以保留最近 2 条压缩一次；摘要与最近消息写入会话，toast 显示压缩前后 tokens 与保留条数，并追加「【自动压缩】」系统提示（仅展示，不进入模型上下文）。
+- 配置与命令：`/autocompact`（默认 status）显示状态；`/autocompact on|off|toggle` 开关；`/autocompact threshold <30-95>` 设阈值；`/autocompact keep <2-40>` 设默认保留条数；更改立即保存到 `config.toml` 的 `[context]`（`auto_compact`、`auto_compact_threshold`、`keep_messages`）；`/compact auto on|off|threshold N` 也可直达同样操作。
+
+**手动压缩（/compact 与 /compress）**
+- 用法：`/compact` 使用默认 `[context].keep_messages`；`/compact N` 或 `/compact keep=N` 指定本次保留最近 N 条（2–40）；`/compact status` 显示自动压缩状态；`/compact auto ...` 转交自动压缩命令。
+- 仅当当前没有生成且队列为空时可执行；消息条数 ≤ 保留条数时提示无需压缩。
+- 手动压缩算法与自动相同：把较早消息（用户需求/附件名称、助手结论、工具调用名称/状态/摘要/参数/输出短摘要、旧压缩摘要合并）压缩为一条「【上下文压缩摘要】」系统消息，摘要构建循环丢弃更早摘要条目直到 `estimate_tokens(summary) < older_tokens`，摘要头部写明压缩条数、原 token 与保留条数；新会话序列 = [压缩摘要系统消息] + 最近 N 条消息。
+- 本地模型的 `build_local_api_messages` 会把「【上下文压缩摘要】」作为 `system` 消息发送给模型（普通系统提示/【自动压缩】提示不会进入模型上下文）；保存会话并刷新头部上下文用量；DSH 手动压缩仅更新本地显示/缓存历史，toast 会说明；压缩为确定性摘要提取，不额外调用模型。
 
 ## 多模型并行与模型状态面板
 
@@ -980,6 +986,11 @@ context_budget = 16384
 reasoning_effort = "auto"         # auto/off/low/high/xhigh；仅本地 Strata
 reasoning_budget = 0              # 0 不限制；仅本地 Strata
 
+[context]                         # 本地模型上下文自动/手动压缩
+auto_compact = true               # 本地请求前/回合完成后达到阈值自动压缩较早消息
+auto_compact_threshold = 80       # 触发阈值：占提示预算（context_budget - max_tokens）的百分比，30-95
+keep_messages = 6                 # 默认保留最近消息条数，2-40（手动 /compact N 可单次覆盖）
+
 [[providers]]                     # 可重复多段；详情见上一节
 id = "deepseek"
 name = "DeepSeek API"
@@ -1094,7 +1105,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **136 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器/逻辑行光标/历史保留、配置路径与目录迁移/凭据权限脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析/DSH 地址拒绝 DeepSeek 平台与 API 校验/DSH 握手 dsh-auth Cookie 校验/本机 dsh web 横幅解析与日志脱敏/DeepSeek 账号登录状态解析/F2 DeepSeek 快捷入口与 API Key 表单/余额摘要格式化/命令菜单方向键/终端查询响应（DSR/DA/窗口尺寸）/模型完成提示音开关与配置持久化/空闲跑马灯窗口（display_fit）与空闲复位/F3 会话与项目本地历史删除确认及文件清理/提供方探测与余额、工具分类与权限、系统监控解析、聊天导出（Markdown/JSON/TXT、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/会话重命名/退出确认/项目地址与真实路径/项目会话迁移/导出限制/思考历史定位/提交时间耗时/启动恢复/窗格焦点与选择（Shift+←/→ 取消）/单功能快捷键开关（含 Alt+4 系统命令行开关）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/凭据 AES-256-GCM 加解密与旧明文迁移/底栏 F1–F10 网格对齐/真实 PTY Shell 执行与状态持久/中文输入/语音输入模板与自定命令实时/最终转写/上传面板多类型多文件暂存与类型校验/排队 b 光标绑定移动/旧 .mt 项目目录迁移/本地工具读写编辑越界审批/MCP/Agent/中文 IME/鼠标点击滚轮/附件多模态/上下文用量压缩/多模型并行状态与 token/对话明细文件夹/思考工具详情/自定义快捷键等。
+- **137 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器/逻辑行光标/历史保留、配置路径与目录迁移/凭据权限脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析/DSH 地址拒绝 DeepSeek 平台与 API 校验/DSH 握手 dsh-auth Cookie 校验/本机 dsh web 横幅解析与日志脱敏/DeepSeek 账号登录状态解析/F2 DeepSeek 快捷入口与 API Key 表单/余额摘要格式化/命令菜单方向键/终端查询响应（DSR/DA/窗口尺寸）/模型完成提示音开关与配置持久化/空闲跑马灯窗口（display_fit）与空闲复位/F3 会话与项目本地历史删除确认及文件清理/自动压缩阈值触发与 /autocompact /compact 命令/提供方探测与余额、工具分类与权限、系统监控解析、聊天导出（Markdown/JSON/TXT、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/会话重命名/退出确认/项目地址与真实路径/项目会话迁移/导出限制/思考历史定位/提交时间耗时/启动恢复/窗格焦点与选择（Shift+←/→ 取消）/单功能快捷键开关（含 Alt+4 系统命令行开关）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/凭据 AES-256-GCM 加解密与旧明文迁移/底栏 F1–F10 网格对齐/真实 PTY Shell 执行与状态持久/中文输入/语音输入模板与自定命令实时/最终转写/上传面板多类型多文件暂存与类型校验/排队 b 光标绑定移动/旧 .mt 项目目录迁移/本地工具读写编辑越界审批/MCP/Agent/中文 IME/鼠标点击滚轮/附件多模态/上下文用量压缩/多模型并行状态与 token/对话明细文件夹/思考工具详情/自定义快捷键等。
 - **8 个集成测试**（`tests/integration.rs`，进程内 HTTP Mock）：
   - 本地 SSE 流式对话（含参数透传）+ `/v1/models`/`/v1/status` 探测 + API key 错误提示；
   - DSH Basic Auth 握手 + 模型目录/会话列表 + 错误令牌/密码；
@@ -1105,7 +1116,7 @@ cargo clippy --all-targets -- -D warnings
   - 转发事件结果 `$events/result` 使用事件流 Cookie 经 `/api/$events/result` 回传（校验 Cookie 与 args 形状）；
   - 假 `strata` CLI 的发现、启停/校验与失败摘要。
 - **静态检查**：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 全绿。
-- **实时联调（开发时已执行）**：使用 `src/bin/rmat-demo.rs` 与 `strata serve --engine mock` 验证本地对话、分栏、参数自动/手动、用量、历史、系统监控、保存/重命名、排队与 `Alt` 快捷键；使用本机 `dsh web`（模型指向 Mock 及可控工具调用 Mock）验证 DSH 登录、对话、权限目录与 `/permission` 预设切换、审批弹窗（确认/拒绝/补充要求）、工具类别自动拒绝、自动批准策略、队列与审批叠加、`$events` 事件流与 `$events/result` 回传、DSH 重命名/导出、token 与账号钱包余额、历史缓存与离线查看；使用自定义 online/local 提供方验证 F2/F5/F8 与 `rmat ask --backend provider:…`；用 tmux 抓屏核对所有弹层与 120×30 小窗口布局；多模型并发切换实测（两个在线提供方同时流式运行、切换后会话/项目/记录独立、后台完成写回、模型状态右侧模型列表运行状态）；凭据加密迁移实测（明文配置启动后自动变为 rmat-enc:v1 密文，旧明文不残留）；Alt+4 开关系统命令行与 F8 底栏网格对齐实测；终端查询响应实测（rtop 正常显示、q/Ctrl+C 退出、echo/ls 正常）；宽屏自适应实测（175→235 列模型列表/头部标题/弹层宽度随窗口放大，F2/F3/F8 弹层全宽显示）；完成提示音实测（mock 模型完成触发自定义声音命令一次；Alt+N 关闭后不触发并写入 notification_sound=false；再次开启后恢复触发）；跑马灯实测（空闲约 1.2s 后头部模型/标题与模型列表文本向左滚动，按 Down 等任意键立即恢复静态截断）；F3 删除实测（F3 选中会话 x 弹出确认面板、Enter 后项目会话文件与对话明细目录删除、列表与当前会话重置；F3→P 项目选择器 x 删除项目后 .rmat 目录删除、项目源码保留、projects.json 清空）。
+- **实时联调（开发时已执行）**：使用 `src/bin/rmat-demo.rs` 与 `strata serve --engine mock` 验证本地对话、分栏、参数自动/手动、用量、历史、系统监控、保存/重命名、排队与 `Alt` 快捷键；使用本机 `dsh web`（模型指向 Mock 及可控工具调用 Mock）验证 DSH 登录、对话、权限目录与 `/permission` 预设切换、审批弹窗（确认/拒绝/补充要求）、工具类别自动拒绝、自动批准策略、队列与审批叠加、`$events` 事件流与 `$events/result` 回传、DSH 重命名/导出、token 与账号钱包余额、历史缓存与离线查看；使用自定义 online/local 提供方验证 F2/F5/F8 与 `rmat ask --backend provider:…`；用 tmux 抓屏核对所有弹层与 120×30 小窗口布局；多模型并发切换实测（两个在线提供方同时流式运行、切换后会话/项目/记录独立、后台完成写回、模型状态右侧模型列表运行状态）；凭据加密迁移实测（明文配置启动后自动变为 rmat-enc:v1 密文，旧明文不残留）；Alt+4 开关系统命令行与 F8 底栏网格对齐实测；终端查询响应实测（rtop 正常显示、q/Ctrl+C 退出、echo/ls 正常）；宽屏自适应实测（175→235 列模型列表/头部标题/弹层宽度随窗口放大，F2/F3/F8 弹层全宽显示）；完成提示音实测（mock 模型完成触发自定义声音命令一次；Alt+N 关闭后不触发并写入 notification_sound=false；再次开启后恢复触发）；跑马灯实测（空闲约 1.2s 后头部模型/标题与模型列表文本向左滚动，按 Down 等任意键立即恢复静态截断）；F3 删除实测（F3 选中会话 x 弹出确认面板、Enter 后项目会话文件与对话明细目录删除、列表与当前会话重置；F3→P 项目选择器 x 删除项目后 .rmat 目录删除、项目源码保留、projects.json 清空）；自动/手动压缩实测（mock 本地提供方低阈值下第二轮请求前与完成后自动生成【上下文压缩摘要】+【自动压缩】提示与 toast；/autocompact status/threshold/keep/off 持久化到 [context]；关闭自动后 /compact 2 手动压缩成功）。
 
 ## 隐私与安全
 

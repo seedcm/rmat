@@ -505,7 +505,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "context", usage: "/context", desc: "显示当前设定与已使用的上下文大小（实时估算）"
     },
     CommandSpec {
-        name: "compact", usage: "/compact", desc: "压缩上下文：较早消息生成摘要，保留最近消息"
+        name: "compact",
+        usage: "/compact [保留最近消息数]",
+        desc: "手动压缩本地上下文：较早消息生成摘要并保留最近消息（默认保留最近 6 条，可指定 2–40）",
+    },
+    CommandSpec {
+        name: "autocompact",
+        usage: "/autocompact [on|off|threshold <30-95>|keep <2-40>|status]",
+        desc: "本地模型上下文自动压缩：开关、触发阈值、保留条数与状态（保存到 [context]）",
     },
     CommandSpec {
         name: "parallel",
@@ -537,6 +544,7 @@ pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
     let canonical = match name {
         "upload" | "file" => "attach",
         "compress" => "compact",
+        "auto-compact" | "auto_compact" => "autocompact",
         "ctx" => "context",
         "multi" | "broadcast" | "parallel-run" => "parallel",
         "details" | "conversations" => "detail",
@@ -2584,6 +2592,8 @@ impl App {
         self.local_session.messages.push(user_msg);
         self.local_session.model = endpoint.model.clone();
         self.local_session.refresh_title();
+        // 本地上下文达到阈值时自动压缩较早消息（在构建本轮 API 消息前执行）。
+        self.maybe_auto_compact_local(prompt_budget);
         let assistant = Message::assistant_pending(endpoint.model.clone());
         let assistant_id = assistant.id.clone();
         self.local_session.messages.push(assistant);
@@ -3886,7 +3896,8 @@ impl App {
             "mcp" => self.execute_mcp_command(args),
             "attach" | "upload" | "file" => self.execute_attach_command(args),
             "context" | "ctx" => self.execute_context_command(),
-            "compact" | "compress" => self.compact_context(),
+            "compact" | "compress" => self.compact_context(args),
+            "autocompact" | "auto-compact" => self.execute_autocompact_command(args),
             "parallel" | "multi" | "broadcast" | "parallel-run" => self.execute_parallel_command(args),
             "detail" | "details" | "conversations" => self.execute_detail_command(),
             "queue" => self.open_queue_overlay(),

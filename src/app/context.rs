@@ -10,7 +10,8 @@ use crate::hardware::estimate_tokens;
 const MAX_PENDING_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_INLINE_TEXT_CHARS: usize = 200_000;
-const COMPACT_KEEP_MESSAGES: usize = 6;
+const COMPACT_MIN_KEEP: usize = 2;
+const COMPACT_MAX_KEEP: usize = 40;
 const COMPACT_MAX_SUMMARY_CHARS: usize = 6000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +474,10 @@ impl App {
         let messages = self.active_messages().len();
         let attachments: usize = self.active_messages().iter().map(|m| m.attachments.len()).sum();
         let prompt_budget = self.prompt_budget(usage.configured);
+        let auto = self.config.context.auto_compact;
+        let threshold = self.config.context.auto_compact_threshold.clamp(30, 95);
+        let keep = self.config.context.keep_messages.clamp(2, 40);
+        let threshold_tokens = prompt_budget.saturating_mul(threshold as usize) / 100;
         let mut lines = vec![
             "上下文用量（实时估算）".to_string(),
             format!("• 已使用：{}（{} tokens）", human_tokens(usage.used as u64), usage.used),
@@ -495,11 +500,25 @@ impl App {
                 attachments,
                 self.pending_attachments.len()
             ),
-            "• 压缩上下文：/compact（或 /compress）把较早消息压缩为摘要并保留最近消息，减少上下文占用。"
+            format!(
+                "• 自动压缩：{}（提示预算 {}% 触发线 ≈ {} tokens；默认保留最近 {} 条；[context]）",
+                if auto { "开启" } else { "关闭" },
+                threshold,
+                human_tokens(threshold_tokens as u64),
+                keep
+            ),
+            "• 手动压缩：/compact [保留条数]（/compress）；自动压缩开关/阈值：/autocompact on|off|threshold N|keep N|status"
                 .to_string(),
         ];
         if pct >= 90 {
-            lines.push("⚠ 上下文接近或超过设定上限：建议立即 /compact 或 /new 新建会话。".to_string());
+            if auto && !matches!(self.backend, BackendKind::Dsh) {
+                lines.push(
+                    "⚠ 上下文接近或超过设定上限：自动压缩已开启，下次本地请求/完成后会按阈值压缩；也可立即 /compact 或 /new 新建会话。"
+                        .to_string(),
+                );
+            } else {
+                lines.push("⚠ 上下文接近或超过设定上限：建议立即 /compact 或 /new 新建会话。".to_string());
+            }
         } else if pct >= 70 {
             lines.push("提示：上下文已使用超过 70%，可考虑 /compact 压缩。".to_string());
         }
@@ -516,28 +535,208 @@ impl App {
         );
     }
 
-    pub(crate) fn compact_context(&mut self) {
+    pub(crate) fn execute_autocompact_command(&mut self, args: &str) {
+        let tokens = super::agent::shell_words(args);
+        let sub = tokens.first().map(String::as_str).unwrap_or("status");
+        match sub {
+            "" | "status" => {
+                let usage = self.context_usage();
+                let prompt_budget = self.prompt_budget(usage.configured);
+                let threshold = self.config.context.auto_compact_threshold.clamp(30, 95);
+                let keep = self.config.context.keep_messages.clamp(2, 40);
+                let threshold_tokens = prompt_budget.saturating_mul(threshold as usize) / 100;
+                let on = self.config.context.auto_compact;
+                let trigger = if !on {
+                    "自动压缩已关闭".to_string()
+                } else if matches!(self.backend, BackendKind::Dsh) {
+                    "DSH 后端由远端管理上下文；自动压缩仅用于本地模型".to_string()
+                } else if usage.used >= threshold_tokens {
+                    "已达到阈值：下次本地请求前或当前回合完成后会自动压缩".to_string()
+                } else {
+                    "未达到阈值".to_string()
+                };
+                let text = format!(
+                    "自动上下文压缩（本地模型）\n• 状态：{}；触发阈值：{}%（提示预算 {} tokens 的 {}% ≈ {} tokens）\n• 保留消息：默认最近 {} 条（自动压缩后仍超过阈值时会保留最近 2 条再压缩一次）；手动 /compact [N] 可指定本次保留条数（{}-{}）\n• 当前上下文：已用 {} / 设定 {}（{}%），提示预算约 {} tokens；{}\n• 配置：[context] auto_compact / auto_compact_threshold / keep_messages\n• 命令：/compact [保留条数]（/compress）；/autocompact on|off|toggle|threshold <30-95>|keep <2-40>|status",
+                    if on { "开启" } else { "关闭" },
+                    threshold,
+                    human_tokens(prompt_budget as u64),
+                    threshold,
+                    human_tokens(threshold_tokens as u64),
+                    keep,
+                    COMPACT_MIN_KEEP,
+                    COMPACT_MAX_KEEP,
+                    human_tokens(usage.used as u64),
+                    human_tokens(usage.configured as u64),
+                    usage.percent(),
+                    human_tokens(prompt_budget as u64),
+                    trigger
+                );
+                self.push_system_notice(text);
+                self.toast(
+                    ToastLevel::Info,
+                    format!(
+                        "自动压缩：{} · 阈值 {}% · 保留 {} 条",
+                        if on { "开启" } else { "关闭" },
+                        threshold,
+                        keep
+                    ),
+                );
+            }
+            "on" | "enable" => {
+                self.config.context.auto_compact = true;
+                self.context_normalize();
+                self.persist_config();
+                self.toast(
+                    ToastLevel::Success,
+                    format!(
+                        "自动压缩已开启：本地上下文达到提示预算 {}% 时自动压缩（保留最近 {} 条）",
+                        self.config.context.auto_compact_threshold, self.config.context.keep_messages
+                    ),
+                );
+            }
+            "off" | "disable" => {
+                self.config.context.auto_compact = false;
+                self.context_normalize();
+                self.persist_config();
+                self.toast(ToastLevel::Info, "自动压缩已关闭；仍可用 /compact 手动压缩上下文");
+            }
+            "toggle" => {
+                self.config.context.auto_compact = !self.config.context.auto_compact;
+                self.context_normalize();
+                self.persist_config();
+                self.toast(
+                    ToastLevel::Info,
+                    format!("自动压缩已{}", if self.config.context.auto_compact { "开启" } else { "关闭" }),
+                );
+            }
+            "threshold" => {
+                let Some(raw) = tokens.get(1) else {
+                    self.toast(ToastLevel::Warn, "用法：/autocompact threshold <30-95>");
+                    return;
+                };
+                match raw.parse::<u8>() {
+                    Ok(value) if (30..=95).contains(&value) => {
+                        self.config.context.auto_compact_threshold = value;
+                        self.context_normalize();
+                        self.persist_config();
+                        self.toast(ToastLevel::Success, format!("自动压缩阈值已设为提示预算的 {value}%"));
+                    }
+                    _ => self.toast(ToastLevel::Warn, "阈值需为 30–95 的整数（占提示预算百分比）"),
+                }
+            }
+            "keep" => {
+                let Some(raw) = tokens.get(1) else {
+                    self.toast(ToastLevel::Warn, "用法：/autocompact keep <2-40>");
+                    return;
+                };
+                match raw.parse::<usize>() {
+                    Ok(value) if (COMPACT_MIN_KEEP..=COMPACT_MAX_KEEP).contains(&value) => {
+                        self.config.context.keep_messages = value;
+                        self.context_normalize();
+                        self.persist_config();
+                        self.toast(ToastLevel::Success, format!("自动压缩默认保留最近 {value} 条消息"));
+                    }
+                    _ => self.toast(ToastLevel::Warn, "保留条数需为 2–40 的整数"),
+                }
+            }
+            _ => self.toast(
+                ToastLevel::Warn,
+                "用法：/autocompact [on|off|toggle|threshold <30-95>|keep <2-40>|status]",
+            ),
+        }
+    }
+
+    fn context_normalize(&mut self) {
+        self.config.context.normalize();
+    }
+
+    pub(crate) fn compact_context(&mut self, args: &str) {
+        let raw = args.trim();
+        if raw.eq_ignore_ascii_case("status") {
+            self.execute_autocompact_command("status");
+            return;
+        }
+        if let Some(rest) = raw.strip_prefix("auto")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            self.execute_autocompact_command(rest.trim());
+            return;
+        }
+        let keep = if raw.is_empty() {
+            self.config.context.keep_messages
+        } else {
+            let value = raw.strip_prefix("keep=").unwrap_or(raw).trim();
+            match value.parse::<usize>() {
+                Ok(n) if (COMPACT_MIN_KEEP..=COMPACT_MAX_KEEP).contains(&n) => n,
+                _ => {
+                    self.toast(
+                        ToastLevel::Warn,
+                        format!(
+                            "用法：/compact [保留最近消息数 {COMPACT_MIN_KEEP}-{COMPACT_MAX_KEEP}]（也可 /compact auto on|off|threshold N）"
+                        ),
+                    );
+                    return;
+                }
+            }
+        };
         if self.any_generating() || !self.queue.is_empty() {
             self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请等待完成或取消后再压缩上下文");
             return;
         }
+        let keep = keep.clamp(COMPACT_MIN_KEEP, COMPACT_MAX_KEEP);
         let is_dsh = matches!(self.backend, BackendKind::Dsh);
-        let messages = if is_dsh { self.dsh_messages.clone() } else { self.local_session.messages.clone() };
-        if messages.len() <= COMPACT_KEEP_MESSAGES {
-            self.toast(ToastLevel::Info, format!("消息较少（{} 条），无需压缩上下文", messages.len()));
+        let len = if is_dsh { self.dsh_messages.len() } else { self.local_session.messages.len() };
+        if len <= keep {
+            self.toast(
+                ToastLevel::Info,
+                format!("消息较少（{len} 条），无需压缩上下文（保留最近 {keep} 条）"),
+            );
             return;
         }
-        let keep = COMPACT_KEEP_MESSAGES.min(messages.len());
+        let Some(outcome) = self.compact_messages_inner(keep, COMPACT_MAX_SUMMARY_CHARS) else {
+            self.toast(ToastLevel::Info, "当前没有可压缩的较早消息");
+            return;
+        };
+        if outcome.is_dsh {
+            self.toast(
+                ToastLevel::Success,
+                format!(
+                    "已压缩本地显示/缓存上下文：约 {} → {} tokens（DSH 服务端上下文仍由远端管理）",
+                    human_tokens(outcome.before_tokens as u64),
+                    human_tokens(outcome.after_tokens as u64)
+                ),
+            );
+        } else {
+            self.toast(
+                ToastLevel::Success,
+                format!(
+                    "上下文已压缩：约 {} → {} tokens（保留最近 {} 条消息 + 摘要）",
+                    human_tokens(outcome.before_tokens as u64),
+                    human_tokens(outcome.after_tokens as u64),
+                    outcome.recent
+                ),
+            );
+        }
+    }
+
+    fn compact_messages_inner(&mut self, keep: usize, max_summary_chars: usize) -> Option<CompactOutcome> {
+        let is_dsh = matches!(self.backend, BackendKind::Dsh);
+        let messages = if is_dsh { self.dsh_messages.clone() } else { self.local_session.messages.clone() };
+        let keep = keep.clamp(COMPACT_MIN_KEEP, COMPACT_MAX_KEEP).min(messages.len());
+        if messages.len() <= keep {
+            return None;
+        }
+        let before_tokens = self.context_usage().used;
         let split = messages.len() - keep;
         let older = &messages[..split];
         let recent = messages[split..].to_vec();
-        let before_tokens: usize = messages.iter().map(message_tokens).sum();
         let older_tokens: usize = older.iter().map(message_tokens).sum();
+        let all_message_tokens: usize = messages.iter().map(message_tokens).sum();
         let mut summary_lines: Vec<String> = Vec::new();
         summary_lines.push(format!(
             "【上下文压缩摘要】已压缩 {} 条早期消息（约 {} tokens），保留最近 {} 条消息。摘要为 RMAT 自动提取，请结合最近消息继续任务。",
             older.len(),
-            human_tokens(before_tokens as u64),
+            human_tokens(all_message_tokens as u64),
             recent.len()
         ));
         for msg in older {
@@ -575,7 +774,7 @@ impl App {
                             } else {
                                 format!(" {}", collapse_text(&tc.summary, 60))
                             },
-                            if args.is_empty() { String::new() } else { format!(" 参数 {}", args) },
+                            if args.is_empty() { String::new() } else { format!(" 参数 {args}") },
                             if out_text.is_empty() { String::new() } else { format!(" → {out_text}") },
                         ));
                     }
@@ -593,7 +792,7 @@ impl App {
         let mut kept_lines: Vec<String> = Vec::new();
         for line in body_lines.drain(..).rev() {
             let cost = line.chars().count() + 1;
-            if total_chars + cost > COMPACT_MAX_SUMMARY_CHARS && !kept_lines.is_empty() {
+            if total_chars + cost > max_summary_chars && !kept_lines.is_empty() {
                 break;
             }
             total_chars += cost;
@@ -632,28 +831,80 @@ impl App {
         self.scroll = 0;
         self.think_scroll = 0;
         self.tool_scroll = 0;
-        let after_usage = self.context_usage();
-        if is_dsh {
-            self.toast(
-                ToastLevel::Success,
-                format!(
-                    "已压缩本地显示/缓存上下文：约 {} → {} tokens（DSH 服务端上下文仍由远端管理）",
-                    human_tokens(before_tokens as u64),
-                    human_tokens(after_usage.used as u64)
-                ),
-            );
-        } else {
-            self.toast(
-                ToastLevel::Success,
-                format!(
-                    "上下文已压缩：约 {} → {} tokens（保留最近 {} 条消息 + 摘要）",
-                    human_tokens(before_tokens as u64),
-                    human_tokens(after_usage.used as u64),
-                    recent.len()
-                ),
-            );
-        }
+        let after_tokens = self.context_usage().used;
+        Some(CompactOutcome { recent: recent.len(), before_tokens, after_tokens, is_dsh })
     }
+
+    /// 本地模型上下文达到阈值时自动压缩较早消息（保留最近消息 + 摘要）。
+    /// 在本地请求构建前和回合正常完成后调用；DSH 后端由远端管理上下文，不自动压缩。
+    pub(crate) fn maybe_auto_compact_local(&mut self, prompt_budget: usize) -> bool {
+        if !self.config.context.auto_compact || matches!(self.backend, BackendKind::Dsh) {
+            return false;
+        }
+        let threshold_pct = self.config.context.auto_compact_threshold.clamp(30, 95) as usize;
+        let threshold_tokens = prompt_budget.saturating_mul(threshold_pct) / 100;
+        if threshold_tokens == 0 {
+            return false;
+        }
+        let before = self.context_usage().used;
+        if before < threshold_tokens {
+            return false;
+        }
+        let keep_cfg = self.config.context.keep_messages.clamp(COMPACT_MIN_KEEP, COMPACT_MAX_KEEP);
+        let mut compacted = false;
+        let mut recent_last = 0usize;
+        for attempt in 0..2 {
+            if self.context_usage().used < threshold_tokens {
+                break;
+            }
+            let len = self.local_session.messages.len();
+            if len <= COMPACT_MIN_KEEP {
+                break;
+            }
+            let keep = if attempt == 0 {
+                if len > keep_cfg { keep_cfg } else { COMPACT_MIN_KEEP }
+            } else {
+                COMPACT_MIN_KEEP
+            };
+            if len <= keep {
+                break;
+            }
+            let Some(outcome) = self.compact_messages_inner(keep, COMPACT_MAX_SUMMARY_CHARS) else {
+                break;
+            };
+            compacted = true;
+            recent_last = outcome.recent;
+        }
+        if !compacted {
+            return false;
+        }
+        let after = self.context_usage().used;
+        self.toast(
+            ToastLevel::Success,
+            format!(
+                "自动压缩上下文：约 {} → {} tokens（保留最近 {} 条 + 摘要）",
+                human_tokens(before as u64),
+                human_tokens(after as u64),
+                recent_last
+            ),
+        );
+        self.push_system_notice(format!(
+            "【自动压缩】本地上下文达到 {}% 提示预算阈值（约 {} tokens），已自动压缩较早消息：约 {} → {} tokens，保留最近 {} 条消息 + 摘要。可随时 /compact 手动压缩，/autocompact 调整自动压缩。",
+            threshold_pct,
+            human_tokens(threshold_tokens as u64),
+            human_tokens(before as u64),
+            human_tokens(after as u64),
+            recent_last
+        ));
+        true
+    }
+}
+
+struct CompactOutcome {
+    recent: usize,
+    before_tokens: usize,
+    after_tokens: usize,
+    is_dsh: bool,
 }
 
 #[cfg(test)]
@@ -725,6 +976,65 @@ mod tests {
         });
         app.execute_command("attach", "remove 1");
         assert!(app.pending_attachments.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_compact_triggers_threshold_and_commands_configure() {
+        let (mut app, root) = test_app();
+        let project = root.join("proj");
+        app.set_current_project_path(project.to_str().unwrap());
+        app.config.params.context_budget = 1024;
+        app.config.params.max_tokens = 64;
+        app.config.context.auto_compact = true;
+        app.config.context.auto_compact_threshold = 30;
+        app.config.context.keep_messages = 4;
+        for i in 0..8 {
+            app.local_session
+                .messages
+                .push(Message::user(format!("需求 {i} {}", "请创建项目并写入文件 ".repeat(5))));
+            app.local_session
+                .messages
+                .push(Message::assistant(format!("回答 {i} {}", "已经完成并验证 ".repeat(5))));
+        }
+        let prompt_budget = app.prompt_budget(app.context_usage().configured);
+        let before_len = app.local_session.messages.len();
+        assert!(app.maybe_auto_compact_local(prompt_budget));
+        assert_eq!(app.local_session.messages[0].role, Role::System);
+        assert!(app.local_session.messages[0].content.starts_with("【上下文压缩摘要】"));
+        assert!(app.local_session.messages.len() < before_len);
+        let notice = app.local_session.messages.last().unwrap();
+        assert!(notice.content.starts_with("【自动压缩】"));
+        // 自动压缩关闭后不再触发；命令可切换开关/阈值/保留条数并持久化
+        app.config.context.auto_compact = false;
+        app.local_session.messages.push(Message::user("继续 ".repeat(80)));
+        assert!(!app.maybe_auto_compact_local(prompt_budget));
+        app.execute_command("autocompact", "on");
+        assert!(app.config.context.auto_compact);
+        app.execute_command("autocompact", "threshold 65");
+        assert_eq!(app.config.context.auto_compact_threshold, 65);
+        app.execute_command("autocompact", "keep 5");
+        assert_eq!(app.config.context.keep_messages, 5);
+        let saved = std::fs::read_to_string(app.paths.config_file()).unwrap();
+        assert!(saved.contains("auto_compact = true"), "{saved}");
+        assert!(saved.contains("auto_compact_threshold = 65"), "{saved}");
+        assert!(saved.contains("keep_messages = 5"), "{saved}");
+        app.execute_command("autocompact", "off");
+        assert!(!app.config.context.auto_compact);
+        // 手动 /compact N 单次覆盖保留条数
+        for i in 0..6 {
+            app.local_session
+                .messages
+                .push(Message::user(format!("手动压缩前需求 {i} {}", "上下文 ".repeat(10))));
+            app.local_session
+                .messages
+                .push(Message::assistant(format!("手动压缩前回答 {i} {}", "结论 ".repeat(10))));
+        }
+        app.execute_command("compact", "2");
+        assert_eq!(app.local_session.messages[0].role, Role::System);
+        assert!(app.local_session.messages[0].content.starts_with("【上下文压缩摘要】"));
+        assert_eq!(app.local_session.messages.len(), 3);
+        app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -601,6 +601,10 @@ impl App {
         if success {
             self.local_session.touch();
             self.play_completion_sound();
+            let prompt_budget = self.local_tool_turn.as_ref().map(|turn| turn.prompt_budget);
+            if let Some(prompt_budget) = prompt_budget {
+                self.maybe_auto_compact_local(prompt_budget);
+            }
         }
         self.finish_local_request();
     }
