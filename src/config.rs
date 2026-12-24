@@ -1050,6 +1050,28 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> 
     Ok(())
 }
 
+/// 拒绝把 DeepSeek 开放平台/官方 API 当作 DSH Web 地址。
+/// DSH 是自建的 DeepSeek Harness Web（/connect?token=... 握手 + /api/session/* Remote）；
+/// DeepSeek 官方 API 是 OpenAI 兼容提供方，应配置到 [[providers]]（base_url=https://api.deepseek.com/v1）。
+pub fn validate_dsh_server_url(url: &str) -> Result<(), String> {
+    const NON_DSH_HOSTS: &[&str] = &[
+        "platform.deepseek.com",
+        "api.deepseek.com",
+        "chat.deepseek.com",
+        "www.deepseek.com",
+        "deepseek.com",
+    ];
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("服务器地址无效：{e}"))?;
+    let host = parsed.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    if NON_DSH_HOSTS.contains(&host.as_str()) {
+        return Err(
+            "这是 DeepSeek 平台/API 地址，不是 DSH Web：DSH 需填写 dsh web 启动地址；DeepSeek 官方 API 请在 config.toml 的 [[providers]] 配置 base_url = \"https://api.deepseek.com/v1\" 与 api_key（或设置 DEEPSEEK_API_KEY）。"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// 解析登录地址：允许省略协议（回环地址默认 http，其余默认 https），
 /// 也接受从浏览器复制的 `https://host/?token=...` 形式并提取 token。
 pub fn parse_login_target(raw_url: &str, raw_token: &str) -> Result<(String, String), String> {
@@ -1080,6 +1102,7 @@ pub fn parse_login_target(raw_url: &str, raw_token: &str) -> Result<(String, Str
     if !url.username().is_empty() || url.password().is_some() {
         return Err("请不要把用户名/密码写进地址，使用下面的用户名和密码输入框".to_string());
     }
+    validate_dsh_server_url(url.as_str())?;
     url.set_query(None);
     url.set_fragment(None);
     let mut normalized = url.to_string();
@@ -1241,6 +1264,22 @@ mod tests {
         let (url, token) = parse_login_target("http://127.0.0.1:39123/?token=abc123", "").unwrap();
         assert_eq!(url, "http://127.0.0.1:39123");
         assert_eq!(token, "abc123");
+    }
+
+    #[test]
+    fn dsh_login_rejects_deepseek_platform_and_api_urls() {
+        for raw in [
+            "https://platform.deepseek.com",
+            "platform.deepseek.com/",
+            "https://api.deepseek.com/v1",
+            "https://chat.deepseek.com",
+        ] {
+            let err = parse_login_target(raw, "sk-test").unwrap_err();
+            assert!(err.contains("不是 DSH Web"), "unexpected error for {raw}: {err}");
+            assert!(err.contains("api.deepseek.com") || err.contains("DSH Web"), "{err}");
+        }
+        assert!(validate_dsh_server_url("https://dsh.example.com").is_ok());
+        assert!(validate_dsh_server_url("http://127.0.0.1:39123").is_ok());
     }
 
     #[test]

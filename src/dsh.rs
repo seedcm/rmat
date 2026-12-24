@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::config::{DshAccount, PermissionsConfig, join_url, normalize_server_url};
+use crate::config::{DshAccount, PermissionsConfig, join_url, normalize_server_url, validate_dsh_server_url};
 use crate::model::{Message, messages_from_dsh_events};
 
 #[derive(Debug, Error)]
@@ -448,6 +448,15 @@ pub fn collect_set_cookies(headers: &HeaderMap) -> String {
     parts.join("; ")
 }
 
+/// DSH /connect 必须签发名为 dsh-auth-* 的会话 Cookie；
+/// 普通网站/WAF/DeepSeek 平台返回的其他 Cookie 不能当作 DSH 会话。
+fn has_dsh_auth_cookie(cookies: &str) -> bool {
+    cookies.split(';').any(|part| {
+        let name = part.trim().split('=').next().unwrap_or("").trim();
+        name.to_ascii_lowercase().starts_with("dsh-auth-")
+    })
+}
+
 /// 解析会话列表（`session/list` 的 value）。
 pub fn parse_sessions(value: &Value) -> Vec<DshSessionSummary> {
     let mut out = Vec::new();
@@ -618,6 +627,7 @@ impl fmt::Debug for DshClient {
 impl DshClient {
     pub fn new(account: &DshAccount, rpc_timeout_secs: u64) -> Result<Arc<Self>, DshError> {
         let base_url = normalize_server_url(&account.url).map_err(DshError::Other)?;
+        validate_dsh_server_url(&base_url).map_err(DshError::Other)?;
         if account.token.trim().is_empty() {
             return Err(DshError::Auth("缺少 API 令牌（DSH Web Token）".to_string()));
         }
@@ -682,6 +692,12 @@ impl DshClient {
             if cookies.is_empty() {
                 return Err(DshError::Auth(
                     "DSH 接受了连接请求但没有签发会话 Cookie：请确认令牌有效且地址指向 DSH Web".to_string(),
+                ));
+            }
+            if !has_dsh_auth_cookie(&cookies) {
+                return Err(DshError::Other(
+                    "该地址不是 DSH Web 服务：/connect 未返回 dsh-auth-* 会话 Cookie（可能只是普通网站、反向代理或 DeepSeek 平台）。DSH 需填写 dsh web 启动地址；DeepSeek 官方 API 请改用 config.toml [[providers]]（base_url=https://api.deepseek.com/v1 + api_key）。"
+                        .to_string(),
                 ));
             }
             return Ok(cookies);
@@ -772,8 +788,13 @@ impl DshClient {
             }
             let text = resp.text().await.map_err(|e| DshError::Network(format!("读取 DSH 响应失败：{e}")))?;
             if !status.is_success() {
+                let hint = if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+                    "；请确认地址是 DSH Web 服务（不是普通网站或 DeepSeek 开放平台；DeepSeek API 请用 [[providers]]）"
+                } else {
+                    ""
+                };
                 return Err(DshError::Other(format!(
-                    "DSH {endpoint} 返回 HTTP {}：{}",
+                    "DSH {endpoint} 返回 HTTP {}：{}{hint}",
                     status.as_u16(),
                     short_text(&text, 180)
                 )));
@@ -818,8 +839,13 @@ impl DshClient {
         }
         let text = resp.text().await.map_err(|e| DshError::Network(format!("读取 DSH 响应失败：{e}")))?;
         if !status.is_success() {
+            let hint = if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+                "；请确认地址是 DSH Web 服务（不是普通网站或 DeepSeek 开放平台；DeepSeek API 请用 [[providers]]）"
+            } else {
+                ""
+            };
             return Err(DshError::Other(format!(
-                "DSH {endpoint} 返回 HTTP {}：{}",
+                "DSH {endpoint} 返回 HTTP {}：{}{hint}",
                 status.as_u16(),
                 short_text(&text, 180)
             )));
@@ -1167,6 +1193,15 @@ impl DshClient {
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[test]
+    fn dsh_auth_cookie_must_be_dsh_auth_prefixed() {
+        assert!(has_dsh_auth_cookie("dsh-auth-example=v2.abc.def; Path=/; HttpOnly"));
+        assert!(has_dsh_auth_cookie("foo=bar; dsh-auth-127-0-0-1=xyz"));
+        assert!(!has_dsh_auth_cookie("HWWAFSESID=abc; HWWAFSESTIME=123"));
+        assert!(!has_dsh_auth_cookie("sessionid=abc"));
+        assert!(!has_dsh_auth_cookie(""));
+    }
 
     #[test]
     fn selection_roundtrips_config_string() {

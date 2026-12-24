@@ -307,7 +307,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "在线 DSH 与自定义模型提供方", p);
     for text in [
-        "• 在线 DSH 登录：地址 + 用户名/密码（HTTP Basic Auth，可选）+ API 令牌（DSH Web Token）。RMAT 以 /connect 换取 Cookie 后调用 /api/session/*。",
+        "• 在线 DSH 登录：地址必须为自建 dsh web 启动地址（如 http://127.0.0.1:39123 或自建域名），API 令牌为启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）；RMAT 以 /connect 换取 dsh-auth-* Cookie 后调用 /api/session/*。platform.deepseek.com / api.deepseek.com 是 DeepSeek 平台/API 而非 DSH，会被拒绝；DeepSeek 官方 API 请用 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。",
         "• 自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
         "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
@@ -537,7 +537,7 @@ pub(super) fn draw_login(frame: &mut Frame, app: &mut App, p: &Palette) {
     let end_y = inner.y + content_h as u16;
     let mut cursor_pos: Option<(u16, u16)> = None;
 
-    let intro = "连接在线的 DeepSeek Harness（DSH Web）：API 令牌通过 /connect 交换会话 Cookie；如果部署在 Nginx/Caddy 后启用了 HTTP Basic Auth，请一并填写用户名与密码。";
+    let intro = "连接在线 DeepSeek Harness（DSH Web）：地址填 dsh web 启动地址，令牌是启动日志 ?token= 后的 Web Token（不是 DeepSeek API Key）。platform.deepseek.com / api.deepseek.com 不是 DSH；DeepSeek 官方 API 请改用 config.toml [[providers]]（base_url=https://api.deepseek.com/v1 + api_key）。反向代理 Basic Auth 时填写用户名/密码。";
     for line in wrap_line(intro, width) {
         if y >= end_y {
             break;

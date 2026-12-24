@@ -379,7 +379,7 @@ impl LoginForm {
                 "服务器地址",
                 url,
                 false,
-                "例如 https://dsh.example.com 或 http://127.0.0.1:39123；可直接粘贴带 ?token=... 的启动地址",
+                "dsh web 启动地址，例如 https://dsh.example.com 或 http://127.0.0.1:39123；不是 platform.deepseek.com / api.deepseek.com",
             ),
             LoginField::new(
                 "用户名（Basic Auth，可选）",
@@ -397,7 +397,7 @@ impl LoginForm {
                 "API 令牌（DSH Web Token）",
                 token,
                 true,
-                "dsh web 启动日志中 ?token= 后面的值，或部署环境变量 DSH_WEB_TOKEN",
+                "dsh web 启动日志中 ?token= 后的值或 DSH_WEB_TOKEN（不是 DeepSeek API Key）",
             ),
         ];
         let focus = if account.is_some() { 3 } else { 0 };
@@ -2528,7 +2528,7 @@ impl App {
         };
         if token.trim().is_empty() {
             self.login_form.error = Some(
-                "请填写 API 令牌（DSH Web Token）：dsh web 启动日志里 ?token= 后的值，或部署环境变量 DSH_WEB_TOKEN"
+                "请填写 API 令牌（DSH Web Token，不是 DeepSeek API Key）：dsh web 启动日志里 ?token= 后的值，或部署环境变量 DSH_WEB_TOKEN"
                     .to_string(),
             );
             return;

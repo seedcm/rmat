@@ -4,6 +4,9 @@
 
 ## 1. 在线部署形态
 
+> **重要：DSH ≠ DeepSeek 开放平台/官方 API。** DSH 是自建的 `dsh web`（DeepSeek Harness Web）；`https://platform.deepseek.com` 是 DeepSeek 平台网站，`https://api.deepseek.com` 是 OpenAI 兼容官方 API，两者都没有 DSH 的 `/connect` 与 `/api/session/*` 协议。RMAT 会直接拒绝这些主机并提示；DeepSeek 官方 API 应配置为 `[[providers]]`（`base_url = "https://api.deepseek.com/v1"` + `api_key` / `DEEPSEEK_API_KEY`），不要填进在线 DSH 登录。
+
+
 DSH Web 可由 `dsh web` 启动，常见在线部署方式是在前面加一层反向代理（Nginx / Caddy）并启用 HTTP Basic Auth：
 
 ```
@@ -34,6 +37,7 @@ RMAT ──HTTPS/HTTP──► 反向代理（可选 Basic Auth）──► dsh 
 
    - `Location: ./api/remote.mux`
    - `Set-Cookie: dsh-auth-<authority-hash>=v2.<payload>.<sig>; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict`
+   - RMAT 要求 Cookie 名以 `dsh-auth-` 开头；只有 WAF/普通网站 Cookie 会被判定“不是 DSH Web 服务”，不继续调用 RPC。
 
    Cookie 绑定 authority（主机 + 端口）并带有默认 30 天有效期。
 
@@ -55,7 +59,9 @@ RMAT ──HTTPS/HTTP──► 反向代理（可选 Basic Auth）──► dsh 
 | `/connect` 返回 401 | 用户名/密码错误，或 API 令牌无效（/connect 返回 401） |
 | `/connect` 返回 403 | 服务器拒绝连接：检查用户名/密码与 DSH 的 Host/可信代理设置 |
 | `/connect` 返回 404 | 地址不含 DSH `/connect`：检查地址或反向代理路径前缀 |
+| `/connect` 返回 Cookie 但无 `dsh-auth-*` | 该地址不是 DSH Web 服务（常见于 DeepSeek 平台/普通网站）；DSH 需填写 `dsh web` 启动地址，DeepSeek API 改用 `[[providers]]` |
 | RPC 返回 403（重试后） | DSH 拒绝该 Remote：检查 HTTP Basic Auth 与服务器信任配置 |
+| RPC 返回 404（如 session/modelCatalog） | 地址/路径不是 DSH API（普通网站、DeepSeek 平台或代理前缀错误）；确认地址指向 `dsh web`，DeepSeek 官方 API 请用 `[[providers]]` |
 | 网络错误/超时 | 无法连接在线 DSH / 请求超时 / 网络错误 |
 
 ## 3. Connection RPC 信封
