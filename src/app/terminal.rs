@@ -236,6 +236,21 @@ impl TerminalPane {
         let new_scroll = if scroll > 0 { scroll.min(screen.scrollback_len()) } else { 0 };
         screen.set_scrollback(new_scroll);
         self.scroll = new_scroll;
+        let responses = if let Some(parser) = self.parser.as_ref() {
+            let (row, col) = parser.screen().cursor_position();
+            terminal_query_responses(
+                bytes,
+                row.saturating_add(1),
+                col.saturating_add(1),
+                self.rows,
+                self.cols,
+            )
+        } else {
+            Vec::new()
+        };
+        for response in responses {
+            self.send_bytes(&response);
+        }
     }
 
     pub fn screen(&self) -> Option<&vt100::Screen> {
@@ -329,6 +344,41 @@ impl TerminalPane {
             normalized.replace('\n', "\r").into_bytes()
         }
     }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// 终端查询响应：让 PTY 中的程序（crossterm/ratatui 应用、rtop、vim 等）能读到
+/// 光标位置/设备状态/窗口尺寸等回复，避免等待查询响应超时或 I/O 错误。
+fn terminal_query_responses(bytes: &[u8], row: u16, col: u16, rows: u16, cols: u16) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if contains_bytes(bytes, b"\x1b[6n") {
+        out.push(format!("\x1b[{row};{col}R").into_bytes());
+    }
+    if contains_bytes(bytes, b"\x1b[?6n") {
+        out.push(format!("\x1b[?{row};{col}R").into_bytes());
+    }
+    if contains_bytes(bytes, b"\x1b[5n") {
+        out.push(b"\x1b[0n".to_vec());
+    }
+    if contains_bytes(bytes, b"\x1b[c") || contains_bytes(bytes, b"\x1b[0c") {
+        out.push(b"\x1b[?1;2c".to_vec());
+    }
+    if contains_bytes(bytes, b"\x1b[>c") || contains_bytes(bytes, b"\x1b[>0c") {
+        out.push(b"\x1b[>0;1;0c".to_vec());
+    }
+    if contains_bytes(bytes, b"\x1b[18t") {
+        out.push(format!("\x1b[8;{rows};{cols}t").into_bytes());
+    }
+    if contains_bytes(bytes, b"\x1b[?u") {
+        out.push(b"\x1b[?0u".to_vec());
+    }
+    if contains_bytes(bytes, b"\x1b[>q") {
+        out.push(b"\x1bP>|RMAT\x1b\\".to_vec());
+    }
+    out
 }
 
 fn encode_terminal_key(key: &KeyEvent, app_cursor: bool) -> Vec<u8> {
@@ -527,6 +577,16 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
+    }
+
+    #[test]
+    fn answers_terminal_cursor_and_device_queries() {
+        assert_eq!(terminal_query_responses(b"\x1b[6n", 4, 9, 24, 80), vec![b"\x1b[4;9R".to_vec()]);
+        assert_eq!(terminal_query_responses(b"\x1b[?6n", 2, 3, 24, 80), vec![b"\x1b[?2;3R".to_vec()]);
+        assert_eq!(terminal_query_responses(b"\x1b[5n", 1, 1, 24, 80), vec![b"\x1b[0n".to_vec()]);
+        assert_eq!(terminal_query_responses(b"\x1b[c", 1, 1, 24, 80), vec![b"\x1b[?1;2c".to_vec()]);
+        assert_eq!(terminal_query_responses(b"\x1b[18t", 1, 1, 30, 120), vec![b"\x1b[8;30;120t".to_vec()]);
+        assert!(terminal_query_responses(b"hello", 1, 1, 24, 80).is_empty());
     }
 
     #[test]

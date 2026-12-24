@@ -30,7 +30,10 @@ fn draw_modal(frame: &mut Frame, p: &Palette, width: u16, height: u16, title: &s
     let full = frame.area();
     let max_w = full.width.saturating_sub(4).max(24).min(full.width);
     let max_h = full.height.saturating_sub(2).max(6).min(full.height);
-    let w = width.min(max_w).max(24).min(full.width);
+    // 宽屏/全屏时按可用宽度放大弹层，让更多文本完整显示；小窗口仍按设定宽度并自动切断。
+    let extra = full.width.saturating_sub(140) / 2;
+    let desired = width.saturating_add(extra.min(96));
+    let w = desired.min(max_w).max(24).min(full.width);
     let h = height.min(max_h).max(6).min(full.height);
     let area = Rect::new(
         full.x + (full.width.saturating_sub(w)) / 2,

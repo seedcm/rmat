@@ -596,11 +596,8 @@ impl App {
         let now = now_millis();
         let context = self.context_usage();
         let active_elapsed = self.active_request_submitted_at.map(|t| (now.saturating_sub(t)).max(0) as u64);
-        let task_preview = self
-            .current_request_text
-            .as_deref()
-            .map(|t| truncate_display(&t.replace('\n', " "), 28))
-            .unwrap_or_default();
+        let task_preview =
+            self.current_request_text.as_deref().map(|t| t.replace('\n', " ")).unwrap_or_default();
 
         let primary_tokens = |messages: &[Message], generating: bool| -> (String, Option<f64>) {
             let Some(msg) = messages.iter().rev().find(|m| m.role == Role::Assistant) else {
@@ -689,7 +686,7 @@ impl App {
             } else {
                 token_text.clear();
                 if !connected && let Some(err) = self.strata_status.error.as_deref() {
-                    detail_parts.push(truncate_display(err, 48));
+                    detail_parts.push(err.to_string());
                 }
                 detail_parts.push(format!(
                     "ctx {}/{}",
@@ -757,7 +754,7 @@ impl App {
                     detail.push(fmt_duration_ms(ms));
                 }
             } else if let DshConnStatus::Error(err) = &self.dsh_status {
-                detail.push(truncate_display(err, 48));
+                detail.push(err.to_string());
             } else if !connected {
                 detail.push("登录后自动连接".to_string());
             }
@@ -825,7 +822,7 @@ impl App {
                     human_tokens(context.configured as u64)
                 ));
             } else if !connected && let Some(err) = provider.error.as_deref() {
-                detail.push(truncate_display(err, 48));
+                detail.push(err.to_string());
             }
             token_text.clear();
             entries.push(ModelStatusEntry {
@@ -867,7 +864,7 @@ impl App {
                     None
                 }
             });
-            let task = truncate_display(&run.prompt.replace('\n', " "), 26);
+            let task = run.prompt.replace('\n', " ");
             let mut detail = vec![format!("任务 \"{task}\"")];
             detail.push(if estimated {
                 format!("tok ≈{completion} out")
@@ -885,7 +882,7 @@ impl App {
                 detail.push(fmt_duration_ms(elapsed));
             }
             if let Some(err) = run.error.as_deref() {
-                detail.push(truncate_display(err, 42));
+                detail.push(err.to_string());
             }
             entries.push(ModelStatusEntry {
                 label: format!("并行 · {}", run.label),

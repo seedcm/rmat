@@ -115,8 +115,8 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let (panel_area, models_area) = if connected_models.is_empty() {
         (Rect::new(main.x, top_y, main.width, panel_h), None)
     } else {
-        let models_w =
-            (((main.width as u32 * 32) / 100) as u16).clamp(28, 64).min(main.width.saturating_sub(36));
+        let max_models_w = main.width.saturating_sub(40).max(30);
+        let models_w = (((main.width as u32 * 34) / 100) as u16).clamp(30, max_models_w);
         let status_w = main.width.saturating_sub(models_w);
         (
             Rect::new(main.x, top_y, status_w, panel_h),
@@ -234,7 +234,7 @@ fn draw_connected_models_pane(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| model.project_path.clone());
-            format!(" · 项目 {}", truncate_display(&name, 14))
+            format!(" · 项目 {name}")
         };
         let progress_text = if model.running {
             app.model_progress_for_key(&model.key)
@@ -1142,12 +1142,12 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             Span::styled(" ◆ 在线 DSH ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD))
         }
         BackendKind::Provider(_) => Span::styled(
-            format!(" ◆ {} ", truncate_display(&app.backend_display_name(), 18)),
+            format!(" ◆ {} ", app.backend_display_name()),
             Style::default().fg(p.bg).bg(p.accent2).add_modifier(Modifier::BOLD),
         ),
     };
-    let model = truncate_display(&app.active_model_label(), 34);
-    let title = truncate_display(&app.active_title(), 26);
+    let model = app.active_model_label();
+    let title = app.active_title();
     let left = vec![
         badge,
         Span::styled(format!(" {model}"), Style::default().fg(p.text).add_modifier(Modifier::BOLD)),
@@ -1247,6 +1247,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             right.push(Span::styled(format!(" · 缓存 {:.0}%", rate * 100.0), Style::default().fg(p.muted)));
         }
     }
+    // 优先保留右侧状态/ctx/余额，左侧模型与会话标题按剩余宽度自适应截断。
+    let right_w = spans_width(&right);
+    let left_budget = width.saturating_sub(right_w.saturating_add(1));
+    let left = truncate_spans(left, left_budget);
     let line = fit_line(left, right, width);
     frame.render_widget(Paragraph::new(line), inner);
 }
@@ -2049,7 +2053,7 @@ fn build_thinking_transcript(
             && !model.trim().is_empty()
         {
             head.push(Span::styled(
-                format!("  {}", truncate_display(model, 16)),
+                format!("  {}", truncate_display(model, width.saturating_sub(36).max(12))),
                 Style::default().fg(p.muted).bg(card_bg),
             ));
         }
@@ -2193,7 +2197,10 @@ fn build_assistant_message(
     if let Some(model) = &msg.model
         && !model.trim().is_empty()
     {
-        head.push(Span::styled(format!("  {}", truncate_display(model, 30)), Style::default().fg(p.muted)));
+        head.push(Span::styled(
+            format!("  {}", truncate_display(model, width.saturating_sub(40).max(12))),
+            Style::default().fg(p.muted),
+        ));
     }
     if msg.pending {
         head.push(Span::styled(
@@ -2895,15 +2902,11 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let popup_open = !app.menu_matches().is_empty() && app.overlay.is_none();
 
     let right = vec![Span::styled(
-        format!(
-            "{} {} · {} ",
-            dot_char(app),
-            app.backend_short_label(),
-            truncate_display(&app.active_model_label(), 28)
-        ),
+        format!("{} {} · {} ", dot_char(app), app.backend_short_label(), app.active_model_label()),
         Style::default().fg(p.muted).bg(p.panel_alt),
     )];
 
+    let right_w = spans_width(&right);
     let left = if let Some(toast) = &app.toast {
         let color = toast_color(toast.level, p);
         let icon = match toast.level {
@@ -2913,7 +2916,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             ToastLevel::Error => "✖",
         };
         vec![Span::styled(
-            format!(" {icon} {} ", truncate_display(&toast.text, width.saturating_sub(28))),
+            format!(" {icon} {} ", truncate_display(&toast.text, width.saturating_sub(right_w + 4))),
             Style::default().fg(color).bg(p.panel_alt).add_modifier(Modifier::BOLD),
         )]
     } else {
