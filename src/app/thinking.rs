@@ -12,6 +12,13 @@ impl App {
         self.tool_scroll = 0;
         self.tool_scroll_max = 0;
         self.pane_focus = PaneFocus::Input;
+        self.thinking_selected = 0;
+        self.tool_selected = 0;
+        self.think_scroll_to_selection = false;
+        self.tool_scroll_to_selection = false;
+        self.detail_scroll = 0;
+        self.thinking_detail_index = None;
+        self.tool_detail_index = None;
         self.sync_terminal_cwd();
         self.rounds_entries.clear();
         self.rounds_selected = 0;

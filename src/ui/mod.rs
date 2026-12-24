@@ -73,6 +73,8 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::Rounds) => overlays::draw_rounds(frame, app, p),
         Some(OverlayKind::InputHistory) => overlays::draw_input_history(frame, app, p),
         Some(OverlayKind::Commands) => overlays::draw_commands(frame, app, p),
+        Some(OverlayKind::ThinkingDetail) => overlays::draw_thinking_detail(frame, app, p),
+        Some(OverlayKind::ToolDetail) => overlays::draw_tool_detail(frame, app, p),
         None => {}
     }
 }
@@ -315,7 +317,8 @@ fn draw_right_column(
 
     let show_reasoning = app.show_reasoning;
     let right_inner_w = thinking_rect.width.saturating_sub(2).max(8) as usize;
-    let (mut right_lines, highlight_start) = build_thinking_transcript(messages, right_inner_w, app, p);
+    let (mut right_lines, highlight_start, selected_start) =
+        build_thinking_transcript(messages, right_inner_w, app, p);
     if !show_reasoning {
         right_lines.clear();
     }
@@ -331,6 +334,16 @@ fn draw_right_column(
             app.think_scroll = max_scroll.saturating_sub(top);
         }
         app.think_scroll_to_focus = false;
+    }
+    if app.think_scroll_to_selection {
+        if show_reasoning && let Some(line_idx) = selected_start {
+            let visible_h = thinking_rect.height.saturating_sub(2) as usize;
+            let total = right_lines.len();
+            let max_scroll = total.saturating_sub(visible_h);
+            let top = line_idx.min(max_scroll);
+            app.think_scroll = max_scroll.saturating_sub(top);
+        }
+        app.think_scroll_to_selection = false;
     }
     let mut right_scroll = app.think_scroll;
     let placeholder = if show_reasoning {
@@ -1122,7 +1135,7 @@ fn draw_split_transcript(frame: &mut Frame, area: Rect, messages: &[Message], ap
     let tools_rect = right_chunks[1];
 
     let show_reasoning = app.show_reasoning;
-    let (mut right_lines, highlight_start) = build_thinking_transcript(messages, right_inner_w, app, p);
+    let (mut right_lines, highlight_start, _) = build_thinking_transcript(messages, right_inner_w, app, p);
     if !show_reasoning {
         right_lines.clear();
     }
@@ -1468,10 +1481,16 @@ fn tools_title(views: &[ToolView]) -> String {
     s
 }
 
-fn build_tool_lines(views: &[ToolView], width: usize, tick: u64, p: &Palette) -> Vec<Line<'static>> {
+fn build_tool_lines(
+    views: &[ToolView],
+    width: usize,
+    tick: u64,
+    p: &Palette,
+    selected: Option<usize>,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let bar_w = 5usize;
-    for v in views {
+    for (view_idx, v) in views.iter().enumerate() {
         let (icon, color) = match v.state {
             ToolUiState::Running => (spinner_frame(tick).to_string(), p.accent),
             ToolUiState::WaitingApproval => (spinner_frame(tick).to_string(), p.accent2),
@@ -1489,11 +1508,18 @@ fn build_tool_lines(views: &[ToolView], width: usize, tick: u64, p: &Palette) ->
         let fixed = 3 + 1 + state_w + 1 + bar_w + 1 + 4 + elapsed_w + 1;
         let name_budget = width.saturating_sub(fixed).max(4);
         let name_shown = truncate_display(&v.name, name_budget);
+        let is_selected = selected == Some(view_idx);
         let mut spans = vec![
-            Span::styled(" ", Style::default()),
+            Span::styled(
+                if is_selected { "▶" } else { " " },
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(icon, Style::default().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(" ", Style::default()),
-            Span::styled(name_shown, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                name_shown,
+                Style::default().fg(if is_selected { p.accent } else { color }).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" ", Style::default()),
             Span::styled(v.state.label(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(" ", Style::default()),
@@ -1568,6 +1594,8 @@ fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &mut 
         return;
     }
     let width = inner.width as usize;
+    let selected =
+        if focused && !views.is_empty() { Some(app.tool_selected.min(views.len() - 1)) } else { None };
     let lines = if views.is_empty() {
         let text = if app.active_generating() {
             "当前模型未调用工具（调用后会在此显示名称、执行过程与进度）"
@@ -1579,11 +1607,19 @@ fn draw_tools_pane(frame: &mut Frame, rect: Rect, views: &[ToolView], app: &mut 
             Style::default().fg(p.muted).add_modifier(Modifier::ITALIC),
         ))]
     } else {
-        build_tool_lines(views, width, app.tick, p)
+        build_tool_lines(views, width, app.tick, p, selected)
     };
     let h = inner.height as usize;
     let total = lines.len();
     let max_scroll = total.saturating_sub(h);
+    if app.tool_scroll_to_selection {
+        if let Some(sel) = selected {
+            let line_idx = sel.saturating_mul(2).min(total.saturating_sub(1));
+            let top_sel = line_idx.min(max_scroll);
+            app.tool_scroll = max_scroll.saturating_sub(top_sel);
+        }
+        app.tool_scroll_to_selection = false;
+    }
     if app.tool_scroll > max_scroll {
         app.tool_scroll = max_scroll;
     }
@@ -1607,6 +1643,7 @@ struct ThinkingCard<'a> {
     active: bool,
     expanded: bool,
     highlighted: bool,
+    selected: bool,
 }
 
 fn finish_thinking_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line<'static> {
@@ -1623,7 +1660,7 @@ fn build_thinking_transcript(
     width: usize,
     app: &App,
     p: &Palette,
-) -> (Vec<Line<'static>>, Option<usize>) {
+) -> (Vec<Line<'static>>, Option<usize>, Option<usize>) {
     let mut last_user: Option<&Message> = None;
     let mut last_user_index: Option<usize> = None;
     let mut raw: Vec<(&Message, Option<&Message>, Option<usize>)> = Vec::new();
@@ -1645,7 +1682,7 @@ fn build_thinking_transcript(
         }
     }
     if raw.is_empty() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     }
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (msg, user, _) in &raw {
@@ -1687,11 +1724,18 @@ fn build_thinking_transcript(
             active,
             expanded,
             highlighted,
+            selected: false,
         });
+    }
+    let selected_idx = (app.pane_focus == PaneFocus::Thinking && !cards.is_empty())
+        .then(|| app.thinking_selected.min(cards.len() - 1));
+    for (idx, card) in cards.iter_mut().enumerate() {
+        card.selected = selected_idx == Some(idx);
     }
 
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut highlight_start: Option<usize> = None;
+    let mut selected_start: Option<usize> = None;
     for card in &cards {
         if !out.is_empty() {
             out.push(Line::from(""));
@@ -1700,8 +1744,11 @@ fn build_thinking_transcript(
         if card.highlighted && highlight_start.is_none() {
             highlight_start = Some(card_start);
         }
-        let card_bg = if card.highlighted { p.panel_alt } else { p.bg };
-        let head_color = if card.highlighted || card.active { p.accent } else { p.purple };
+        if card.selected && selected_start.is_none() {
+            selected_start = Some(card_start);
+        }
+        let card_bg = if card.highlighted || card.selected { p.panel_alt } else { p.bg };
+        let head_color = if card.highlighted || card.selected || card.active { p.accent } else { p.purple };
         let head_style = Style::default().fg(head_color).bg(card_bg).add_modifier(Modifier::BOLD);
         let (status_text, status_color) = if card.active {
             (format!("  {} 思考中", spinner_frame(app.tick)), p.accent)
@@ -1719,8 +1766,15 @@ fn build_thinking_transcript(
         } else {
             ("  ▸ 已折叠".to_string(), p.muted)
         };
+        let marker = if card.selected {
+            "❯ "
+        } else if card.highlighted {
+            "▶ "
+        } else {
+            "◆ "
+        };
         let mut head: Vec<Span<'static>> = vec![
-            Span::styled(if card.highlighted { "▶ " } else { "◆ " }, head_style),
+            Span::styled(marker, head_style),
             Span::styled(
                 if card.total > 1 {
                     format!("需求·{}/{}", card.step, card.total)
@@ -1755,6 +1809,12 @@ fn build_thinking_transcript(
             head.push(Span::styled(
                 format!("  {}", truncate_display(model, 16)),
                 Style::default().fg(p.muted).bg(card_bg),
+            ));
+        }
+        if card.selected {
+            head.push(Span::styled(
+                "  ◀ 选中".to_string(),
+                Style::default().fg(p.accent).bg(card_bg).add_modifier(Modifier::BOLD),
             ));
         }
         out.push(finish_thinking_line(head, width, card_bg));
@@ -1821,7 +1881,7 @@ fn build_thinking_transcript(
             }
         }
     }
-    (out, highlight_start)
+    (out, highlight_start, selected_start)
 }
 
 fn request_timing_for(messages: &[Message], idx: usize, app: &App) -> Option<RequestTiming> {

@@ -516,23 +516,54 @@ impl Default for DshConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PaneShortcutsConfig {
+    /// 执行过程与结果窗口快捷键（默认 alt+1）。
+    pub results: String,
+    /// 思考过程窗口快捷键（默认 alt+2）。
+    pub thinking: String,
+    /// 模型调用工具窗口快捷键（默认 alt+3）。
+    pub tools: String,
+    /// 系统命令行窗口快捷键（默认 alt+4）。
+    pub terminal: String,
+}
+
+impl Default for PaneShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            results: "alt+1".to_string(),
+            thinking: "alt+2".to_string(),
+            tools: "alt+3".to_string(),
+            terminal: "alt+4".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    /// 主题：`aurora`、`ember` 或 `mono`。
+    /// 主题：aurora、ember 或 mono。
     pub theme: String,
     /// 是否展示模型思考过程。
     pub show_reasoning: bool,
     /// 是否展示侧栏（宽终端）。
     pub show_sidebar: bool,
+    /// 可操作窗口的聚焦快捷键（默认 alt+1/2/3/4）。
+    #[serde(default)]
+    pub pane_shortcuts: PaneShortcutsConfig,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        Self { theme: "aurora".to_string(), show_reasoning: true, show_sidebar: true }
+        Self {
+            theme: "aurora".to_string(),
+            show_reasoning: true,
+            show_sidebar: true,
+            pane_shortcuts: PaneShortcutsConfig::default(),
+        }
     }
 }
-
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {

@@ -13,7 +13,7 @@ use crate::config::{
     BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
     now_millis, parse_login_target,
 };
-use crate::model::{Message, Role, request_timing};
+use crate::model::{Message, Role, ToolCallInfo, ToolCallStatus, request_timing};
 use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
 use crate::theme::Palette;
@@ -187,13 +187,25 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "↑ / ↓（焦点在窗格时）",
-        "滚动当前焦点窗格（±3 行）；焦点在输入框时保持原有输入历史/光标功能不变",
+        "执行过程与结果/系统命令行滚动（±3 行）；思考过程/模型调用工具移动选择光标（Enter 查看详情）；输入框保持历史/光标功能",
         p,
     );
     help_pair(
         &mut lines,
         "Shift+↑ / Shift+↓",
         "弹出历史输入内容（完整内容）列表 / 弹出所有命令列表（Enter 复制到输入框 / 执行命令）",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "Alt+1 / Alt+2 / Alt+3 / Alt+4",
+        "聚焦 执行过程与结果 / 思考过程 / 模型调用工具 / 系统命令行（默认快捷键，可在 [ui.pane_shortcuts] 配置）",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "↑ / ↓（思考 / 工具窗口焦点）",
+        "在思考项 / 工具调用项之间移动选择光标；Enter 打开选中项的详细信息弹窗（Esc 关闭）",
         p,
     );
     help_pair(&mut lines, "PgUp / PgDn", "滚动左侧「执行过程与结果」窗格（±10 行）", p);
@@ -303,7 +315,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
         "• Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框」之间循环切换焦点；焦点窗口的边框高亮且标题带 ▶ 标记，输入框聚焦时标题也带 ▶ 标记。除系统命令行外的窗格聚焦时按 Esc 回到输入框（不清空输入、不取消生成）；输入字符/回车/退格等编辑键也会自动回到输入框。",
-        "• 焦点在窗格/系统命令行时，普通 ↑/↓ 滚动当前焦点窗口内容（±3 行）；焦点在输入框时 ↑/↓ 保持原有输入历史/光标行为不变。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• 窗格内：执行过程与结果 / 系统命令行焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。焦点在输入框时 ↑/↓ 保持历史/光标行为不变。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Shift+↑ 打开「历史输入」内容（完整内容）列表：左侧列出历史输入条目（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -352,7 +364,18 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    help_section(&mut lines, "附件上传、上下文用量与压缩", p);
+    help_section(&mut lines, "对话明细文件夹、窗格选择与快捷键", p);
+    for text in [
+        "• 项目对话明细：每个项目自动维护 <项目>/.mt/conversations/<会话ID>/ 文件夹，内含 conversation.md（全部轮次汇总与逐轮文件索引）与 round-NNN-<需求摘要>.md（每轮单独文件）。每轮记录用户需求（提交时间/总耗时）、附件名称/类型/大小/路径（不嵌入二进制）、完整模型思考过程、每个工具调用的名称/状态/call_id/摘要/参数/结果/开始结束时间/耗时、执行结果/错误、系统提示与 token/耗时统计。",
+        "• 明细自动更新：启动恢复、保存本地会话、保存 DSH 缓存、项目/状态切换、工具执行、压缩上下文等触发保存时同步重写（旧逐轮文件会清理）；DSH 会话使用其项目地址，未设置项目时保存到数据目录 conversations/。可用 /detail 立即写入并显示路径；可直接打开单轮 markdown 查看，或用 /attach 附加某个轮次文件给模型精简提炼/优化（明细只保存附件元数据，不包含原始图片/音频字节）。",
+        "• 窗格选择与详情：思考过程窗口聚焦后 ↑/↓ 在思考项间移动光标（❯/选中标记），Enter 打开「思考详情」；模型调用工具窗口聚焦后 ↑/↓ 在工具调用项间移动光标（▶ 标记），Enter 打开「工具详情」（完整参数/输出）。详情弹层内 ↑↓/PgUp/PgDn/Home/End 滚动，Esc 关闭；结果/工具数据本身仍可通过 /detail 导出明细文件或用 /attach 导入模型。",
+        "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示；Shift+←/→ 循环与 Esc 返回输入框保持不变。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
     for text in [
         "• 附件上传：/attach <文件路径>（相对当前项目真实目录或绝对/~ 路径）添加待发送附件；支持图片 png/jpg/jpeg/gif/webp/bmp、音频 mp3/wav/ogg/flac/m4a/aac、文本/代码文件（内联为文本）及其他二进制文件；单文件上限 12 MiB、最多 8 个。输入框标题显示待发送附件数量，用户消息下方显示附件摘要；/attach 查看列表、/attach remove <序号> 移除、/attach clear 清空。附件随下一条消息上传（忙碌时随排队请求一起排队）。",
         "• 多模态协议：图片以 image_url（data URL）、mp3/wav 音频以 input_audio、文本文件以文本片段、其他二进制以 file data URL 发送给本地 Strata / OpenAI 兼容模型。在线 DSH 文本接口仅发送文本附件内容与二进制附件说明（不发送原始图片/音频字节）。会话 JSON 会保存附件数据以便恢复后继续发送；导出 Markdown/纯文本只列出附件摘要，JSON 保留附件字段。",
@@ -3450,4 +3473,312 @@ pub(super) fn draw_commands(frame: &mut Frame, app: &mut App, p: &Palette) {
         )),
         footer_rect,
     );
+}
+
+// ───────────────────────────── 思考详情 / 工具详情 ─────────────────────────────
+
+fn tool_status_label(status: Option<ToolCallStatus>, is_error: bool) -> &'static str {
+    match status {
+        Some(ToolCallStatus::Running) => "执行中",
+        Some(ToolCallStatus::WaitingApproval) => "等待审批",
+        Some(ToolCallStatus::Completed) => {
+            if is_error {
+                "失败"
+            } else {
+                "已完成"
+            }
+        }
+        Some(ToolCallStatus::Failed) => "失败",
+        None => {
+            if is_error {
+                "失败"
+            } else {
+                "完成"
+            }
+        }
+    }
+}
+
+pub(super) fn draw_thinking_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 112, 32, "思考详情", p.purple);
+    let inner = modal.inner;
+    if inner.height < 3 || inner.width < 20 {
+        return;
+    }
+    let width = inner.width as usize;
+    let mut last_user: Option<&Message> = None;
+    let mut items: Vec<(&Message, Option<&Message>)> = Vec::new();
+    for msg in app.active_messages() {
+        match msg.role {
+            Role::User => {
+                if !msg.content.trim().is_empty() {
+                    last_user = Some(msg);
+                }
+            }
+            Role::Assistant => {
+                let has_reasoning = msg.reasoning.as_deref().is_some_and(|r| !r.trim().is_empty());
+                if has_reasoning || msg.pending {
+                    items.push((msg, last_user));
+                }
+            }
+            Role::System => {}
+        }
+    }
+    let idx = app.thinking_detail_index.unwrap_or(0).min(items.len().saturating_sub(1));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut scroll_hint = false;
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "暂无思考项可查看（模型尚未返回思考内容）",
+            Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::ITALIC),
+        )));
+    } else {
+        let (msg, user) = items[idx];
+        let state = if msg.pending { "思考中…" } else { "已完成 / 历史思考" };
+        lines.push(Line::from(Span::styled(
+            format!("思考项 {}/{} · {state}", idx + 1, items.len()),
+            Style::default().fg(p.purple).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        if let Some(model) = msg.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            lines.push(kv("模型", model.to_string(), p));
+        }
+        if let Some(stats) = &msg.stats {
+            let mut parts = vec![format!("总 {} tok", stats.total())];
+            if let Some(tps) = stats.tok_per_sec {
+                parts.push(format!("{tps:.1} tok/s"));
+            }
+            if let Some(ms) = stats.elapsed_ms {
+                parts.push(format!("耗时 {}", format_duration_ms(ms)));
+            }
+            lines.push(kv("统计", parts.join(" · "), p));
+        }
+        lines.push(kv("时间", format_timestamp_secs(msg.created_at), p));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "▸ 所属用户需求（完整）",
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        if let Some(user) = user {
+            for line in wrapped_line(
+                user.content.trim(),
+                width,
+                "  ",
+                "  ",
+                Style::default().fg(p.text).bg(p.panel),
+                Style::default().fg(p.purple).bg(p.panel),
+            ) {
+                lines.push(line);
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  （未关联到用户需求）",
+                Style::default().fg(p.muted).bg(p.panel),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "▸ 模型思考过程（完整）",
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        let reasoning = msg.reasoning.as_deref().unwrap_or("").trim();
+        if reasoning.is_empty() {
+            lines.push(Line::from(Span::styled(
+                if msg.pending {
+                    "  （模型思考中，尚未输出思考内容…）"
+                } else {
+                    "  （无思考内容）"
+                },
+                Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::ITALIC),
+            )));
+        } else {
+            for line in wrapped_line(
+                reasoning,
+                width,
+                "  ",
+                "  ",
+                Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::ITALIC),
+                Style::default().fg(p.purple).bg(p.panel),
+            ) {
+                lines.push(line);
+            }
+        }
+        if !msg.tool_calls.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "▸ 关联工具调用（按 Alt+3 进入工具窗口并 Enter 查看详情）",
+                Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+            )));
+            for call in &msg.tool_calls {
+                lines.push(Line::from(Span::styled(
+                    truncate_display(
+                        &format!(
+                            "  • {} · {} · {}",
+                            call.name,
+                            tool_status_label(call.status, call.is_error),
+                            call.summary
+                        ),
+                        width,
+                    ),
+                    Style::default().fg(p.text).bg(p.panel),
+                )));
+            }
+        }
+        scroll_hint = true;
+    }
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let max_scroll = lines.len().saturating_sub(content_h);
+    let scroll = app.detail_scroll.min(max_scroll);
+    app.detail_scroll = scroll;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let window: Vec<Line<'static>> = lines.into_iter().skip(scroll).take(content_h).collect();
+    render_window(frame, content_rect, window, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = if scroll_hint {
+        footer_keys(&[("↑↓", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "顶/底"), ("Esc", "关闭")], p)
+    } else {
+        footer_keys(&[("Esc", "关闭")], p)
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+pub(super) fn draw_tool_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 112, 32, "工具详情", p.accent2);
+    let inner = modal.inner;
+    if inner.height < 3 || inner.width < 20 {
+        return;
+    }
+    let width = inner.width as usize;
+    struct ToolItem<'a> {
+        msg: &'a Message,
+        call: &'a ToolCallInfo,
+        user: Option<&'a Message>,
+    }
+    let mut last_user: Option<&Message> = None;
+    let mut items: Vec<ToolItem<'_>> = Vec::new();
+    for msg in app.active_messages() {
+        match msg.role {
+            Role::User => {
+                if !msg.content.trim().is_empty() {
+                    last_user = Some(msg);
+                }
+            }
+            Role::Assistant => {
+                for call in &msg.tool_calls {
+                    items.push(ToolItem { msg, call, user: last_user });
+                }
+            }
+            Role::System => {}
+        }
+    }
+    let idx = app.tool_detail_index.unwrap_or(0).min(items.len().saturating_sub(1));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut scroll_hint = false;
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "暂无工具调用项可查看",
+            Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::ITALIC),
+        )));
+    } else {
+        let item = &items[idx];
+        let call = item.call;
+        lines.push(Line::from(Span::styled(
+            format!("工具项 {}/{} · {}", idx + 1, items.len(), call.name),
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(kv("工具名称", call.name.clone(), p));
+        lines.push(kv("状态", tool_status_label(call.status, call.is_error).to_string(), p));
+        if let Some(model) = item.msg.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            lines.push(kv("模型", model.to_string(), p));
+        }
+        if let Some(call_id) = call.call_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            lines.push(kv("call_id", call_id.to_string(), p));
+        }
+        if !call.summary.trim().is_empty() {
+            lines.push(kv("摘要", truncate_display(call.summary.trim(), width.saturating_sub(14)), p));
+        }
+        if let Some(started) = call.started_at {
+            lines.push(kv("开始时间", format_timestamp_secs(started), p));
+        }
+        if let Some(finished) = call.finished_at {
+            lines.push(kv("结束时间", format_timestamp_secs(finished), p));
+        }
+        if let (Some(s), Some(f)) = (call.started_at, call.finished_at)
+            && f >= s
+        {
+            lines.push(kv("耗时", format_duration_ms((f - s).max(0) as u64), p));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "▸ 所属用户需求",
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        if let Some(user) = item.user {
+            let demand = user.content.trim();
+            for line in wrapped_line(
+                demand,
+                width,
+                "  ",
+                "  ",
+                Style::default().fg(p.text).bg(p.panel),
+                Style::default().fg(p.purple).bg(p.panel),
+            ) {
+                lines.push(line);
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  （未关联到用户需求）",
+                Style::default().fg(p.muted).bg(p.panel),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "▸ 调用参数",
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        let args = call.args.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("（无参数）");
+        for line in wrapped_line(
+            args,
+            width,
+            "  ",
+            "  ",
+            Style::default().fg(p.text).bg(p.panel),
+            Style::default().fg(p.muted).bg(p.panel),
+        ) {
+            lines.push(line);
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if call.is_error { "▸ 错误 / 输出" } else { "▸ 执行结果 / 输出" },
+            Style::default()
+                .fg(if call.is_error { p.red } else { p.green })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let output = call.output.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("（无输出）");
+        for line in wrapped_line(
+            output,
+            width,
+            "  ",
+            "  ",
+            Style::default().fg(if call.is_error { p.red } else { p.text }).bg(p.panel),
+            Style::default().fg(p.muted).bg(p.panel),
+        ) {
+            lines.push(line);
+        }
+        scroll_hint = true;
+    }
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let max_scroll = lines.len().saturating_sub(content_h);
+    let scroll = app.detail_scroll.min(max_scroll);
+    app.detail_scroll = scroll;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let window: Vec<Line<'static>> = lines.into_iter().skip(scroll).take(content_h).collect();
+    render_window(frame, content_rect, window, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = if scroll_hint {
+        footer_keys(&[("↑↓", "滚动"), ("PgUp/PgDn", "翻页"), ("Home/End", "顶/底"), ("Esc", "关闭")], p)
+    } else {
+        footer_keys(&[("Esc", "关闭")], p)
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
 }

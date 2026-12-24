@@ -192,5 +192,7 @@ impl App {
     pub(crate) fn save_workspace_state(&self) {
         let state = self.workspace_state_snapshot();
         let _ = save_workspace_state(&self.paths.workspace_file(), &state);
+        // 每次保存会话/项目/状态时同步更新项目对话明细文件夹。
+        let _ = self.write_conversation_detail();
     }
 }

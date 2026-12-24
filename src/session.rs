@@ -214,6 +214,8 @@ impl SessionStore {
         let dir = Self::project_sessions_dir(&root);
         fs::create_dir_all(&dir)
             .with_context(|| format!("创建项目目录失败：{}（请检查项目地址是否可写）", dir.display()))?;
+        // 为项目创建保存每个对话详细内容的文件夹。
+        let _ = fs::create_dir_all(root.join(".mt").join("conversations"));
         self.remember_project(&root);
         Ok(())
     }

@@ -30,6 +30,7 @@ impl App {
                 OverlayKind::Rounds => self.handle_rounds_key(key),
                 OverlayKind::InputHistory => self.handle_input_history_key(key),
                 OverlayKind::Commands => self.handle_commands_key(key),
+                OverlayKind::ThinkingDetail | OverlayKind::ToolDetail => self.handle_detail_key(key),
             }
             return;
         }
@@ -140,6 +141,11 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         const PANE_SCROLL_STEP: usize = 3;
+        // 可配置的窗格聚焦快捷键（默认 Alt+1 执行结果 / Alt+2 思考 / Alt+3 工具 / Alt+4 系统命令行）
+        if let Some(focus) = self.configured_pane_shortcut(&key) {
+            self.focus_pane(focus);
+            return;
+        }
         // Shift+←/→：切换焦点；Shift+↑：历史输入内容列表；Shift+↓：所有命令列表
         if shift && !ctrl && !alt {
             match key.code {
@@ -197,25 +203,67 @@ impl App {
                 _ => {}
             }
         }
-        // ↑/↓：焦点在三个窗格时滚动对应窗格；焦点在输入框时保持原有输入历史/光标功能不变
-        if !ctrl
-            && !alt
-            && !shift
-            && matches!(
-                self.pane_focus,
-                PaneFocus::Results | PaneFocus::Thinking | PaneFocus::Tools | PaneFocus::Terminal
-            )
-        {
-            match key.code {
-                KeyCode::Up => {
-                    self.scroll_focused_pane(true, PANE_SCROLL_STEP);
-                    return;
-                }
-                KeyCode::Down => {
-                    self.scroll_focused_pane(false, PANE_SCROLL_STEP);
-                    return;
-                }
-                _ => {}
+        // 窗格按键：思考/工具窗口 ↑↓ 移动选择光标、Enter 查看详情；结果/系统命令行 ↑↓ 滚动。
+        if !ctrl && !alt && !shift {
+            match self.pane_focus {
+                PaneFocus::Thinking => match key.code {
+                    KeyCode::Up => {
+                        self.move_thinking_selection(-1);
+                        return;
+                    }
+                    KeyCode::Down => {
+                        self.move_thinking_selection(1);
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.open_thinking_detail();
+                        return;
+                    }
+                    KeyCode::PageUp => {
+                        self.scroll_focused_pane(true, 10);
+                        return;
+                    }
+                    KeyCode::PageDown => {
+                        self.scroll_focused_pane(false, 10);
+                        return;
+                    }
+                    _ => {}
+                },
+                PaneFocus::Tools => match key.code {
+                    KeyCode::Up => {
+                        self.move_tool_selection(-1);
+                        return;
+                    }
+                    KeyCode::Down => {
+                        self.move_tool_selection(1);
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.open_tool_detail();
+                        return;
+                    }
+                    KeyCode::PageUp => {
+                        self.scroll_focused_pane(true, 10);
+                        return;
+                    }
+                    KeyCode::PageDown => {
+                        self.scroll_focused_pane(false, 10);
+                        return;
+                    }
+                    _ => {}
+                },
+                PaneFocus::Results | PaneFocus::Terminal => match key.code {
+                    KeyCode::Up => {
+                        self.scroll_focused_pane(true, PANE_SCROLL_STEP);
+                        return;
+                    }
+                    KeyCode::Down => {
+                        self.scroll_focused_pane(false, PANE_SCROLL_STEP);
+                        return;
+                    }
+                    _ => {}
+                },
+                PaneFocus::Input => {}
             }
         }
         // 中文/日文/韩文等 IME 提交的非 ASCII 字符：无论终端是否附加 Ctrl/Alt 修饰都直接作为文本插入，
@@ -751,7 +799,8 @@ impl App {
     }
 
     pub(crate) fn cycle_pane_focus(&mut self, forward: bool) {
-        self.pane_focus = if forward { self.pane_focus.next() } else { self.pane_focus.prev() };
+        let next = if forward { self.pane_focus.next() } else { self.pane_focus.prev() };
+        self.focus_pane(next);
     }
 
     pub(crate) fn scroll_focused_pane(&mut self, up: bool, step: usize) {

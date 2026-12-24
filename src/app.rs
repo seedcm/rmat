@@ -4,6 +4,7 @@
 
 mod agent;
 mod context;
+mod conversation;
 mod events;
 mod keys;
 mod models;
@@ -12,6 +13,7 @@ pub(crate) mod perm;
 mod project;
 mod queue;
 mod restore;
+mod selection;
 mod session_ops;
 mod terminal;
 mod thinking;
@@ -241,6 +243,8 @@ pub enum OverlayKind {
     Rounds,
     InputHistory,
     Commands,
+    ThinkingDetail,
+    ToolDetail,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -493,6 +497,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/parallel <任务>|status|clear|stop",
         desc: "多模型并行：同时向所有已连接模型发任务，实时显示状态与 token",
     },
+    CommandSpec {
+        name: "detail",
+        usage: "/detail",
+        desc: "把当前对话详细内容写入项目 .mt/conversations 并显示路径",
+    },
     CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
     CommandSpec {
@@ -515,6 +524,7 @@ pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
         "compress" => "compact",
         "ctx" => "context",
         "multi" | "broadcast" | "parallel-run" => "parallel",
+        "details" | "conversations" => "detail",
         other => other,
     };
     COMMANDS.iter().find(|c| c.name == canonical)
@@ -990,6 +1000,15 @@ pub struct App {
     pub model_runs: Vec<ModelRun>,
     pub model_run_seq: u64,
     pub model_run_tasks: HashMap<u64, JoinHandle<()>>,
+
+    // 思考/工具窗格选择光标与详情弹层
+    pub thinking_selected: usize,
+    pub tool_selected: usize,
+    pub think_scroll_to_selection: bool,
+    pub tool_scroll_to_selection: bool,
+    pub detail_scroll: usize,
+    pub thinking_detail_index: Option<usize>,
+    pub tool_detail_index: Option<usize>,
 }
 
 impl App {
@@ -1179,6 +1198,13 @@ impl App {
             model_runs: Vec::new(),
             model_run_seq: 0,
             model_run_tasks: HashMap::new(),
+            thinking_selected: 0,
+            tool_selected: 0,
+            think_scroll_to_selection: false,
+            tool_scroll_to_selection: false,
+            detail_scroll: 0,
+            thinking_detail_index: None,
+            tool_detail_index: None,
         }
     }
 
@@ -1210,6 +1236,7 @@ impl App {
         } else if self.backend == BackendKind::Dsh {
             self.open_login();
         }
+        let _ = self.write_conversation_detail();
     }
 
     pub fn shutdown(&mut self) {
@@ -3464,6 +3491,7 @@ impl App {
             "context" | "ctx" => self.execute_context_command(),
             "compact" | "compress" => self.compact_context(),
             "parallel" | "multi" | "broadcast" | "parallel-run" => self.execute_parallel_command(args),
+            "detail" | "details" | "conversations" => self.execute_detail_command(),
             "queue" => self.open_queue_overlay(),
             "rename" => {
                 let arg = args.trim();
@@ -4347,6 +4375,25 @@ mod tests {
         app.think_scroll = 0;
         app.tool_scroll = 0;
         app.tool_scroll_max = 10;
+        // 构造 2 个思考项与 2 个工具调用项用于选择/详情测试
+        app.local_session.messages.push(Message::user("测试需求"));
+        for (i, label) in ["思考一", "思考二"].iter().enumerate() {
+            let mut msg = Message::assistant(format!("执行结果 {i}"));
+            msg.reasoning = Some((*label).to_string());
+            msg.model = Some("demo".into());
+            msg.tool_calls.push(ToolCallInfo {
+                name: format!("tool_{i}"),
+                summary: format!("summary_{i}"),
+                is_error: false,
+                call_id: Some(format!("call_{i}")),
+                status: Some(ToolCallStatus::Completed),
+                args: Some(format!("arg={i}")),
+                output: Some(format!("output_{i}")),
+                started_at: Some(1000),
+                finished_at: Some(1200),
+            });
+            app.local_session.messages.push(msg);
+        }
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
         // Shift+→ / Shift+← 在 输入→结果→思考→工具→终端→输入 间循环
@@ -4359,20 +4406,36 @@ mod tests {
 
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Thinking);
+        // 思考窗口：↑↓ 移动选择光标（不滚动）Enter 打开详情
+        app.thinking_selected = 0;
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.think_scroll, 3);
+        assert_eq!(app.thinking_selected, 0);
         app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.thinking_selected, 1);
         assert_eq!(app.think_scroll, 0);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.thinking_selected, 0);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::ThinkingDetail));
+        assert_eq!(app.thinking_detail_index, Some(0));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
 
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Tools);
+        app.tool_selected = 0;
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.tool_scroll, 3);
+        assert_eq!(app.tool_selected, 0);
         app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.tool_selected, 1);
         assert_eq!(app.tool_scroll, 0);
-        app.tool_scroll = 9;
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.tool_scroll, 10);
+        assert_eq!(app.tool_selected, 0);
+        app.handle_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::ToolDetail));
+        assert_eq!(app.tool_detail_index, Some(0));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
 
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Terminal);
