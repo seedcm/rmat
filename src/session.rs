@@ -213,6 +213,19 @@ impl SessionStore {
         }
     }
 
+    /// 取消项目登记（删除项目本地历史后不再纳入项目列表/候选扫描）。
+    pub fn unregister_project(&self, project_path: &str) {
+        let Some(real) = resolve_project_path(project_path) else { return };
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let target = canon(&real);
+        let projects: Vec<PathBuf> =
+            self.known_projects().into_iter().filter(|p| canon(p) != target).collect();
+        let list: Vec<String> = projects.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        if let Ok(text) = serde_json::to_string_pretty(&list) {
+            let _ = write_private_atomic(&self.registry_file, text.as_bytes(), 0o600);
+        }
+    }
+
     /// 严格按用户设置的项目地址创建项目目录及其 .rmat/sessions。
     pub fn ensure_project(&self, project_path: &str) -> Result<()> {
         let real = real_project_path(project_path, true).map_err(|e| anyhow::anyhow!(e))?;

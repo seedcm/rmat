@@ -8,7 +8,9 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::span_width;
-use crate::app::{App, BackendAction, COMMANDS, ConfirmMode, DshConnStatus, LoginField, PickerEntry};
+use crate::app::{
+    App, BackendAction, COMMANDS, ConfirmMode, DshConnStatus, HistoryDeleteTarget, LoginField, PickerEntry,
+};
 use crate::config::{
     BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
     now_millis, parse_login_target,
@@ -274,7 +276,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "后端与模型提供方选择（Strata / DSH / 自定义；A 输入 DeepSeek API Key、W 网页登录 DeepSeek 账号）",
         p,
     );
-    help_pair(&mut lines, "F3", "历史聊天记录：左侧列表 + 右侧内容预览，Enter 打开", p);
+    help_pair(
+        &mut lines,
+        "F3",
+        "历史聊天记录：左侧列表 + 右侧内容预览，Enter 打开；x 删除选中会话本地所有历史与文件（弹出确认，Enter 确认 / Esc 取消），X 删除筛选/选中项目本地所有历史与文件",
+        p,
+    );
     help_pair(&mut lines, "F4", "Strata 本地控制台（S 启动 / X 停止 / R 重启 / V 校验 / P 刷新）", p);
     help_pair(&mut lines, "F5", "模型选择器；在线 DSH 模型可用 ←→ / Tab 切换思考档位", p);
     help_pair(&mut lines, "F6", "在线 DSH 连接面板（未登录时打开登录表单）", p);
@@ -513,8 +520,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "项目地址与项目会话", p);
     for text in [
         "• /project [项目路径]：不带参数打开项目选择器；带路径设置当前会话项目地址（展开 ~/相对路径、折叠 ./..、解析软链接，立即创建并保存/显示系统真实绝对路径），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中；本地模型工具、系统命令行与会话存储都使用同一真实路径。",
-        "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，显示会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；R 刷新；Esc 关闭。",
-        "• 历史记录（F3）：每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除筛选显示全部会话与新建入口。",
+        "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，显示会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；x 删除选中项目对应的本地所有历史记录和文件（弹出确认面板，Enter 确认 / Esc 取消，删除项目 .rmat/ 整个目录、全局缓存/工作区引用/项目登记，保留项目源码与 .rmat 之外文件；正在生成时禁止删除）；R 刷新；Esc 关闭。",
+        "• 历史记录（F3）：每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除筛选显示全部会话与新建入口。选中具体会话按 x 弹出删除确认面板，Enter 后删除该对话对应的本地所有历史记录和文件（项目 .rmat/sessions/<id>.json 或全局 sessions、对话明细目录、DSH 本地缓存、工作区/模型引用；若为当前会话则重置；DSH 远端服务器历史不删除但本地历史列表隐藏）；选中「新建会话」入口不可删除；按 X 删除当前筛选项目或选中会话关联项目的本地所有历史文件；正在生成的会话/项目会阻止删除。",
         "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.rmat/sessions 与 <项目>/.rmat/exports）；切换项目会把会话文件迁移到新项目目录。",
         "• 在线 DSH：新会话项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话工作目录固定，切换项目地址会保留旧项目缓存并重置活动会话，下一次发送在新项目创建 DSH 会话；连接后远端 cwd 会自动同步到项目列表。",
     ] {
@@ -948,6 +955,107 @@ pub(super) fn draw_account_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
     frame.render_widget(
         Paragraph::new(Span::styled(footer, Style::default().fg(p.muted).bg(p.panel))),
+        footer_rect,
+    );
+}
+
+// ───────────────────────────── 删除本地历史确认 ─────────────────────────────
+
+pub(super) fn draw_history_delete(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let Some(state) = app.history_delete.as_ref() else {
+        return;
+    };
+    let modal = draw_modal(frame, p, 108, 26, "删除历史记录 · Enter 确认 / Esc 取消", p.red);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let warning_style = Style::default().fg(p.red).bg(p.panel).add_modifier(Modifier::BOLD);
+    let text_style = Style::default().fg(p.text).bg(p.panel);
+    let muted = Style::default().fg(p.muted).bg(p.panel);
+    macro_rules! pushw {
+        ($text:expr, $style:expr) => {{
+            let text: String = $text;
+            for line in wrap_line(&text, width.saturating_sub(2).max(8)) {
+                lines.push(Line::from(Span::styled(format!("  {line}"), $style)));
+            }
+        }};
+    }
+    let blank = |lines: &mut Vec<Line<'static>>| lines.push(Line::from(""));
+    match &state.target {
+        HistoryDeleteTarget::Conversation { id, title, backend, project_path, remote_only } => {
+            pushw!("确认删除选中的本地历史会话？".to_string(), warning_style);
+            blank(&mut lines);
+            pushw!(format!("目标会话：{title}"), text_style);
+            pushw!(format!("会话 ID：{id}"), muted);
+            pushw!(format!("后端：{}", app.backend_name_for_key(backend)), muted);
+            pushw!(
+                format!(
+                    "项目：{}",
+                    if project_path.trim().is_empty() {
+                        "（未设置项目，保存在全局数据目录）"
+                    } else {
+                        project_path
+                    }
+                ),
+                muted
+            );
+            blank(&mut lines);
+            pushw!("将删除该对话对应的本地所有历史记录和文件：".to_string(), warning_style);
+            pushw!(
+                "• 会话文件（<项目>/.rmat/sessions/<id>.json 或全局 sessions/<id>.json）".to_string(),
+                text_style
+            );
+            pushw!(
+                "• 对话明细文件夹（.rmat/conversations/<id>/ 或全局 conversations/<id>/）".to_string(),
+                text_style
+            );
+            pushw!(
+                "• 该会话的本机 DSH 缓存、工作区/模型引用；若为当前会话将重置当前会话".to_string(),
+                text_style
+            );
+            if *remote_only || matches!(backend, BackendKind::Dsh) {
+                pushw!(
+                    "• DSH 远端服务器上的会话不会被删除；本地删除后会在历史列表中隐藏该远端会话".to_string(),
+                    muted
+                );
+            }
+            blank(&mut lines);
+            pushw!("此操作不可恢复。按 Enter 确认删除，按 Esc 取消。".to_string(), warning_style);
+        }
+        HistoryDeleteTarget::Project { path, count } => {
+            pushw!("确认删除选中项目对应的本地所有历史记录和文件？".to_string(), warning_style);
+            blank(&mut lines);
+            pushw!(format!("目标项目：{path}"), text_style);
+            pushw!(format!("关联本地会话：约 {count} 个"), muted);
+            blank(&mut lines);
+            pushw!("将删除该项目对应的本地所有历史记录和文件：".to_string(), warning_style);
+            pushw!("• 项目内 <项目>/.rmat/ 整个目录（sessions 会话、conversations 对话明细、exports 导出等本地文件）".to_string(), text_style);
+            pushw!(
+                "• 全局缓存中属于该项目的会话文件、对话明细目录、工作区/模型引用、DSH 本地缓存/隐藏远端会话"
+                    .to_string(),
+                text_style
+            );
+            pushw!(
+                "• 项目登记记录（projects.json）；若为当前项目将清除当前项目地址并重置当前会话".to_string(),
+                text_style
+            );
+            pushw!(
+                "不会删除项目源码目录或 .rmat 之外的其他文件；DSH 远端服务器历史不会删除。".to_string(),
+                muted
+            );
+            blank(&mut lines);
+            pushw!("此操作不可恢复。按 Enter 确认删除，按 Esc 取消。".to_string(), warning_style);
+        }
+    }
+    let body_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), body_rect);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(footer_keys(&[("Enter", "确认删除所有对应文件"), ("Esc", "取消")], p)),
         footer_rect,
     );
 }
@@ -1392,6 +1500,8 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("Enter", "打开/新建"),
             ("N", "新建"),
             ("P", "项目"),
+            ("x", "删除会话"),
+            ("X", "删除项目"),
             ("R", "刷新"),
             ("Esc", "关闭"),
         ],
@@ -3398,6 +3508,7 @@ pub(super) fn draw_projects(frame: &mut Frame, app: &mut App, p: &Palette) {
                 ("Enter", "查看会话"),
                 ("E", "编辑项目"),
                 ("S", "设为当前"),
+                ("x", "删除项目"),
                 ("R", "刷新"),
                 ("Esc", "关闭"),
             ],

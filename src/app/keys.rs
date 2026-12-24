@@ -68,6 +68,7 @@ impl App {
                 OverlayKind::Permissions => self.handle_permissions_key(key),
                 OverlayKind::Queue => self.handle_queue_key(key),
                 OverlayKind::Confirm => self.handle_confirm_key(key),
+                OverlayKind::HistoryDelete => self.handle_history_delete_key(key),
                 OverlayKind::Quit => self.handle_quit_key(key),
                 OverlayKind::Rename => self.handle_rename_key(key),
                 OverlayKind::Save => self.handle_save_key(key),
@@ -192,6 +193,9 @@ impl App {
             self.deepseek_key_submitting = false;
             self.deepseek_key_error = None;
             self.deepseek_key_field.clear();
+        }
+        if matches!(self.overlay, Some(OverlayKind::HistoryDelete)) {
+            self.history_delete = None;
         }
         if matches!(self.overlay, Some(OverlayKind::AttachPath)) {
             self.attach_path_kind = None;
@@ -891,6 +895,8 @@ impl App {
             }
             KeyCode::Char('n') | KeyCode::Char('N') => self.new_session(),
             KeyCode::Char('p') | KeyCode::Char('P') => self.open_project_overlay(),
+            KeyCode::Char('x') => self.request_delete_selected_history(),
+            KeyCode::Char('X') => self.request_delete_project_from_history(),
             _ => {}
         }
     }
@@ -929,6 +935,7 @@ impl App {
             KeyCode::Enter => self.open_selected_project_sessions(),
             KeyCode::Char('e') | KeyCode::Char('E') => self.open_project_edit(),
             KeyCode::Char('s') | KeyCode::Char('S') => self.apply_selected_project_as_current(),
+            KeyCode::Char('x') | KeyCode::Char('X') => self.request_delete_project_selected(),
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.refresh_local_sessions();
                 if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {

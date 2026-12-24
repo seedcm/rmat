@@ -34,6 +34,28 @@ fn escape_md_fence(text: &str) -> String {
     text.replace("```", "` ` `")
 }
 
+/// 计算某会话的本地对话明细目录（<项目>/.rmat/conversations/<id> 或数据目录 conversations/<id>）。
+pub(crate) fn conversation_detail_path(
+    paths: &Paths,
+    session_id: &str,
+    project_path: &str,
+) -> Option<PathBuf> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
+    let base = if project_path.trim().is_empty() {
+        paths.data_dir.join("conversations")
+    } else {
+        resolve_project_path(project_path)
+            .map(|root| {
+                crate::session::migrate_legacy_project_dir(&root);
+                root.join(".rmat").join("conversations")
+            })
+            .unwrap_or_else(|| paths.data_dir.join("conversations"))
+    };
+    Some(base.join(safe_component(session_id, 72, "session")))
+}
+
 impl App {
     pub fn conversation_detail_dir(&self) -> Option<PathBuf> {
         let (session_id, project_path) = match &self.backend {
@@ -46,20 +68,7 @@ impl App {
                 (self.local_session.id.clone(), self.local_session.project_path.trim().to_string())
             }
         };
-        if session_id.trim().is_empty() {
-            return None;
-        }
-        let base = if project_path.is_empty() {
-            self.paths.data_dir.join("conversations")
-        } else {
-            resolve_project_path(&project_path)
-                .map(|root| {
-                    crate::session::migrate_legacy_project_dir(&root);
-                    root.join(".rmat").join("conversations")
-                })
-                .unwrap_or_else(|| self.paths.data_dir.join("conversations"))
-        };
-        Some(base.join(safe_component(&session_id, 72, "session")))
+        conversation_detail_path(&self.paths, &session_id, &project_path)
     }
 
     pub(crate) fn execute_detail_command(&mut self) {

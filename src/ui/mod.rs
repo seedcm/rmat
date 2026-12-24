@@ -78,6 +78,7 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::Permissions) => overlays::draw_permissions(frame, app, p),
         Some(OverlayKind::Queue) => overlays::draw_queue(frame, app, p),
         Some(OverlayKind::Confirm) => overlays::draw_confirm(frame, app, p),
+        Some(OverlayKind::HistoryDelete) => overlays::draw_history_delete(frame, app, p),
         Some(OverlayKind::Quit) => overlays::draw_quit(frame, app, p),
         Some(OverlayKind::Rename) => overlays::draw_rename(frame, app, p),
         Some(OverlayKind::Save) => overlays::draw_save(frame, app, p),

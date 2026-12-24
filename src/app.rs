@@ -19,6 +19,7 @@ mod session_ops;
 pub use self::multi_model::{ConnectedModel, ModelRuntime, ModelWorkspace};
 mod progress;
 pub use self::progress::ProgressInfo;
+mod history_delete;
 mod quick_config;
 mod terminal;
 pub use self::terminal::TerminalPane;
@@ -222,6 +223,7 @@ pub enum OverlayKind {
     Permissions,
     Queue,
     Confirm,
+    HistoryDelete,
     Quit,
     Rename,
     Save,
@@ -611,6 +613,19 @@ pub struct ProjectEntry {
     pub current: bool,
 }
 
+/// F3/项目选择器的本地历史删除目标。
+#[derive(Debug, Clone)]
+pub enum HistoryDeleteTarget {
+    Conversation { id: String, title: String, backend: BackendKind, project_path: String, remote_only: bool },
+    Project { path: String, count: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryDeleteState {
+    pub target: HistoryDeleteTarget,
+    pub return_to: OverlayKind,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendAction {
     Switch,
@@ -962,6 +977,9 @@ pub struct App {
 
     // 历史聊天记录弹层
     pub history_entries: Vec<HistoryEntry>,
+    pub history_delete: Option<HistoryDeleteState>,
+    /// 已从本地隐藏的 DSH 远端会话 ID（本地删除不影响远端历史）。
+    pub deleted_remote_sessions: HashSet<String>,
     pub history_selected: usize,
     pub history_scroll: usize,
     pub history_preview_scroll: usize,
@@ -1148,6 +1166,7 @@ impl App {
         let theme = ThemeKind::parse(&config.ui.theme);
 
         let account_res = load_account(&paths.credentials_file());
+        let deleted_remote_sessions = history_delete::load_deleted_remote_sessions(&paths);
         let mut toast = None;
         let dsh_account = match account_res {
             Ok(a) => a,
@@ -1295,6 +1314,8 @@ impl App {
             picker_selected: 0,
             picker_scroll: 0,
             history_entries: Vec::new(),
+            history_delete: None,
+            deleted_remote_sessions,
             history_selected: 0,
             history_scroll: 0,
             history_preview_scroll: 0,
@@ -3310,6 +3331,9 @@ impl App {
         let connected = self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected);
         if connected {
             for remote in self.dsh_sessions.clone() {
+                if self.deleted_remote_sessions.contains(&remote.id) {
+                    continue;
+                }
                 if let Some(existing) = entries
                     .iter_mut()
                     .find(|e| !e.is_new && e.backend == BackendKind::Dsh && e.key == remote.id)
