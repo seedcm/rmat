@@ -47,6 +47,8 @@ impl App {
             match overlay {
                 OverlayKind::Help => self.handle_help_key(key),
                 OverlayKind::Login => self.handle_login_key(key),
+                OverlayKind::DeepSeekKey => self.handle_deepseek_key_key(key),
+                OverlayKind::AccountAuth => self.handle_account_auth_key(key),
                 OverlayKind::Strata => self.handle_strata_overlay_key(key),
                 OverlayKind::Sessions => self.handle_history_key(key),
                 OverlayKind::Models => self.handle_models_key(key),
@@ -168,6 +170,20 @@ impl App {
     }
 
     fn close_overlay_by_toggle(&mut self) {
+        if matches!(self.overlay, Some(OverlayKind::AccountAuth)) {
+            if let Some(task) = self.account_auth_task.take() {
+                task.abort();
+            }
+            self.account_auth_seq = self.account_auth_seq.saturating_add(1);
+            self.account_auth_url.clear();
+            self.account_auth_status.clear();
+            self.account_auth_error = None;
+        }
+        if matches!(self.overlay, Some(OverlayKind::DeepSeekKey)) {
+            self.deepseek_key_submitting = false;
+            self.deepseek_key_error = None;
+            self.deepseek_key_field.clear();
+        }
         if matches!(self.overlay, Some(OverlayKind::AttachPath)) {
             self.attach_path_kind = None;
             self.attach_path_editor.clear();
@@ -183,6 +199,10 @@ impl App {
                 {
                     field.insert_str(text);
                 }
+                return;
+            }
+            Some(OverlayKind::DeepSeekKey) => {
+                self.handle_deepseek_key_paste(text);
                 return;
             }
             Some(OverlayKind::Rename) => {
@@ -1397,8 +1417,26 @@ impl App {
             }
             KeyCode::Enter => {
                 let Some(entry) = self.backend_entries.get(self.backend_selected).cloned() else { return };
+                match entry.action {
+                    BackendAction::DeepSeekApiKey => {
+                        self.overlay = None;
+                        self.open_deepseek_key_setup();
+                    }
+                    BackendAction::DeepSeekAccount => {
+                        self.start_account_web_login();
+                    }
+                    BackendAction::Switch => {
+                        self.overlay = None;
+                        let _ = self.switch_backend_internal(entry.kind);
+                    }
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
                 self.overlay = None;
-                let _ = self.switch_backend_internal(entry.kind);
+                self.open_deepseek_key_setup();
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                self.start_account_web_login();
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.spawn_strata_probe();

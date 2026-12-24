@@ -19,6 +19,7 @@ mod session_ops;
 pub use self::multi_model::{ConnectedModel, ModelRuntime, ModelWorkspace};
 mod progress;
 pub use self::progress::ProgressInfo;
+mod quick_config;
 mod terminal;
 pub use self::terminal::TerminalPane;
 mod voice;
@@ -209,6 +210,8 @@ pub struct LocalToolTurn {
 pub enum OverlayKind {
     Help,
     Login,
+    DeepSeekKey,
+    AccountAuth,
     Strata,
     Sessions,
     Models,
@@ -605,9 +608,17 @@ pub struct ProjectEntry {
     pub current: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendAction {
+    Switch,
+    DeepSeekApiKey,
+    DeepSeekAccount,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendEntry {
     pub kind: BackendKind,
+    pub action: BackendAction,
     pub title: String,
     pub detail: String,
     pub current: bool,
@@ -733,6 +744,15 @@ pub enum AppEvent {
     VoiceDone {
         seq: u64,
         result: Result<String, String>,
+    },
+    ProviderQuickChecked(Box<ProviderState>),
+    DshAccountAuthStarted {
+        seq: u64,
+        authorize_url: String,
+    },
+    DshAccountAuthFinished {
+        seq: u64,
+        result: Result<DshAccount, String>,
     },
     DshConnected {
         seq: u64,
@@ -918,6 +938,16 @@ pub struct App {
     pub login_form: LoginForm,
     pub dsh_account_info: DshAccountInfo,
     pub dsh_account_loading: bool,
+    // F2 快速配置：DeepSeek API Key / DeepSeek 账号网页登录
+    pub deepseek_key_field: LoginField,
+    pub deepseek_key_error: Option<String>,
+    pub deepseek_key_submitting: bool,
+    pub account_auth_url: String,
+    pub account_auth_status: String,
+    pub account_auth_error: Option<String>,
+    pub account_auth_task: Option<JoinHandle<()>>,
+    pub account_auth_seq: u64,
+    pub dsh_switch_after_connect: bool,
 
     // 模型选择弹层
     pub picker_entries: Vec<PickerEntry>,
@@ -1194,6 +1224,20 @@ impl App {
             login_form,
             dsh_account_info: DshAccountInfo::default(),
             dsh_account_loading: false,
+            deepseek_key_field: LoginField::new(
+                "DeepSeek API Key",
+                String::new(),
+                true,
+                "sk-...（platform.deepseek.com 创建；保存时 AES-256-GCM 加密）",
+            ),
+            deepseek_key_error: None,
+            deepseek_key_submitting: false,
+            account_auth_url: String::new(),
+            account_auth_status: String::new(),
+            account_auth_error: None,
+            account_auth_task: None,
+            account_auth_seq: 0,
+            dsh_switch_after_connect: false,
             picker_entries: Vec::new(),
             picker_selected: 0,
             picker_scroll: 0,
@@ -1981,6 +2025,22 @@ impl App {
 
     pub(crate) fn rebuild_backend_entries(&mut self) {
         let mut entries = Vec::new();
+        entries.push(BackendEntry {
+            kind: BackendKind::Strata,
+            action: BackendAction::DeepSeekApiKey,
+            title: "＋ DeepSeek API Key 快速连接".to_string(),
+            detail: "只需输入 API Key · 自动创建 DeepSeek 官方提供方并连接（AES-256-GCM 加密保存）"
+                .to_string(),
+            current: false,
+        });
+        entries.push(BackendEntry {
+            kind: BackendKind::Dsh,
+            action: BackendAction::DeepSeekAccount,
+            title: "＋ DeepSeek 账号网页登录".to_string(),
+            detail: "浏览器打开 DeepSeek 平台登录页（用户名/密码/验证码）· 登录后自动连接（复用本机 DSH）"
+                .to_string(),
+            current: false,
+        });
         let strata_status = if self.strata_status.reachable {
             format!("运行中 · {}", truncate_display(&self.effective_local_model(), 28))
         } else {
@@ -1992,6 +2052,7 @@ impl App {
         };
         entries.push(BackendEntry {
             kind: BackendKind::Strata,
+            action: BackendAction::Switch,
             title: "本地 Strata".to_string(),
             detail: format!("内置本地推理 · {strata_status} · 地址 {}", self.strata.effective_base_url),
             current: self.backend == BackendKind::Strata,
@@ -2009,6 +2070,7 @@ impl App {
         };
         entries.push(BackendEntry {
             kind: BackendKind::Dsh,
+            action: BackendAction::Switch,
             title: "在线 DSH".to_string(),
             detail: dsh_detail,
             current: self.backend == BackendKind::Dsh,
@@ -2027,6 +2089,7 @@ impl App {
             }
             entries.push(BackendEntry {
                 kind: key.clone(),
+                action: BackendAction::Switch,
                 title: p.name(),
                 detail: format!("{} · {}", detail, p.config.base_url),
                 current: self.backend == key,

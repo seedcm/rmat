@@ -264,6 +264,33 @@ pub struct DshAccountInfo {
 }
 
 /// DSH 主机允许选择的权限预设（来自 `permissionPresets/catalog`）。
+/// DeepSeek 账号网页登录状态（来自 account/startSignIn 与 account/getState）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DshAccountSignIn {
+    pub signed_in: bool,
+    pub attempt_id: Option<String>,
+    pub phase: Option<String>,
+    pub authorize_url: Option<String>,
+    pub expires_at: Option<i64>,
+    pub error_code: Option<String>,
+}
+
+impl DshAccountSignIn {
+    pub fn parse(value: &Value) -> Self {
+        Self {
+            signed_in: value.get("status").and_then(Value::as_str) == Some("credential-stored"),
+            attempt_id: value.pointer("/attempt/id").and_then(Value::as_str).map(ToString::to_string),
+            phase: value.pointer("/attempt/phase").and_then(Value::as_str).map(ToString::to_string),
+            authorize_url: value
+                .pointer("/attempt/authorizeUrl")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            expires_at: value.pointer("/attempt/expiresAt").and_then(Value::as_i64),
+            error_code: value.pointer("/attempt/errorCode").and_then(Value::as_str).map(ToString::to_string),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DshPermissionOption {
     pub value: String,
@@ -1031,6 +1058,34 @@ impl DshClient {
     }
 
     /// 读取 DSH 主机账号资料（未登录或凭据不可用时返回 None）。
+    /// 启动 DeepSeek 账号浏览器登录（DSH Web 提供 /oauth/callback 回调）；返回初始状态/授权链接。
+    pub async fn start_account_sign_in(&self) -> Result<DshAccountSignIn, DshError> {
+        let value = self
+            .rpc(
+                "account/startSignIn",
+                json!({
+                    "client": account_client_metadata(),
+                    "callbackOrigin": self.base_url,
+                    "loginSource": "web",
+                }),
+            )
+            .await?;
+        Ok(DshAccountSignIn::parse(&value))
+    }
+
+    /// 查询 DeepSeek 账号网页登录尝试状态。
+    pub async fn account_sign_in_state(&self) -> Result<DshAccountSignIn, DshError> {
+        let value = self.account_state().await?;
+        Ok(DshAccountSignIn::parse(&value))
+    }
+
+    /// 取消指定的账号登录尝试（尽力而为）。
+    pub async fn cancel_account_sign_in(&self, attempt_id: &str) -> Result<(), DshError> {
+        self.rpc("account/cancelSignIn", json!({ "attemptId": attempt_id })).await?;
+        Ok(())
+    }
+
+    /// 读取 DSH 主机账号资料（未登录或凭据不可用时返回 None）。
     pub async fn account_profile(&self) -> Result<Option<Value>, DshError> {
         let value = self.rpc("account/getProfile", json!({ "client": account_client_metadata() })).await?;
         if value.is_null() { Ok(None) } else { Ok(Some(value)) }
@@ -1193,6 +1248,33 @@ impl DshClient {
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[test]
+    fn parses_account_sign_in_attempt() {
+        let value = json!({
+            "status": "signed-out",
+            "links": {"usageUrl": "https://platform.deepseek.com/usage", "topUpUrl": "https://platform.deepseek.com/top_up"},
+            "attempt": {
+                "id": "attempt-1",
+                "phase": "waiting-browser",
+                "authorizeUrl": "https://platform.deepseek.com/dsh/authorize?authorize_id=x",
+                "expiresAt": 123456,
+                "errorCode": "expired"
+            }
+        });
+        let parsed = DshAccountSignIn::parse(&value);
+        assert_eq!(parsed.attempt_id.as_deref(), Some("attempt-1"));
+        assert_eq!(parsed.phase.as_deref(), Some("waiting-browser"));
+        assert_eq!(parsed.expires_at, Some(123456));
+        assert_eq!(parsed.error_code.as_deref(), Some("expired"));
+        assert!(!parsed.signed_in);
+        assert!(
+            parsed
+                .authorize_url
+                .as_deref()
+                .is_some_and(|u| u.contains("platform.deepseek.com/dsh/authorize"))
+        );
+    }
 
     #[test]
     fn dsh_auth_cookie_must_be_dsh_auth_prefixed() {

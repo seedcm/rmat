@@ -32,6 +32,16 @@ RMAT ──HTTPS/HTTP──► 反向代理（可选 Basic Auth）──► dsh 
 - 本机 dsh web 保持后台运行以复用（PID 记录在 `dsh_account.toml` 的 `local_pid`；日志 `<data_dir>/dsh-web.log` 0600，包含临时 Token）；RMAT 启动/重连/再次一键连接会优先验证并复用，失效则自动重启；TUI `/logout` 会停止该进程。
 - RMAT 不读取、复制或解密 `~/.dsh/.credentials.yaml`；DeepSeek 账号/API Key 登录由本机 DSH 自己管理。
 
+## 1.2 DeepSeek 账号网页登录（账号路由 deepseek-account）
+
+RMAT 的 F2 → W（`account/startSignIn`）复用本机 dsh web 完成 DeepSeek 账号浏览器登录（不要求用户把 API Key 填进 RMAT）：
+
+1. `account/startSignIn` args：`{client: AccountClientMetadata, callbackOrigin: "http://127.0.0.1:PORT", loginSource: "web"}`（callbackOrigin 必须为本机 dsh web 的 loopback HTTP 源，dsh web 自身注册 `/oauth/callback`）。
+2. DSH 向 DeepSeek Platform 的 `/auth-api/v0/dsh/auth_init` 申请授权地址（`https://platform.deepseek.com/dsh/authorize?...`）并在 `account/getState` 的 `attempt` 中返回 `id` / `phase` / `authorizeUrl` / `expiresAt`。
+3. 用户在浏览器完成登录（用户名/密码、验证码等）后，平台回调 `/oauth/callback?code=...&state=...`；DSH 用 PKCE code_verifier 调 `auth_exchange` 换取账号 grant，保存到 `~/.dsh/.credentials.yaml` 的 `deepseek-account-platform/default`。
+4. RMAT 轮询 `account/getState`，`attempt.phase == "succeeded"` 或已登录（DSH 已登录时 F2 → W 可直接连接）后刷新 modelCatalog，优先选择 `deepseek-account` 组模型；`R` 重新生成、`O` 重开浏览器、`Esc` 中止任务；超时 600s 自动 `account/cancelSignIn`。
+5. 需要本机已安装 dsh 并能访问 `platform.deepseek.com`；无桌面环境时把弹层中的授权链接复制到浏览器。手动 API Key 方式不依赖本机 DSH。
+
 ## 2. 认证与 Cookie 握手
 
 1. RMAT 发送：

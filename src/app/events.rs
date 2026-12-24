@@ -5,6 +5,13 @@ use super::*;
 impl App {
     pub fn handle_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::ProviderQuickChecked(state) => self.handle_provider_quick_checked(*state),
+            AppEvent::DshAccountAuthStarted { seq, authorize_url } => {
+                self.handle_account_auth_started(seq, authorize_url);
+            }
+            AppEvent::DshAccountAuthFinished { seq, result } => {
+                self.handle_account_auth_finished(seq, result);
+            }
             AppEvent::StrataInit { discovery, status } => {
                 self.strata = discovery;
                 self.apply_strata_status(status);
@@ -162,6 +169,23 @@ impl App {
                     _ => catalog.first_valid_selection(),
                 };
                 self.dsh_selected_model = chosen;
+                if self.dsh_switch_after_connect {
+                    self.dsh_switch_after_connect = false;
+                    self.backend = BackendKind::Dsh;
+                    self.scroll = 0;
+                    self.think_scroll = 0;
+                    if let Some(group) =
+                        catalog.groups.iter().find(|g| g.id.to_ascii_lowercase().contains("deepseek-account"))
+                        && let Some(model) = group.models.first()
+                    {
+                        self.dsh_selected_model = Some(DshModelSelection {
+                            provider: group.id.clone(),
+                            model: model.id.clone(),
+                            reasoning_effort: model.default_effort.clone(),
+                        });
+                    }
+                    self.toast(ToastLevel::Success, "DeepSeek 账号已登录并切换到在线 DSH");
+                }
                 if was_login {
                     self.overlay = None;
                     self.backend = BackendKind::Dsh;

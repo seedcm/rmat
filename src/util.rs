@@ -205,6 +205,41 @@ pub fn format_amount(raw: &str) -> String {
     }
 }
 
+/// 用系统默认浏览器打开 URL（依次尝试 RMAT_BROWSER / BROWSER / xdg-open / gio open / open）。
+pub fn open_url(url: &str) {
+    if std::env::var_os("RMAT_NO_BROWSER").is_some() || url.trim().is_empty() {
+        return;
+    }
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    if let Ok(browser) = std::env::var("RMAT_BROWSER") {
+        let browser = browser.trim().to_string();
+        if !browser.is_empty() {
+            cmds.push(vec![browser]);
+        }
+    }
+    if let Ok(browsers) = std::env::var("BROWSER") {
+        for part in browsers.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            cmds.push(vec![part.to_string()]);
+        }
+    }
+    cmds.push(vec!["xdg-open".to_string()]);
+    cmds.push(vec!["gio".to_string(), "open".to_string()]);
+    cmds.push(vec!["open".to_string()]);
+    for cmd in cmds {
+        let Some(program) = cmd.first() else { continue };
+        let mut command = std::process::Command::new(program);
+        command
+            .args(&cmd[1..])
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if command.spawn().is_ok() {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

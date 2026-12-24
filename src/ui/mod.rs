@@ -56,6 +56,8 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
     match app.overlay {
         Some(OverlayKind::Help) => overlays::draw_help(frame, app, p),
         Some(OverlayKind::Login) => overlays::draw_login(frame, app, p),
+        Some(OverlayKind::DeepSeekKey) => overlays::draw_deepseek_key(frame, app, p),
+        Some(OverlayKind::AccountAuth) => overlays::draw_account_auth(frame, app, p),
         Some(OverlayKind::Strata) => overlays::draw_strata(frame, app, p),
         Some(OverlayKind::Sessions) => overlays::draw_sessions(frame, app, p),
         Some(OverlayKind::Models) => overlays::draw_models(frame, app, p),

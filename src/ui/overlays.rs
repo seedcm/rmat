@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::span_width;
-use crate::app::{App, COMMANDS, ConfirmMode, DshConnStatus, LoginField, PickerEntry};
+use crate::app::{App, BackendAction, COMMANDS, ConfirmMode, DshConnStatus, LoginField, PickerEntry};
 use crate::config::{
     BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
     now_millis, parse_login_target,
@@ -263,7 +263,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "功能键", p);
     help_pair(&mut lines, "F1 或 ?", "打开本帮助", p);
-    help_pair(&mut lines, "F2 或 /mode", "后端与模型提供方选择（Strata / DSH / 自定义在线与本地模型）", p);
+    help_pair(
+        &mut lines,
+        "F2 或 /mode",
+        "后端与模型提供方选择（Strata / DSH / 自定义；A 输入 DeepSeek API Key、W 网页登录 DeepSeek 账号）",
+        p,
+    );
     help_pair(&mut lines, "F3", "历史聊天记录：左侧列表 + 右侧内容预览，Enter 打开", p);
     help_pair(&mut lines, "F4", "Strata 本地控制台（S 启动 / X 停止 / R 重启 / V 校验 / P 刷新）", p);
     help_pair(&mut lines, "F5", "模型选择器；在线 DSH 模型可用 ←→ / Tab 切换思考档位", p);
@@ -308,7 +313,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "在线 DSH 与自定义模型提供方", p);
     for text in [
         "• 在线 DSH 登录：按 Ctrl+L（或 rmat login --local）可自动启动本机 dsh web 并复用 dst/dsh 的 ~/.dsh 登录凭据，无需手动填写地址/Token（需已安装并登录 dsh，可用 dst doctor 检查）；也可手动填写自建 dsh web 启动地址（如 http://127.0.0.1:39123 或自建域名）与启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）。RMAT 以 /connect 换取 dsh-auth-* Cookie 后调用 /api/session/*。platform.deepseek.com / api.deepseek.com 是 DeepSeek 平台/API 而非 DSH，会被拒绝；DeepSeek 官方 API 请用 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。",
-        "• 自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
+        "• F2 快速连接 DeepSeek：① 按 F2 后按 A（或选择「＋ DeepSeek API Key 快速连接」）输入 API Key，自动验证 https://api.deepseek.com/v1、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换连接（无效 Key 不保存；可用 RMAT_DEEPSEEK_BASE_URL 指向代理）；② 按 F2 后按 W（或选择「＋ DeepSeek 账号网页登录」）自动启动本机 dsh web，打开浏览器 DeepSeek 平台登录页（用户名/密码/验证码），登录成功回调后自动刷新模型并切换到在线 DSH/DeepSeek 账号模型；若 DSH 已登录则直接连接。",
+        "• 其他自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
         "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
     ] {
@@ -701,6 +707,242 @@ fn display_prefix_width(field: &LoginField) -> usize {
     } else {
         field.value.chars().take(field.cursor).map(|c| c.width().unwrap_or(0)).sum()
     }
+}
+
+// ───────────────────────────── F2 快速配置：DeepSeek API Key ─────────────────────────────
+
+pub(super) fn draw_deepseek_key(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 90, 17, "DeepSeek API Key 快速连接", p.accent2);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 24 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut y = inner.y;
+    let end_y = inner.y + content_h as u16;
+    let mut cursor_pos: Option<(u16, u16)> = None;
+
+    let intro = "输入 DeepSeek 开放平台 API Key（platform.deepseek.com → API keys）。服务器固定 https://api.deepseek.com/v1；验证通过后自动创建提供方、AES-256-GCM 加密保存并切换连接。";
+    for line in wrap_line(intro, width) {
+        if y >= end_y {
+            break;
+        }
+        frame.render_widget(
+            Paragraph::new(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+    y = y.saturating_add(1);
+
+    let submitting = app.deepseek_key_submitting;
+    let focused = !submitting;
+    if y + 3 <= end_y {
+        let field = &app.deepseek_key_field;
+        let box_rect = Rect::new(inner.x, y, inner.width, 3);
+        let title = if submitting {
+            " DeepSeek API Key · 验证中… ".to_string()
+        } else if focused {
+            " DeepSeek API Key · 编辑中 ".to_string()
+        } else {
+            " DeepSeek API Key ".to_string()
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if focused { p.accent2 } else { p.border }))
+            .style(Style::default().bg(if focused { p.panel_alt } else { p.bg }))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(if focused { p.accent2 } else { p.muted })
+                    .bg(if focused { p.panel_alt } else { p.bg })
+                    .add_modifier(Modifier::BOLD),
+            ));
+        let box_inner = block.inner(box_rect);
+        frame.render_widget(block, box_rect);
+        let text_rect = Rect::new(box_inner.x + 1, box_inner.y, box_inner.width.saturating_sub(2), 1);
+        if field.value.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_display(field.hint, text_rect.width as usize),
+                    Style::default().fg(p.muted).bg(if focused { p.panel_alt } else { p.bg }),
+                )),
+                text_rect,
+            );
+        } else {
+            let display = field.display_value();
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_display(&display, text_rect.width as usize),
+                    Style::default().fg(p.text).bg(if focused { p.panel_alt } else { p.bg }),
+                )),
+                text_rect,
+            );
+        }
+        if focused {
+            let col = display_prefix_width(field);
+            let cx = text_rect.x + (col as u16).min(text_rect.width.saturating_sub(1));
+            cursor_pos = Some((cx, box_inner.y));
+        }
+        y += 3;
+    }
+    y = y.saturating_add(1);
+
+    if submitting {
+        if y < end_y {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!("{} 正在验证 API Key 并读取 DeepSeek 模型列表…", spinner_frame(app.tick)),
+                    Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+                )),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+        y += 1;
+    } else if y < end_y {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "提示：API Key 仅在验证成功后写入 config.toml 并自动加密（不写入日志/会话）；无效 Key 不会保存。",
+                Style::default().fg(p.muted).bg(p.panel),
+            )),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+    if let Some(err) = &app.deepseek_key_error {
+        let style = Style::default().fg(p.red).bg(p.panel);
+        let prefix_style = Style::default().fg(p.red).bg(p.panel).add_modifier(Modifier::BOLD);
+        for line in wrapped_line(err, width, "✖ ", "  ", style, prefix_style).into_iter().take(2) {
+            if y < end_y {
+                frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1));
+            }
+            y += 1;
+        }
+    }
+
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = if submitting {
+        Line::from(Span::styled(
+            "正在验证；Esc 可取消本次验证（不会保存 Key）。",
+            Style::default().fg(p.muted).bg(p.panel),
+        ))
+    } else {
+        footer_keys(&[("Enter", "验证并连接"), ("Ctrl+U", "清空"), ("Esc", "取消")], p)
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+    if let Some((cx, cy)) = cursor_pos {
+        let max_x = inner.x + inner.width.saturating_sub(1);
+        let max_y = inner.y + content_h.saturating_sub(1) as u16;
+        frame.set_cursor_position(Position::new(cx.min(max_x), cy.min(max_y)));
+    }
+}
+
+// ───────────────────────────── DeepSeek 账号网页登录 ─────────────────────────────
+
+pub(super) fn draw_account_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 98, 22, "DeepSeek 账号网页登录", p.purple);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 30 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut y = inner.y;
+    let end_y = inner.y + content_h as u16;
+    let has_url = !app.account_auth_url.is_empty();
+    let status = if app.account_auth_status.is_empty() {
+        "正在准备 DeepSeek 账号登录…".to_string()
+    } else {
+        app.account_auth_status.clone()
+    };
+    let icon = if app.account_auth_error.is_some() {
+        "✖".to_string()
+    } else {
+        spinner_frame(app.tick).to_string()
+    };
+    if y < end_y {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("{icon} "),
+                    Style::default().fg(p.purple).bg(p.panel).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_display(&status, width.saturating_sub(4)),
+                    Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+    y = y.saturating_add(1);
+    let intro = "浏览器会打开 DeepSeek 平台登录页（可用用户名/密码、短信/邮箱验证码）；登录成功后浏览器回调本机 DSH，RMAT 自动刷新模型并切换连接，无需再输入 API Key。";
+    for line in wrap_line(intro, width) {
+        if y >= end_y {
+            break;
+        }
+        frame.render_widget(
+            Paragraph::new(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+    y = y.saturating_add(1);
+    if has_url {
+        if y < end_y {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "登录链接（若浏览器未自动打开，可复制到浏览器访问）：",
+                    Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+                )),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+        y += 1;
+        for line in wrap_line(&app.account_auth_url, width) {
+            if y >= end_y {
+                break;
+            }
+            frame.render_widget(
+                Paragraph::new(Span::styled(line, Style::default().fg(p.text).bg(p.panel))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+        y = y.saturating_add(1);
+    }
+    if let Some(err) = &app.account_auth_error {
+        let style = Style::default().fg(p.red).bg(p.panel);
+        let prefix_style = Style::default().fg(p.red).bg(p.panel).add_modifier(Modifier::BOLD);
+        for line in wrapped_line(err, width, "✖ ", "  ", style, prefix_style).into_iter().take(3) {
+            if y < end_y {
+                frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1));
+            }
+            y += 1;
+        }
+        if y < end_y {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "需要本机已安装 dsh（可用 rmat login --local 检查）；也可取消后用 F2 → A 输入 API Key 连接。",
+                    Style::default().fg(p.muted).bg(p.panel),
+                )),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+    }
+    let footer = if !has_url && app.account_auth_error.is_none() {
+        "正在准备登录链接…（Esc 取消）"
+    } else {
+        "O 再次打开浏览器 · R 重新生成登录链接 · Esc 取消"
+    };
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(Span::styled(footer, Style::default().fg(p.muted).bg(p.panel))),
+        footer_rect,
+    );
 }
 
 // ───────────────────────────── Strata 控制台 ─────────────────────────────
@@ -2070,7 +2312,7 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     frame.render_widget(
         Paragraph::new(Span::styled(
-            "选择后端 / 模型提供方 · 自定义模型见 config.toml 的 [[providers]] · 常见本地服务自动探测",
+            "选择后端 / 模型提供方 · 按 A 输入 DeepSeek API Key 快速连接 · 按 W 网页登录 DeepSeek 账号 · 自定义模型见 config.toml [[providers]]",
             Style::default().fg(p.muted).bg(p.panel),
         )),
         header_rect,
@@ -2096,12 +2338,16 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
         for (idx, entry) in app.backend_entries.iter().enumerate().skip(start).take(visible) {
             let selected = idx == sel;
             let bg = if selected { p.panel_alt } else { p.panel };
-            let accent = match &entry.kind {
-                BackendKind::Strata => p.accent,
-                BackendKind::Dsh => p.purple,
-                BackendKind::Provider(id) => match app.find_provider(id) {
-                    Some(pr) if pr.config.kind == ProviderKind::Online => p.accent2,
-                    _ => p.green,
+            let accent = match entry.action {
+                BackendAction::DeepSeekApiKey => p.accent2,
+                BackendAction::DeepSeekAccount => p.purple,
+                BackendAction::Switch => match &entry.kind {
+                    BackendKind::Strata => p.accent,
+                    BackendKind::Dsh => p.purple,
+                    BackendKind::Provider(id) => match app.find_provider(id) {
+                        Some(pr) if pr.config.kind == ProviderKind::Online => p.accent2,
+                        _ => p.green,
+                    },
                 },
             };
             let mut first = vec![
@@ -2141,7 +2387,14 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     frame.render_widget(
         Paragraph::new(footer_keys(
-            &[("↑↓", "选择"), ("Enter", "切换"), ("R", "重新探测"), ("Esc", "关闭")],
+            &[
+                ("↑↓", "选择"),
+                ("Enter", "选择/打开"),
+                ("A", "DeepSeek API Key"),
+                ("W", "账号网页登录"),
+                ("R", "重新探测"),
+                ("Esc", "关闭"),
+            ],
             p,
         )),
         footer_rect,
