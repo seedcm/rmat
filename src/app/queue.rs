@@ -670,6 +670,48 @@ impl App {
         }
         let len = self.queue.len();
         self.queue_picker_selected = self.queue_picker_selected.min(len - 1);
+        if self.queue_picker_move_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    let from = self.queue_picker_selected.min(self.queue.len() - 1);
+                    let origin = self.queue_picker_move_origin.min(self.queue.len() - 1);
+                    if from != origin {
+                        let item = self.queue.remove(from);
+                        self.queue.insert(origin, item);
+                    }
+                    self.queue_picker_selected = origin;
+                    self.queue_selected = origin;
+                    self.queue_picker_move_mode = false;
+                    self.queue_picker_actions = false;
+                    self.toast(ToastLevel::Info, "已取消移动，恢复原位置");
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.queue_picker_selected > 0 {
+                        let idx = self.queue_picker_selected;
+                        self.queue.swap(idx - 1, idx);
+                        self.queue_picker_selected = idx - 1;
+                        self.queue_selected = self.queue_picker_selected;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.queue_picker_selected + 1 < len {
+                        let idx = self.queue_picker_selected;
+                        self.queue.swap(idx, idx + 1);
+                        self.queue_picker_selected = idx + 1;
+                        self.queue_selected = self.queue_picker_selected;
+                    }
+                }
+                KeyCode::Enter => {
+                    self.queue_picker_move_mode = false;
+                    self.queue_picker_actions = false;
+                    self.queue_picker_action = 0;
+                    let pos = self.queue_picker_selected + 1;
+                    self.toast(ToastLevel::Info, format!("已确认移动：第 {pos} 项（执行序号 #{pos}）"));
+                }
+                _ => {}
+            }
+            return;
+        }
         if !self.queue_picker_actions {
             match key.code {
                 KeyCode::Esc => {
@@ -708,10 +750,16 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
                 self.queue_picker_action = (self.queue_picker_action + 1) % 3;
             }
-            KeyCode::Char('1') => self.apply_queue_picker_action(0),
-            KeyCode::Char('2') => self.apply_queue_picker_action(1),
-            KeyCode::Char('3') => self.apply_queue_picker_action(2),
-            KeyCode::Enter => self.apply_queue_picker_action(self.queue_picker_action),
+            KeyCode::Char('x') | KeyCode::Char('1') => self.apply_queue_picker_action(0),
+            KeyCode::Char('b') | KeyCode::Char('2') => self.start_queue_picker_move(),
+            KeyCode::Char('a') | KeyCode::Char('3') => self.apply_queue_picker_action(2),
+            KeyCode::Enter => {
+                if self.queue_picker_action == 1 {
+                    self.start_queue_picker_move();
+                } else {
+                    self.apply_queue_picker_action(self.queue_picker_action);
+                }
+            }
             _ => {}
         }
     }
@@ -741,15 +789,6 @@ impl App {
                 self.queue_selected = self.queue_picker_selected;
                 self.toast(ToastLevel::Info, format!("已取消排队需求：{label}"));
             }
-            1 => {
-                if idx > 0 {
-                    let item = self.queue.remove(idx);
-                    self.queue.insert(0, item);
-                }
-                self.queue_picker_selected = 0;
-                self.queue_selected = 0;
-                self.toast(ToastLevel::Info, "已将该需求插队到队首（优先执行）");
-            }
             _ => {
                 let last = self.queue.len() - 1;
                 if idx < last {
@@ -764,6 +803,25 @@ impl App {
         self.queue_picker_actions = false;
         self.queue_picker_action = 0;
     }
+
+    /// 进入光标绑定移动模式：↑/↓ 逐行与相邻排队项交换位置，Enter 确认，Esc 取消恢复原位置。
+    fn start_queue_picker_move(&mut self) {
+        if self.queue.is_empty() {
+            self.overlay = None;
+            self.queue_picker_move_mode = false;
+            return;
+        }
+        let idx = self.queue_picker_selected.min(self.queue.len() - 1);
+        self.queue_picker_selected = idx;
+        self.queue_picker_move_origin = idx;
+        self.queue_picker_move_mode = true;
+        self.queue_picker_actions = false;
+        self.queue_picker_action = 0;
+        self.toast(
+            ToastLevel::Info,
+            format!("已绑定第 {} 项：↑/↓ 逐行移动，Enter 确认，Esc 取消恢复", idx + 1),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -771,7 +829,7 @@ mod tests {
     use super::*;
 
     fn test_app() -> (App, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("mt-queue-picker-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-queue-picker-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -794,28 +852,59 @@ mod tests {
         // Alt+` 打开排队列表
         app.handle_editor_key(KeyEvent::new(KeyCode::Char('`'), KeyModifiers::ALT));
         assert_eq!(app.overlay, Some(OverlayKind::QueueQuick));
-        // 选择第二项 -> Enter 打开操作面板 -> 选择往上插队（移到队首）
+        // 选择第二项 -> Enter 打开操作面板 -> 按 b 进入光标绑定移动模式（不直接到队首）
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.queue_picker_selected, 1);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.queue_picker_actions);
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(app.queue_picker_move_mode);
+        assert!(!app.queue_picker_actions);
+        assert_eq!(app.queue_picker_move_origin, 1);
+        // 初始位置不变；↑ 移动一行，↓ 移回一行，再 ↑ 到队首
+        assert_eq!(app.queue_picker_selected, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.queue_picker_selected, 0);
+        assert_eq!(
+            app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            vec!["第二项", "第一项", "第三项"]
+        );
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.queue_picker_action, 1);
+        assert_eq!(app.queue_picker_selected, 1);
+        assert_eq!(
+            app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            vec!["第一项", "第二项", "第三项"]
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.queue_picker_move_mode);
         assert!(!app.queue_picker_actions);
         assert_eq!(
             app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
             vec!["第二项", "第一项", "第三项"]
         );
         assert_eq!(app.queue_picker_selected, 0);
-        // 选择第二项 -> 往后插队（移到队尾）
+        // Esc 取消移动：恢复原位置与顺序
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.queue_picker_selected, 1);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.queue_picker_action, 2);
+        assert_eq!(app.queue_picker_selected, 2);
+        assert_eq!(
+            app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            vec!["第二项", "第三项", "第一项"]
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.queue_picker_move_mode);
+        assert_eq!(app.queue_picker_selected, 1);
+        assert_eq!(
+            app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            vec!["第二项", "第一项", "第三项"]
+        );
+        // 选择第二项 -> 往后插队（a 直接移到队尾）
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert_eq!(
             app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
             vec!["第二项", "第三项", "第一项"]
@@ -823,7 +912,7 @@ mod tests {
         assert_eq!(app.queue_picker_selected, 2);
         // 取消一项
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert_eq!(app.queue.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), vec!["第二项", "第三项"]);
         assert_eq!(app.queue_picker_selected, 1);
         // Esc 返回列表、再 Esc 关闭

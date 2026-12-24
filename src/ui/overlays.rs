@@ -153,7 +153,7 @@ fn help_pair(lines: &mut Vec<Line<'static>>, key: &str, desc: &str, p: &Palette)
 fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
-        "MT (AI-TUI) · 本地优先的终端 AI 工作台：本地 Strata + 在线 DSH + 自定义模型",
+        "RMAT (RUST-MY-AI-TUI) · 本地优先的终端 AI 工作台：本地 Strata + 在线 DSH + 自定义模型",
         Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD),
     )));
 
@@ -217,8 +217,14 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(&mut lines, "Ctrl+PgUp / PgDn", "滚动右侧「思考过程」窗格（±10 行）", p);
     help_pair(
         &mut lines,
+        "Alt+↑ / Alt+↓",
+        "Alt+↑ 后台同步的历史命令面板（Enter 写入输入框）；Alt+↓ 最近有效命令面板（按执行顺序，Enter 立即执行）",
+        p,
+    );
+    help_pair(
+        &mut lines,
         "Alt+`",
-        "排队快捷面板：显示全部排队需求，↑↓/PgUp/PgDn 滚动选择，Enter 打开操作面板（取消 / 往上插队到队首 / 往后插队到队尾）",
+        "排队快捷面板：显示全部排队需求与序号，↑↓/PgUp/PgDn 滚动选择，Enter 操作面板：x 取消 / b 绑定光标移动（↑↓ 逐行移任意行，Enter 确认，Esc 撤销）/ a 移到队尾",
         p,
     );
     help_pair(
@@ -264,7 +270,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "模型参数与用量", p);
     for text in [
-        "• 启动时 MT 自动探测 GPU 显存（nvidia-smi）、内存（/proc/meminfo）与 CPU 线程数，按硬件档位推荐上下文预算、最大输出、温度、top_p 与 top_k。",
+        "• 启动时 RMAT 自动探测 GPU 显存（nvidia-smi）、内存（/proc/meminfo）与 CPU 线程数，按硬件档位推荐上下文预算、最大输出、温度、top_p 与 top_k。",
         "• 自动参数在启动完成后写入 config.toml；在 F7 参数面板中手动修改任意一项即切换为手动模式，按 A 可重新自动检测。",
         "• 温度 / top_p / max_tokens 适用于本地 Strata 与所有自定义 OpenAI 兼容提供方；top_k、思考强度与思考预算仅发送给本地 Strata。",
         "• 历史消息会按上下文预算自动裁剪（保留最近对话），预算也会参考服务端/模型报告的上下文上限。",
@@ -277,7 +283,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "在线 DSH 与自定义模型提供方", p);
     for text in [
-        "• 在线 DSH 登录：地址 + 用户名/密码（HTTP Basic Auth，可选）+ API 令牌（DSH Web Token）。MT 以 /connect 换取 Cookie 后调用 /api/session/*。",
+        "• 在线 DSH 登录：地址 + 用户名/密码（HTTP Basic Auth，可选）+ API 令牌（DSH Web Token）。RMAT 以 /connect 换取 Cookie 后调用 /api/session/*。",
         "• 自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
         "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
@@ -290,10 +296,10 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "排队需求与审批确认", p);
     for text in [
         "• 模型思考/执行期间（或队列非空时）在输入框回车提交的需求会进入队列，当前需求完成（含失败/拒绝）后自动执行下一条；排队区固定在输入框上方，每条带编号。",
-        "• F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+E/D 编辑/删除当前选中的排队需求（选择在 F10 弹层中调整）。Alt+` 可随时弹出排队快捷面板：↑↓/PgUp/PgDn 滚动选择全部排队需求，Enter 弹出操作面板选择「取消」「往上插队（移到队首）」「往后插队（移到队尾）」，Esc 返回/关闭。",
+        "• 执行顺序固定为从上到下：队首 #1 先执行，随后 #2、#3…；排队固定区、Alt+` 快捷面板与 F10 弹层均显示 #执行序号。F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+E/D 编辑/删除当前选中的排队需求。Alt+` 可随时弹出排队快捷面板：↑↓/PgUp/PgDn 滚动选择，Enter 弹出操作面板：x/1 取消；b/2 进入「往上插队」光标绑定模式——不直接移到队首，而是把当前需求绑定到光标，↑/↓ 逐行移动（可上可下任意行），Enter 确认位置，Esc 取消并恢复原顺序；a/3 直接移到队尾；Esc 返回/关闭。",
         "• 手动取消当前生成（Esc/Ctrl+C）会暂停队列，避免误跑后续请求；在 F10 中按 P 或 R 恢复。切换后端、新建/打开历史会话在队列未清空时会被阻止，防止串后端。",
         "• 在线 DSH 需要工具审批时自动弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；补充要求会拒绝当前操作并把「原请求 + 补充要求」放到队列最前，当前回合结束后优先执行。",
-        "• 权限不足或审批策略为自动拒绝/自动批准时，MT 会直接向 DSH 回传决定并提示；工具类别不允许时自动拒绝。",
+        "• 权限不足或审批策略为自动拒绝/自动批准时，RMAT 会直接向 DSH 回传决定并提示；工具类别不允许时自动拒绝。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -316,7 +322,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     for text in [
         "• /rename [新名称]：不带参数弹出重命名输入框，带参数直接修改当前会话名；本地/提供方会话立即保存，DSH 会话通过 session/rename 同步远端（离线时仅更新本地缓存）。",
         "• /save [路径]：不带参数弹出保存弹窗（路径可编辑，可选包含思考过程与工具调用摘要）；带路径直接保存。支持 ~、相对/绝对路径、已有目录或以 / 结尾（自动追加文件名）；无扩展名自动补 .md；.json 导出完整结构化消息，.txt 纯文本，其余为 Markdown。",
-        "• 默认保存到 ~/mt-exports；文件以 0600 权限原子写入；DSH 在线时会先从远端拉取最多 200 条消息再导出。",
+        "• 默认保存到 ~/rmat-exports；文件以 0600 权限原子写入；DSH 在线时会先从远端拉取最多 200 条消息再导出。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -326,7 +332,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
         "• 右列窗格相对左列加宽（左列 55%、右列 45%）。Shift+← / Shift+→ 在「输入框 → 执行过程与结果 → 思考过程 → 模型调用工具 → 系统命令行 → 输入框」之间循环切换焦点；Alt+1/2/3/4（可配置）聚焦对应窗口并使其纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），取消激活（Esc/切换焦点）后恢复默认大小与布局。焦点窗口的边框高亮且标题带 ▶ 标记；Shift+数字不再移动焦点。",
-        "• 窗格内：执行过程与结果 / 系统命令行焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单），历史输入改用 Shift+↑，所有命令改用 Shift+↓。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。焦点在输入框时 ↑↓←→ 仅用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史、不切换命令菜单），历史输入改用 Alt+↑（或 Shift+↑），最近有效命令/所有命令用 Alt+↓ / Shift+↓。PgUp/PgDn（±10 行）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Shift+↑ 打开「历史输入」内容（完整内容）列表：左侧列出历史输入条目（最新在前），右侧显示选中条目的完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -351,9 +357,9 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "启动恢复、项目目录与文件保存", p);
     for text in [
-        "• 启动自动恢复：退出/操作变化时把当前后台、本地会话 ID、项目地址与 DSH 会话 ID/项目/标题保存到数据目录 workspace.json；下次启动自动恢复上次的后台、项目与会话，并从本地/项目 .mt/sessions 缓存恢复历史消息（需求、执行结果、思考过程、工具调用摘要/状态/输出与总耗时）。DSH 登录后还会从远端刷新会话内容，同时保留本地提交时间与已完成耗时。",
-        "• 严格项目目录：设置项目地址后自动创建 <项目>/.mt/sessions，该项目的本地会话与 DSH 本地缓存会话都保存在 <项目>/.mt/sessions 下；修改项目地址时旧项目副本会迁移/清理；重命名、清空、默认导出等后续修改都写入当前项目目录。未设置项目地址时使用全局 ~/.local/share/mt/sessions。",
-        "• 文件导出限制：设置项目地址后，默认导出到 <项目>/.mt/exports/；相对路径相对项目根目录解析；绝对路径必须位于项目目录内，越界（含 ../ 与软链接逃逸）会被拒绝并提示；未设置项目地址时保持原有 ~/mt-exports 与自由路径行为。",
+        "• 启动自动恢复：退出/操作变化时把当前后台、本地会话 ID、项目地址与 DSH 会话 ID/项目/标题保存到数据目录 workspace.json；下次启动自动恢复上次的后台、项目与会话，并从本地/项目 .rmat/sessions 缓存恢复历史消息（需求、执行结果、思考过程、工具调用摘要/状态/输出与总耗时）。DSH 登录后还会从远端刷新会话内容，同时保留本地提交时间与已完成耗时。",
+        "• 严格项目目录：设置项目地址后自动创建 <项目>/.rmat/sessions，该项目的本地会话与 DSH 本地缓存会话都保存在 <项目>/.rmat/sessions 下；修改项目地址时旧项目副本会迁移/清理；重命名、清空、默认导出等后续修改都写入当前项目目录。未设置项目地址时使用全局 ~/.local/share/rmat/sessions。",
+        "• 文件导出限制：设置项目地址后，默认导出到 <项目>/.rmat/exports/；相对路径相对项目根目录解析；绝对路径必须位于项目目录内，越界（含 ../ 与软链接逃逸）会被拒绝并提示；未设置项目地址时保持原有 ~/rmat-exports 与自由路径行为。",
         "• 在线 DSH：新会话项目地址严格作为 cwd 创建；已有 DSH 会话工作目录不可变，因此在运行中禁止修改项目地址，切换项目地址时会先把旧会话缓存保存到旧项目，再准备在新项目地址创建新的 DSH 会话。",
         "• 工具调用窗格：宽度与思考窗格一致且固定不变；高度按工具条目数量自动调整（每个工具 2 行 + 上下边框，空时显示占位），最大不超过右栏保留思考窗格最小高度后的可用高度，超出时自动滚动到最新工具调用。",
         "• 系统监控侧栏新增「当前时间 MM-DD HH:MM:SS」实时行，随 tick 每秒更新。",
@@ -377,7 +383,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(&mut lines, "对话明细文件夹、窗格选择与快捷键", p);
     for text in [
-        "• 项目对话明细：每个项目自动维护 <项目>/.mt/conversations/<会话ID>/ 文件夹，内含 conversation.md（全部轮次汇总与逐轮文件索引）与 round-NNN-<需求摘要>.md（每轮单独文件）。每轮记录用户需求（提交时间/总耗时）、附件名称/类型/大小/路径（不嵌入二进制）、完整模型思考过程、每个工具调用的名称/状态/call_id/摘要/参数/结果/开始结束时间/耗时、执行结果/错误、系统提示与 token/耗时统计。",
+        "• 项目对话明细：每个项目自动维护 <项目>/.rmat/conversations/<会话ID>/ 文件夹，内含 conversation.md（全部轮次汇总与逐轮文件索引）与 round-NNN-<需求摘要>.md（每轮单独文件）。每轮记录用户需求（提交时间/总耗时）、附件名称/类型/大小/路径（不嵌入二进制）、完整模型思考过程、每个工具调用的名称/状态/call_id/摘要/参数/结果/开始结束时间/耗时、执行结果/错误、系统提示与 token/耗时统计。",
         "• 明细自动更新：启动恢复、保存本地会话、保存 DSH 缓存、项目/状态切换、工具执行、压缩上下文等触发保存时同步重写（旧逐轮文件会清理）；DSH 会话使用其项目地址，未设置项目时保存到数据目录 conversations/。可用 /detail 立即写入并显示路径；可直接打开单轮 markdown 查看，或用 /attach 附加某个轮次文件给模型精简提炼/优化（明细只保存附件元数据，不包含原始图片/音频字节）。",
         "• 窗格选择与详情：思考过程窗口聚焦后 ↑/↓ 在思考项间移动光标（❯/选中标记），Enter 打开「思考详情」；模型调用工具窗口聚焦后 ↑/↓ 在工具调用项间移动光标（▶ 标记），Enter 打开「工具详情」（完整参数/输出）。详情弹层内 ↑↓/PgUp/PgDn/Home/End 滚动，Esc 关闭；结果/工具数据本身仍可通过 /detail 导出明细文件或用 /attach 导入模型。",
         "• 窗格聚焦快捷键：默认 Alt+1 执行过程与结果、Alt+2 思考过程、Alt+3 模型调用工具、Alt+4 系统命令行；可在 config.toml 的 [ui.pane_shortcuts] 配置 results/thinking/tools/terminal（如 alt+1、ctrl+2、shift+f2 等单字符/F 键组合；空值回退默认）。Alt+2 在思考窗格隐藏时会自动重新显示；Shift+←/→ 循环与 Esc 返回输入框保持不变。",
@@ -442,11 +448,11 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    help_section(&mut lines, "系统命令行窗口", p);
+    help_section(&mut lines, "系统命令行窗口（真实 PTY 终端）", p);
     for text in [
-        "• 位置与尺寸：系统命令行窗口位于输入框右侧、模型调用工具窗格正下方，随右侧主列加宽（左 55% / 右 45%）；默认高度与左侧输入框对齐（底部对齐）。当焦点移到该窗口（Alt+4、Shift+←/→）时，窗口向上延伸至占满右侧主面板可用高度，宽度保持不变；焦点离开后恢复默认高度。",
-        "• 交互：焦点在系统命令行时，字符/退格/Delete/←/→/Home/End 编辑命令行（支持粘贴、中文/IME 输入与 Ctrl+A/E/U/K/W/H 行编辑），Enter 执行命令；Tab 补全系统命令/文件路径：命令位置补全 PATH 可执行文件 + shell 内建命令，参数位置补全当前项目 cwd 下的文件与目录（支持 ~、相对/绝对路径和中文文件名；多候选时扩展公共前缀并在终端输出候选列表，唯一候选自动补全并在文件后加空格、目录后加 /）；↑/↓ 滚动输出（或 PgUp/PgDn ±10 行）；Esc 返回输入框。运行中标题显示 spinner，完成后显示 stdout/stderr 与退出码。",
-        "• 工作目录：命令行严格使用当前会话的项目地址作为 cwd（未设置项目地址或目录不可用时回退到 MT 进程当前目录）；切换项目地址或会话时自动同步工作目录并在输出区写入提示。命令通过系统 shell（Unix 为 sh -c，Windows 为 cmd /C）一次性执行并捕获输出，不支持需要交互式 stdin/PTY 的程序。",
+        "• 真实系统终端：聚焦窗口（Alt+4 / Shift+←→ / 点击）后惰性启动当前用户登录 Shell（Unix 读取 $SHELL，回退 /bin/bash、/bin/zsh、/bin/sh 并带 -l；Windows 使用 COMSPEC），通过 PTY + vt100 终端模拟直接交互。具备完整系统终端能力：PATH/别名/函数/环境变量/管道/重定向/多行提示符/后台任务，以及 vim、htop、ssh 等交互式与全屏程序（支持备用屏幕与光标定位）。",
+        "• 输入与按键：字符、中文/IME、粘贴（支持 bracketed paste）和所有编辑/控制键直接交给 Shell；Tab 是 Shell 原生补全（命令、选项、路径、中文文件名与用户自定义补全规则全部可用）；↑/↓/←/→ 用于 Shell 历史与行内光标；Enter 执行；Ctrl+C 等控制键透传。Esc 作为按键交给 Shell（例如 vim/取消），离开终端焦点请用 Alt+1/2/3/4、Shift+←/→ 或点击其他窗格。PageUp/PageDown 在普通屏幕滚动回滚缓冲，全屏程序（备用屏幕）中透传给程序；鼠标滚轮同样滚动回滚。",
+        "• 尺寸与生命周期：右列加宽为 45%（左列 55%），聚焦时终端占满右列，失焦恢复默认分栏；窗口尺寸变化会同步 PTY 大小（SIGWINCH）。工作目录初始为当前会话项目真实地址（未设置回退进程 cwd），切换项目/会话时若终端已启动会自动发送 cd -- <项目地址>。Shell 退出后标题显示已退出，聚焦时按 Enter 可重启；退出 RMAT 或重启时终止子 Shell。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -458,7 +464,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• /project [项目路径]：不带参数打开项目选择器；带路径设置当前会话项目地址（展开 ~/相对路径、折叠 ./..、解析软链接，立即创建并保存/显示系统真实绝对路径），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中；本地模型工具、系统命令行与会话存储都使用同一真实路径。",
         "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，显示会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；R 刷新；Esc 关闭。",
         "• 历史记录（F3）：每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除筛选显示全部会话与新建入口。",
-        "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.mt/sessions 与 <项目>/.mt/exports）；切换项目会把会话文件迁移到新项目目录。",
+        "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.rmat/sessions 与 <项目>/.rmat/exports）；切换项目会把会话文件迁移到新项目目录。",
         "• 在线 DSH：新会话项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话工作目录固定，切换项目地址会保留旧项目缓存并重置活动会话，下一次发送在新项目创建 DSH 会话；连接后远端 cwd 会自动同步到项目列表。",
     ] {
         for line in wrap_line(text, width) {
@@ -1180,7 +1186,7 @@ fn build_preview_lines(messages: &[Message], width: usize, p: &Palette) -> Vec<L
             }
             Role::Assistant => {
                 let mut head = vec![Span::styled(
-                    " MT",
+                    " RMAT",
                     Style::default().fg(p.purple).bg(p.panel).add_modifier(Modifier::BOLD),
                 )];
                 if let Some(model) = &msg.model
@@ -1471,7 +1477,7 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
     lines.push(kv("运行状态", run_info, p));
     if !app.dsh_run_state.pending_input.is_empty() {
         lines.extend(wrapped_line(
-            "DSH 正在等待审批/输入：请在 DSH Web 中处理，或回到对话按 Esc 取消本次回合（MT 会调用 session/cancel）。",
+            "DSH 正在等待审批/输入：请在 DSH Web 中处理，或回到对话按 Esc 取消本次回合（RMAT 会调用 session/cancel）。",
             width, "⚠ ", "  ", Style::default().fg(p.accent2).bg(p.panel), Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
         ));
     }
@@ -1484,7 +1490,7 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     lines.push(Line::from(""));
     lines.extend(wrapped_line(
-        "连接方式：GET /connect?token=<API 令牌> 换取签名 API Cookie；后续请求发往 /api/session/* Remote。若在线部署在反向代理后启用了 HTTP Basic Auth，MT 会在每个请求附带用户名/密码。工具审批会通过 $events 事件流弹出确认菜单（确认/拒绝/补充要求）；ask-user 问卷等其它交互卡片仍需在 DSH Web 中处理。",
+        "连接方式：GET /connect?token=<API 令牌> 换取签名 API Cookie；后续请求发往 /api/session/* Remote。若在线部署在反向代理后启用了 HTTP Basic Auth，RMAT 会在每个请求附带用户名/密码。工具审批会通过 $events 事件流弹出确认菜单（确认/拒绝/补充要求）；ask-user 问卷等其它交互卡片仍需在 DSH Web 中处理。",
         width, "ⓘ ", "  ", Style::default().fg(p.muted).bg(p.panel), Style::default().fg(p.muted).bg(p.panel),
     ));
     if app.dsh_account.is_none() {
@@ -1651,7 +1657,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     lines.push(Line::from(""));
     for line in wrap_line(
-        "提示：上下文预算 = prompt 与历史消息的 token 估算上限；MT 会保留最近对话并自动裁剪更早的消息，为 max_tokens 预留输出空间。DSH 会话的 token 用量与余额可在 F8 查看。",
+        "提示：上下文预算 = prompt 与历史消息的 token 估算上限；RMAT 会保留最近对话并自动裁剪更早的消息，为 max_tokens 预留输出空间。DSH 会话的 token 用量与余额可在 F8 查看。",
         width,
     ) {
         lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -2302,7 +2308,7 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &mut App, p: &Palette) {
     } else {
         "自动执行"
     };
-    let title = format!("排队请求 · {} 项 · {} ", app.queue.len(), state);
+    let title = format!("排队请求 · {} 项 · {} · 从上到下按序号执行 ", app.queue.len(), state);
     let modal = draw_modal(frame, p, 108, 30, &title, p.accent2);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 30 {
@@ -2373,7 +2379,7 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &mut App, p: &Palette) {
         let is_sel = idx == selected;
         let bg = if is_sel { p.accent } else { p.panel };
         let fg = if is_sel { p.bg } else { p.text };
-        let number = format!("{:>2}. ", idx + 1);
+        let number = format!("#{:>2} ", idx + 1);
         let prefix = format!("{} {}", if is_sel { "▸" } else { " " }, number);
         let text_w = list_w.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
         let mut spans = vec![
@@ -2395,7 +2401,12 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &mut App, p: &Palette) {
     let mut detail: Vec<Line<'static>> = Vec::new();
     let item = &app.queue[selected];
     detail.push(Line::from(Span::styled(
-        format!("第 {} 项 / 共 {} 项", selected + 1, app.queue.len()),
+        format!(
+            "第 {} 项（执行序号 #{}）/ 共 {} 项 · 从上到下执行",
+            selected + 1,
+            selected + 1,
+            app.queue.len()
+        ),
         Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
     )));
     let now = now_millis();
@@ -2766,7 +2777,7 @@ pub(super) fn draw_save(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     lines.push(Line::from(""));
     for part in wrap_line(
-        "路径留空使用默认导出目录 ~/mt-exports；文件以 0600 权限原子写入。DSH 在线时会先从远端拉取最多 200 条消息后再导出。",
+        "路径留空使用默认导出目录 ~/rmat-exports；文件以 0600 权限原子写入。DSH 在线时会先从远端拉取最多 200 条消息后再导出。",
         width,
     ) {
         lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
@@ -2790,13 +2801,13 @@ pub(super) fn draw_save(frame: &mut Frame, app: &mut App, p: &Palette) {
 pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
     let running = app.any_generating();
     let title = if app.quit_waiting {
-        "退出 MT · 正在停止模型".to_string()
+        "退出 RMAT · 正在停止模型".to_string()
     } else if running {
-        "退出 MT · 模型正在运行".to_string()
+        "退出 RMAT · 模型正在运行".to_string()
     } else if !app.queue.is_empty() {
-        "退出 MT · 有排队请求待处理".to_string()
+        "退出 RMAT · 有排队请求待处理".to_string()
     } else {
-        "退出 MT · 待确认审批".to_string()
+        "退出 RMAT · 待确认审批".to_string()
     };
     let modal = draw_modal(frame, p, 90, 18, &title, p.accent2);
     let inner = modal.inner;
@@ -2814,7 +2825,7 @@ pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
             Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            "  最多等待 2 秒；随后 MT 将退出。请稍候…",
+            "  最多等待 2 秒；随后 RMAT 将退出。请稍候…",
             Style::default().fg(p.muted).bg(p.panel),
         )));
         let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
@@ -2874,7 +2885,7 @@ pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
     } else if app.dsh_polling {
         "向 DSH 请求取消当前回合（最多等待 2 秒），清空排队请求后退出"
     } else {
-        "清空排队请求并退出 MT"
+        "清空排队请求并退出 RMAT"
     };
     let direct_desc = if app.dsh_polling {
         "立即退出；在线 DSH 回合可能继续在远端运行"
@@ -2886,7 +2897,7 @@ pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
     let options: [(&str, &str); 3] = [
         (stop_label, stop_desc),
         ("直接退出", direct_desc),
-        ("取消", "返回 MT 继续使用（恢复之前的队列状态）"),
+        ("取消", "返回 RMAT 继续使用（恢复之前的队列状态）"),
     ];
     for (idx, (label, desc)) in options.iter().enumerate() {
         let selected = idx == app.quit_selected;
@@ -3816,7 +3827,7 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
     if app.queue_picker_actions {
         let idx = app.queue_picker_selected.min(len - 1);
         let item = &app.queue[idx];
-        let title = format!("排队操作 · 第 {}/{} 项", idx + 1, len);
+        let title = format!("排队操作 · 第 {}/{} 项（执行序号 #{}）", idx + 1, len, idx + 1);
         let modal = draw_modal(frame, p, 78, 18, &title, p.accent2);
         let inner = modal.inner;
         if inner.height < 4 || inner.width < 24 {
@@ -3870,9 +3881,9 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
             Style::default().fg(p.panel).bg(p.accent2).add_modifier(Modifier::BOLD),
         )));
         let options = [
-            ("取消", "取消该排队需求（从队列移除）"),
-            ("往上插队", "移到队首，优先执行"),
-            ("往后插队", "移到队尾，最后执行"),
+            ("取消 [x]", "取消该排队需求（从队列移除）"),
+            ("往上插队 [b]", "进入绑定光标模式：↑/↓ 逐行移动任意行数，Enter 确认，Esc 取消恢复"),
+            ("往后插队 [a]", "直接移到队尾，最后执行"),
         ];
         for (i, (label, desc)) in options.iter().enumerate() {
             let selected = app.queue_picker_action == i;
@@ -3890,7 +3901,14 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
         render_window(frame, content_rect, lines, p);
         frame.render_widget(
             Paragraph::new(footer_keys(
-                &[("↑↓", "选择操作"), ("1/2/3", "快捷选择"), ("Enter", "确认"), ("Esc", "返回列表")],
+                &[
+                    ("↑↓", "选择操作"),
+                    ("b/2", "往上插队模式"),
+                    ("a/3", "移到队尾"),
+                    ("x/1", "取消"),
+                    ("Enter", "确认"),
+                    ("Esc", "返回列表"),
+                ],
                 p,
             )),
             footer_rect,
@@ -3905,7 +3923,17 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
     } else {
         "等待执行"
     };
-    let title = format!("排队需求 · {} 项 · {} · Alt+` 操作", len, state);
+    let move_mode = app.queue_picker_move_mode;
+    let title = if move_mode {
+        format!(
+            "排队需求 · 移动模式 · 已绑定第 {} 项（原第 {} 项） · {} · 从上到下执行",
+            app.queue_picker_selected + 1,
+            app.queue_picker_move_origin + 1,
+            state
+        )
+    } else {
+        format!("排队需求 · {} 项 · {} · 从上到下按序号执行 · Alt+` 操作", len, state)
+    };
     let modal = draw_modal(frame, p, 104, 28, &title, p.accent2);
     let inner = modal.inner;
     if inner.height < 4 || inner.width < 24 {
@@ -3923,10 +3951,16 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
     for (offset, item) in app.queue.iter().skip(start).take(visible).enumerate() {
         let idx = start + offset;
         let is_sel = idx == selected;
-        let bg = if is_sel { p.accent } else { p.panel };
+        let bg = if is_sel { if move_mode { p.accent2 } else { p.accent } } else { p.panel };
         let fg = if is_sel { p.bg } else { p.text };
-        let marker = if is_sel { " ▸ " } else { "   " };
-        let number = format!("{:>2}. ", idx + 1);
+        let marker = if move_mode && is_sel {
+            " ↕ "
+        } else if is_sel {
+            " ▸ "
+        } else {
+            "   "
+        };
+        let number = format!("#{:>2} ", idx + 1);
         let mut meta =
             format!("{} · {}", queue_backend_label(app, &item.backend), format_clock_secs(item.created_at));
         if !item.attachments.is_empty() {
@@ -3960,9 +3994,118 @@ pub(super) fn draw_queue_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
         lines.push(Line::from(spans));
     }
     render_window(frame, content_rect, lines, p);
+    let footer = if move_mode {
+        footer_keys(
+            &[("↑↓", "逐行移动绑定项（上/下任意行）"), ("Enter", "确认位置"), ("Esc", "取消并恢复原位置")],
+            p,
+        )
+    } else {
+        footer_keys(&[("↑↓", "滚动选择"), ("Enter", "操作（取消/插队/后排）"), ("Esc", "关闭")], p)
+    };
+    frame.render_widget(Paragraph::new(footer).style(Style::default().bg(p.panel)), footer_rect);
+}
+
+pub(super) fn draw_recent_commands(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let len = app.recent_commands_entries.len();
+    let title = format!("最近使用的有效命令 · 共 {len} 条 · 按执行顺序 · Enter 执行");
+    let modal = draw_modal(frame, p, 116, 30, &title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 5 || inner.width < 40 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let list_w = (((width as u32) * 46) / 100).clamp(34, 56) as usize;
+    let preview_w = width.saturating_sub(list_w + 2);
+    let list_rect = Rect::new(inner.x, inner.y, list_w as u16, content_h as u16);
+    let sep_x = inner.x + list_w as u16;
+    let preview_rect = Rect::new(sep_x + 2, inner.y, preview_w as u16, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    if len == 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("暂无已执行的有效命令。", Style::default().fg(p.muted).bg(p.panel))),
+            list_rect,
+        );
+        frame.render_widget(Paragraph::new(footer_keys(&[("Esc", "关闭")], p)), footer_rect);
+        return;
+    }
+    let sel = app.recent_commands_selected.min(len - 1);
+    app.recent_commands_selected = sel;
+    let visible = content_h.max(1);
+    let start = if sel >= visible { sel + 1 - visible } else { 0 };
+    let mut left_lines: Vec<Line<'static>> = Vec::new();
+    for (idx, text) in app.recent_commands_entries.iter().enumerate().skip(start).take(visible) {
+        let selected = idx == sel;
+        let base_bg = if selected { p.panel_alt } else { p.panel };
+        let marker_color = if selected { p.accent } else { p.border };
+        let text = text.as_str();
+        let first_line = text.lines().next().unwrap_or("").trim();
+        let line_count = text.lines().count().max(1);
+        let prefix = format!("#{:03} ", idx + 1);
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(marker_color).bg(base_bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                prefix.clone(),
+                Style::default()
+                    .fg(if selected { p.accent2 } else { p.muted })
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_display(
+                    &plain_title(first_line),
+                    list_w.saturating_sub(4 + prefix.chars().count() + 4),
+                ),
+                Style::default()
+                    .fg(if selected { p.accent } else { p.text })
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if line_count > 1 {
+            spans.push(Span::styled(format!("  [{line_count}行]"), Style::default().fg(p.muted).bg(base_bg)));
+        }
+        fill_row_bg(&mut spans, list_w, base_bg);
+        left_lines.push(Line::from(spans));
+    }
+    render_window(frame, list_rect, left_lines, p);
+    for row in 0..content_h {
+        frame.render_widget(
+            Paragraph::new(Span::styled("│", Style::default().fg(p.border).bg(p.panel))),
+            Rect::new(sep_x, inner.y + row as u16, 1, 1),
+        );
+    }
+    let selected_text = app.recent_commands_entries.get(sel).map(String::as_str).unwrap_or("");
+    let line_count = selected_text.lines().count().max(1);
+    let char_count = selected_text.chars().count();
+    let mut preview_lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(" 完整命令 ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" 第 {} 条（执行顺序） · {line_count} 行 · {char_count} 字", sel + 1),
+                Style::default().fg(p.muted).bg(p.panel),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    for raw in selected_text.split('\n') {
+        if raw.is_empty() {
+            preview_lines.push(Line::from(""));
+            continue;
+        }
+        for part in wrap_line(raw, preview_w.saturating_sub(1).max(8)) {
+            preview_lines.push(Line::from(Span::styled(part, Style::default().fg(p.text).bg(p.panel))));
+        }
+    }
+    render_window(frame, preview_rect, preview_lines, p);
     frame.render_widget(
-        Paragraph::new(footer_keys(&[("↑↓", "滚动选择"), ("Enter", "取消/插队"), ("Esc", "关闭")], p))
-            .style(Style::default().bg(p.panel)),
+        Paragraph::new(footer_keys(
+            &[("↑↓", "选择"), ("PgUp/PgDn", "翻页"), ("Enter", "执行该命令"), ("Esc", "关闭")],
+            p,
+        )),
         footer_rect,
     );
 }

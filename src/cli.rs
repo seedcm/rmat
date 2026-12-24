@@ -18,10 +18,10 @@ use crate::tui;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "mt",
+    name = "rmat",
     version,
-    about = "MT (AI-TUI) — 本地 Strata + 在线 DSH 的终端 AI 工作台",
-    long_about = "MT (AI-TUI) 是一个 Rust 编写的终端 AI 工作台：\n• 内置 Strata 本地推理控制面（启动/停止/校验、流式对话、完全本地运行）\n• 可连接在线 DSH（用户名/密码 HTTP Basic Auth + API 令牌，经 /connect 与 /api/session/* Remote）\n• 直接运行 mt 进入 TUI；doctor / login / ask 用于诊断、登录与脚本化调用。"
+    about = "RMAT (RUST-MY-AI-TUI) — 本地 Strata + 在线 DSH 的终端 AI 工作台",
+    long_about = "RMAT (RUST-MY-AI-TUI) 是一个 Rust 编写的终端 AI 工作台：\n• 内置 Strata 本地推理控制面（启动/停止/校验、流式对话、完全本地运行）\n• 可连接在线 DSH（用户名/密码 HTTP Basic Auth + API 令牌，经 /connect 与 /api/session/* Remote）\n• 直接运行 rmat 进入 TUI；doctor / login / ask 用于诊断、登录与脚本化调用。"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -84,7 +84,7 @@ pub async fn run(cli: Cli) -> Result<()> {
 fn build_http() -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(6))
-        .user_agent(format!("mt/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("rmat/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_else(|_| Client::new())
 }
@@ -150,7 +150,7 @@ async fn login(
 async fn doctor(paths: &Paths) -> Result<()> {
     let config = Config::load(&paths.config_file())?;
     let http = build_http();
-    println!("MT (AI-TUI) v{} 诊断", env!("CARGO_PKG_VERSION"));
+    println!("RMAT (RUST-MY-AI-TUI) v{} 诊断", env!("CARGO_PKG_VERSION"));
     println!("  配置文件：{}", paths.config_file().display());
     println!("  凭据文件：{}", paths.credentials_file().display());
     println!("  数据目录：{}", paths.data_dir.display());
@@ -269,7 +269,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
                 Err(_) => println!("  连接：✖ 超时"),
             }
         }
-        None => println!("  凭据：未登录（在 TUI 输入 /login，或运行 mt login）"),
+        None => println!("  凭据：未登录（在 TUI 输入 /login，或运行 rmat login）"),
     }
 
     println!();
@@ -380,7 +380,7 @@ fn doctor_sessions(paths: &Paths) -> Result<()> {
         println!("  最近会话：{}（{}）", first.title, crate::util::relative_time(first.updated_at));
     }
     println!();
-    println!("提示：直接运行 mt 进入 TUI；本地聊天需要先启动 Strata 服务（TUI 内按 F4 再按 S）。");
+    println!("提示：直接运行 rmat 进入 TUI；本地聊天需要先启动 Strata 服务（TUI 内按 F4 再按 S）。");
     Ok(())
 }
 
@@ -569,7 +569,7 @@ async fn ask_dsh(
     prompt: &str,
 ) -> Result<()> {
     let account = load_account(&paths.credentials_file())?.ok_or_else(|| {
-        anyhow!("尚未登录在线 DSH：请先运行 mt login --url ... --token ...，或在 TUI 中使用 /login")
+        anyhow!("尚未登录在线 DSH：请先运行 rmat login --url ... --token ...，或在 TUI 中使用 /login")
     })?;
     let client =
         DshClient::new(&account, config.dsh.request_timeout_secs).map_err(|e| anyhow!(e.to_string()))?;

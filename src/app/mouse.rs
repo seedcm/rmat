@@ -64,7 +64,7 @@ impl App {
         } else if hit(rects.tools, col, row) {
             apply(&mut self.tool_scroll, Some(self.tool_scroll_max));
         } else if hit(rects.terminal, col, row) {
-            apply(&mut self.terminal.scroll, None);
+            self.terminal.scroll_by(up, step);
         }
     }
 

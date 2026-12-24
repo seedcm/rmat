@@ -16,7 +16,7 @@ mod restore;
 mod selection;
 mod session_ops;
 mod terminal;
-mod terminal_complete;
+pub use self::terminal::TerminalPane;
 mod thinking;
 mod tools;
 
@@ -178,32 +178,6 @@ impl PaneFocus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalLineKind {
-    Command,
-    Output,
-    Error,
-    Info,
-}
-
-#[derive(Debug, Clone)]
-pub struct TerminalLine {
-    pub kind: TerminalLineKind,
-    pub text: String,
-}
-
-/// 右下角系统命令行窗格（默认打开；随当前项目地址设置工作目录）。
-#[derive(Debug, Clone)]
-pub struct TerminalPane {
-    pub editor: InputEditor,
-    pub lines: Vec<TerminalLine>,
-    pub scroll: usize,
-    pub scroll_max: usize,
-    pub running: bool,
-    pub cwd: PathBuf,
-    pub seq: u64,
-}
-
 #[derive(Debug, Clone)]
 pub struct LocalToolCallSpec {
     pub id: String,
@@ -247,6 +221,7 @@ pub enum OverlayKind {
     ThinkingDetail,
     ToolDetail,
     QueueQuick,
+    RecentCommands,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -502,7 +477,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "detail",
         usage: "/detail",
-        desc: "把当前对话详细内容写入项目 .mt/conversations 并显示路径",
+        desc: "把当前对话详细内容写入项目 .rmat/conversations 并显示路径",
     },
     CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
@@ -516,7 +491,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "quit",
         usage: "/quit",
-        desc: "退出 MT（唯一退出方式；模型运行或队列非空时弹出确认）",
+        desc: "退出 RMAT（唯一退出方式；模型运行或队列非空时弹出确认）",
     },
 ];
 
@@ -786,14 +761,10 @@ pub enum AppEvent {
         previous: String,
     },
     Exported(Result<PathBuf, String>),
-    TerminalDone {
-        seq: u64,
-        command: String,
-        exit_code: Option<i32>,
-        stdout: String,
-        stderr: String,
-        success: bool,
+    TerminalBytes {
+        data: Vec<u8>,
     },
+    TerminalExit,
     QuitAfterStop,
 }
 
@@ -1016,13 +987,20 @@ pub struct App {
     pub queue_picker_selected: usize,
     pub queue_picker_actions: bool,
     pub queue_picker_action: usize,
+    pub queue_picker_move_mode: bool,
+    pub queue_picker_move_origin: usize,
+
+    // 历史命令后台同步与 Alt+↓ 最近有效命令面板
+    pub history_file_mtime: Option<std::time::SystemTime>,
+    pub recent_commands_entries: Vec<String>,
+    pub recent_commands_selected: usize,
 }
 
 impl App {
     pub fn new(paths: Paths, config: Config, tx: UnboundedSender<AppEvent>) -> Self {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(6))
-            .user_agent(format!("mt/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("rmat/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| Client::new());
 
@@ -1050,7 +1028,9 @@ impl App {
         let selected_local_model = restore.selected_local_model;
         let local_model_override = restore.local_model_override;
 
-        let history = load_history(&paths.history_file());
+        let history_path = paths.history_file();
+        let history = load_history(&history_path);
+        let history_file_mtime = std::fs::metadata(&history_path).ok().and_then(|m| m.modified().ok());
         let editor = InputEditor::new(history);
 
         let mut strata = StrataDiscovery::default();
@@ -1215,6 +1195,11 @@ impl App {
             queue_picker_selected: 0,
             queue_picker_actions: false,
             queue_picker_action: 0,
+            queue_picker_move_mode: false,
+            queue_picker_move_origin: 0,
+            history_file_mtime,
+            recent_commands_entries: Vec::new(),
+            recent_commands_selected: 0,
         }
     }
 
@@ -1250,6 +1235,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.terminal.shutdown();
         if let Some(task) = self.local_task.take() {
             task.abort();
         }
@@ -1283,7 +1269,7 @@ impl App {
             if let Some(msg) = self.local_session.messages.iter_mut().rev().find(|m| m.pending) {
                 msg.pending = false;
                 if msg.error.is_none() {
-                    msg.error = Some("MT 退出，生成已中断".to_string());
+                    msg.error = Some("RMAT 退出，生成已中断".to_string());
                 }
             }
             self.local_session.touch();
@@ -1306,6 +1292,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.refresh_input_history_from_disk();
         if let Some(t) = &self.toast
             && Instant::now() >= t.expires_at
         {
@@ -1618,7 +1605,9 @@ impl App {
 
     pub(crate) fn push_history(&mut self, text: &str) {
         self.editor.push_history(text);
-        let _ = save_history(&self.paths.history_file(), &self.editor.history);
+        let path = self.paths.history_file();
+        let _ = save_history(&path, &self.editor.history);
+        self.history_file_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
     }
 
     // ───────────────────────────── 硬件与参数 ─────────────────────────────
@@ -3525,7 +3514,7 @@ impl App {
 
     pub(crate) fn report_status(&mut self) {
         let mut lines = Vec::new();
-        lines.push("MT 状态".to_string());
+        lines.push("RMAT 状态".to_string());
         lines.push(format!("• 当前后端：{}（{}）", self.backend_display_name(), self.active_model_label()));
         lines.push(format!(
             "• 本地 Strata：CLI {}；服务 {}；地址 {}；模型 {}",
@@ -3615,7 +3604,7 @@ mod tests {
     use crate::util::{collapse_ws, take_chars};
 
     fn test_app() -> (App, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("mt-app-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-app-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3910,14 +3899,14 @@ mod tests {
         app.adjust_permission_row(5, 1);
         assert!(!app.config.permissions.allow_other);
         app.start_permission_workspace_edit();
-        app.permissions_editor.as_mut().unwrap().set_text(" /tmp/mt-ws/ ".to_string());
+        app.permissions_editor.as_mut().unwrap().set_text(" /tmp/rmat-ws/ ".to_string());
         app.save_permission_workspace_edit();
-        assert_eq!(app.config.permissions.workspace, "/tmp/mt-ws");
+        assert_eq!(app.config.permissions.workspace, "/tmp/rmat-ws");
         let saved = Config::load(&app.paths.config_file()).unwrap();
         assert_eq!(saved.permissions.dsh_preset, before);
         assert_eq!(saved.permissions.approval, "auto_allow");
         assert!(!saved.permissions.allow_write);
-        assert_eq!(saved.permissions.workspace, "/tmp/mt-ws");
+        assert_eq!(saved.permissions.workspace, "/tmp/rmat-ws");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3943,7 +3932,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_command_exports_local_session_to_user_path() {
-        let root = std::env::temp_dir().join(format!("mt-app-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-app-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4072,7 +4061,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_dsh_for_exit_requests_cancel_then_quits_on_event() {
-        let root = std::env::temp_dir().join(format!("mt-app-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-app-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4124,8 +4113,8 @@ mod tests {
         let loaded = app.store.load(&app.local_session.id).unwrap().unwrap();
         assert_eq!(loaded.project_path, proj_a);
         let session_id = app.local_session.id.clone();
-        let file_a = root.join("projA").join(".mt").join("sessions").join(format!("{session_id}.json"));
-        assert!(file_a.exists(), "项目 A 会话应保存到项目目录 .mt/sessions");
+        let file_a = root.join("projA").join(".rmat").join("sessions").join(format!("{session_id}.json"));
+        assert!(file_a.exists(), "项目 A 会话应保存到项目目录 .rmat/sessions");
 
         // 新建同后端会话继承项目地址；再改为项目 B
         app.local_generating = true;
@@ -4141,12 +4130,12 @@ mod tests {
         let saved_b = app.store.load(&app.local_session.id).unwrap().unwrap();
         assert_eq!(saved_b.project_path, proj_b);
         let file_b =
-            root.join("projB").join(".mt").join("sessions").join(format!("{}.json", app.local_session.id));
-        assert!(file_b.exists(), "项目 B 会话应保存到项目 B 目录 .mt/sessions");
+            root.join("projB").join(".rmat").join("sessions").join(format!("{}.json", app.local_session.id));
+        assert!(file_b.exists(), "项目 B 会话应保存到项目 B 目录 .rmat/sessions");
         assert!(
             !root
                 .join("projA")
-                .join(".mt")
+                .join(".rmat")
                 .join("sessions")
                 .join(format!("{}.json", app.local_session.id))
                 .exists()
@@ -4157,7 +4146,7 @@ mod tests {
         dsh_msgs.push(Message::assistant("远程回答"));
         let dsh = Session::dsh_cache("session-proj-b", "远程项目 B", "demo/m", &proj_b, dsh_msgs, None);
         app.store.save(&dsh).unwrap();
-        assert!(root.join("projB").join(".mt").join("sessions").join("session-proj-b.json").exists());
+        assert!(root.join("projB").join(".rmat").join("sessions").join("session-proj-b.json").exists());
         app.refresh_local_sessions();
         app.rebuild_history_entries();
 
@@ -4204,15 +4193,15 @@ mod tests {
         dsh_app.save_dsh_cache();
         let cached = dsh_app.store.load("sid-p").unwrap().unwrap();
         assert_eq!(cached.project_path, remote_old);
-        assert!(root2.join("remote-old").join(".mt").join("sessions").join("sid-p.json").exists());
+        assert!(root2.join("remote-old").join(".rmat").join("sessions").join("sid-p.json").exists());
         dsh_app.execute_command("project", &remote_new);
         assert_eq!(dsh_app.current_project_path(), remote_new);
         assert!(dsh_app.dsh_active_session.is_none(), "切换 DSH 项目后应重置活动会话到新项目");
         assert!(dsh_app.dsh_messages.is_empty());
-        assert!(root2.join("remote-new").join(".mt").join("sessions").exists());
+        assert!(root2.join("remote-new").join(".rmat").join("sessions").exists());
         let cached = dsh_app.store.load("sid-p").unwrap().unwrap();
         assert_eq!(cached.project_path, remote_old, "旧会话缓存保留在旧项目目录");
-        assert!(!root2.join("remote-new").join(".mt").join("sessions").join("sid-p.json").exists());
+        assert!(!root2.join("remote-new").join(".rmat").join("sessions").join("sid-p.json").exists());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
     }
@@ -4298,7 +4287,7 @@ mod tests {
 
     #[test]
     fn workspace_state_restores_backend_project_and_conversation() {
-        let root = std::env::temp_dir().join(format!("mt-restore-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-restore-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let proj = root.join("restore-proj");
@@ -4449,11 +4438,6 @@ mod tests {
 
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Terminal);
-        app.terminal.scroll = 0;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.terminal.scroll, 3);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.terminal.scroll, 0);
         app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
         assert_eq!(app.pane_focus, PaneFocus::Input);
 
@@ -4495,8 +4479,7 @@ mod tests {
         for (code, mods) in [
             (KeyCode::Up, KeyModifiers::CONTROL),
             (KeyCode::Down, KeyModifiers::CONTROL),
-            (KeyCode::Up, KeyModifiers::ALT),
-            (KeyCode::Down, KeyModifiers::ALT),
+            (KeyCode::Left, KeyModifiers::ALT),
             (KeyCode::Right, KeyModifiers::ALT),
         ] {
             app.handle_editor_key(KeyEvent::new(code, mods));
@@ -4505,6 +4488,13 @@ mod tests {
         assert_eq!(app.think_scroll, 0);
         assert_eq!(app.tool_scroll, 2);
         assert_eq!(app.overlay, None);
+        // Alt+↑/↓：历史命令面板（写入输入框）与最近有效命令面板（执行）
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4545,56 +4535,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
-    async fn terminal_routes_input_and_executes_system_commands_in_project() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let root = std::env::temp_dir().join(format!("mt-term-test-{}", uuid::Uuid::new_v4()));
-        let paths = Paths::for_test(&root);
-        paths.ensure().unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(paths, Config::default(), tx);
-        let project = root.join("proj");
-        let project_str = project.to_string_lossy().to_string();
-        app.execute_command("project", &project_str);
-        assert_eq!(app.terminal.cwd, project);
-
-        // 终端聚焦时输入路由到终端编辑器，不修改主输入框
-        app.editor.set_text("main-text");
-        app.pane_focus = PaneFocus::Terminal;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
-        assert_eq!(app.editor.text, "main-text");
-        assert_eq!(app.terminal.editor.text, "echo ok");
-
-        app.handle_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.terminal.running);
-        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap().unwrap();
-        match event {
-            AppEvent::TerminalDone { seq, exit_code, success, stdout, stderr, .. } => {
-                assert!(exit_code == Some(0));
-                assert!(success);
-                assert!(stdout.contains("ok"));
-                assert!(stderr.is_empty());
-                app.handle_terminal_done(seq, exit_code, stdout, stderr, success);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        assert!(!app.terminal.running);
-        assert!(
-            app.terminal
-                .lines
-                .iter()
-                .any(|line| { matches!(line.kind, TerminalLineKind::Output) && line.text.contains("ok") })
-        );
-        assert_eq!(app.terminal.cwd, project);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     #[test]
     fn non_ascii_ime_input_works_with_modifiers_in_input_and_terminal() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -4602,13 +4542,8 @@ mod tests {
         // IME 提交的非 ASCII 字符即使带 Ctrl/Alt/Shift 修饰也不能被当作快捷键丢弃
         app.handle_editor_key(KeyEvent::new(KeyCode::Char('中'), KeyModifiers::ALT));
         assert_eq!(app.editor.text, "中");
-        app.pane_focus = PaneFocus::Terminal;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('文'), KeyModifiers::CONTROL));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('测'), KeyModifiers::SHIFT));
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('试'), KeyModifiers::NONE));
-        assert_eq!(app.terminal.editor.text, "文测试");
+        // 系统终端内的中文输入由 PTY 测试覆盖；此处确认主输入框不受影响
         assert_eq!(app.editor.text, "中");
-        app.pane_focus = PaneFocus::Input;
         app.handle_editor_key(KeyEvent::new(KeyCode::Char('好'), KeyModifiers::SHIFT));
         assert_eq!(app.editor.text, "中好");
         let _ = std::fs::remove_dir_all(&root);

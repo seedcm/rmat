@@ -21,7 +21,7 @@ impl Role {
     pub fn label(self) -> &'static str {
         match self {
             Role::User => "你",
-            Role::Assistant => "MT",
+            Role::Assistant => "RMAT",
             Role::System => "提示",
         }
     }

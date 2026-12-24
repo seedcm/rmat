@@ -130,11 +130,20 @@ pub struct SessionMeta {
     pub preview: String,
 }
 
+/// 旧版本使用 <项目>/.mt 保存会话/明细/导出；首次访问时迁移到 <项目>/.rmat。
+pub fn migrate_legacy_project_dir(root: &Path) {
+    let new_dir = root.join(".rmat");
+    let old_dir = root.join(".mt");
+    if !new_dir.exists() && old_dir.exists() {
+        let _ = fs::rename(&old_dir, &new_dir);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     /// 全局会话目录：未设置项目地址的会话保存在这里。
     dir: PathBuf,
-    /// 已登记的项目根目录列表（实际会话保存在 <project>/.mt/sessions）。
+    /// 已登记的项目根目录列表（实际会话保存在 <project>/.rmat/sessions）。
     registry_file: PathBuf,
 }
 
@@ -204,30 +213,32 @@ impl SessionStore {
         }
     }
 
-    /// 严格按用户设置的项目地址创建项目目录及其 .mt/sessions。
+    /// 严格按用户设置的项目地址创建项目目录及其 .rmat/sessions。
     pub fn ensure_project(&self, project_path: &str) -> Result<()> {
         let real = real_project_path(project_path, true).map_err(|e| anyhow::anyhow!(e))?;
         if real.is_empty() {
             return Ok(());
         }
         let root = PathBuf::from(&real);
+        migrate_legacy_project_dir(&root);
         let dir = Self::project_sessions_dir(&root);
         fs::create_dir_all(&dir)
             .with_context(|| format!("创建项目目录失败：{}（请检查项目地址是否可写）", dir.display()))?;
         // 为项目创建保存每个对话详细内容的文件夹。
-        let _ = fs::create_dir_all(root.join(".mt").join("conversations"));
+        let _ = fs::create_dir_all(root.join(".rmat").join("conversations"));
         self.remember_project(&root);
         Ok(())
     }
 
     fn project_sessions_dir(root: &Path) -> PathBuf {
-        root.join(".mt").join("sessions")
+        root.join(".rmat").join("sessions")
     }
 
     fn target_dir(&self, session: &Session) -> PathBuf {
         resolve_project_path(&session.project_path)
             .map(|root| {
                 let root = fs::canonicalize(&root).unwrap_or(root);
+                migrate_legacy_project_dir(&root);
                 Self::project_sessions_dir(&root)
             })
             .unwrap_or_else(|| self.dir.clone())
@@ -284,6 +295,7 @@ impl SessionStore {
     /// 从指定项目目录读取会话（用于状态文件中的项目地址提示）。
     pub fn load_from_project(&self, id: &str, project_path: &str) -> Result<Option<Session>> {
         let Some(root) = resolve_project_path(project_path) else { return Ok(None) };
+        migrate_legacy_project_dir(&root);
         let dir = Self::project_sessions_dir(&root);
         let Some(path) = Self::path_in(&dir, id) else { return Ok(None) };
         let mut session = Self::read_session_file(&path, id)?;
@@ -296,7 +308,7 @@ impl SessionStore {
         Ok(session)
     }
 
-    /// 保存会话：设置了项目地址的会话严格保存到 <项目>/.mt/sessions；否则保存到全局目录。
+    /// 保存会话：设置了项目地址的会话严格保存到 <项目>/.rmat/sessions；否则保存到全局目录。
     pub fn save(&self, session: &Session) -> Result<()> {
         let target_dir = self.target_dir(session);
         let Some(path) = Self::path_in(&target_dir, &session.id) else {
@@ -344,7 +356,7 @@ impl SessionStore {
         for dir in self.candidate_dirs() {
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             let project_root = if dir.file_name().and_then(|s| s.to_str()) == Some("sessions")
-                && dir.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some(".mt")
+                && dir.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some(".rmat")
             {
                 dir.parent().and_then(Path::parent).map(Path::to_path_buf)
             } else {
@@ -420,21 +432,11 @@ impl SessionStore {
 
 pub fn load_history(path: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
-    let Ok(mut items) = serde_json::from_str::<Vec<String>>(&text) else { return Vec::new() };
-    if items.len() > 200 {
-        let start = items.len() - 200;
-        items.drain(0..start);
-    }
-    items
+    serde_json::from_str::<Vec<String>>(&text).unwrap_or_default()
 }
 
 pub fn save_history(path: &Path, history: &[String]) -> Result<()> {
-    let mut items: Vec<String> = history.to_vec();
-    if items.len() > 200 {
-        let start = items.len() - 200;
-        items.drain(0..start);
-    }
-    let text = serde_json::to_string_pretty(&items)?;
+    let text = serde_json::to_string_pretty(history)?;
     write_private_atomic(path, text.as_bytes(), 0o600)
 }
 
@@ -444,7 +446,7 @@ mod tests {
 
     #[test]
     fn session_store_roundtrip_and_title() {
-        let root = std::env::temp_dir().join(format!("mt-session-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-session-test-{}", uuid::Uuid::new_v4()));
         let store = SessionStore::new(root.join("sessions"));
         let mut s = Session::new("strata", "qwen4");
         let project = root.join("demo-project");
@@ -456,8 +458,8 @@ mod tests {
         assert_eq!(s.title, "帮我看看 Rust 项目里的测试情况如何");
         s.touch();
         store.save(&s).unwrap();
-        let project_file = project.join(".mt").join("sessions").join(format!("{}.json", s.id));
-        assert!(project_file.exists(), "项目会话应保存在项目目录 .mt/sessions 下");
+        let project_file = project.join(".rmat").join("sessions").join(format!("{}.json", s.id));
+        assert!(project_file.exists(), "项目会话应保存在项目目录 .rmat/sessions 下");
         assert!(!root.join("sessions").join(format!("{}.json", s.id)).exists());
         let loaded = store.load(&s.id).unwrap().unwrap();
         assert_eq!(loaded.messages.len(), 2);
@@ -471,7 +473,7 @@ mod tests {
         s.project_path = project2.to_string_lossy().to_string();
         store.save(&s).unwrap();
         assert!(!project_file.exists());
-        assert!(project2.join(".mt").join("sessions").join(format!("{}.json", s.id)).exists());
+        assert!(project2.join(".rmat").join("sessions").join(format!("{}.json", s.id)).exists());
         let moved = store.load_from_project(&s.id, &s.project_path).unwrap().unwrap();
         assert_eq!(moved.project_path, s.project_path);
         let cached = Session::dsh_cache(
@@ -499,15 +501,32 @@ mod tests {
     }
 
     #[test]
-    fn history_is_capped_at_200() {
-        let root = std::env::temp_dir().join(format!("mt-history-test-{}", uuid::Uuid::new_v4()));
+    fn history_preserves_all_submitted_commands() {
+        let root = std::env::temp_dir().join(format!("rmat-history-test-{}", uuid::Uuid::new_v4()));
         let file = root.join("history.json");
         let items: Vec<String> = (0..250).map(|i| format!("prompt {i}")).collect();
         save_history(&file, &items).unwrap();
         let loaded = load_history(&file);
-        assert_eq!(loaded.len(), 200);
-        assert_eq!(loaded.first().unwrap(), "prompt 50");
+        assert_eq!(loaded.len(), 250);
+        assert_eq!(loaded.first().unwrap(), "prompt 0");
         assert_eq!(loaded.last().unwrap(), "prompt 249");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_mt_project_directory() {
+        let root = std::env::temp_dir().join(format!("rmat-migrate-test-{}", uuid::Uuid::new_v4()));
+        let project = root.join("proj");
+        std::fs::create_dir_all(project.join(".mt").join("sessions")).unwrap();
+        std::fs::write(project.join(".mt").join("sessions").join("a.json"), "{}").unwrap();
+        migrate_legacy_project_dir(&project);
+        assert!(!project.join(".mt").exists());
+        assert!(project.join(".rmat").join("sessions").join("a.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

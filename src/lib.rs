@@ -1,4 +1,4 @@
-//! MT (AI-TUI)：本地 Strata + 在线 DSH 的终端 AI 工作台。
+//! RMAT (RUST-MY-AI-TUI)：本地 Strata + 在线 DSH 的终端 AI 工作台。
 
 pub mod app;
 pub mod cli;

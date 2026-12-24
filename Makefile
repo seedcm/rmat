@@ -1,6 +1,6 @@
 .PHONY: build release test fmt lint check install uninstall clean demo
 
-BIN := mt
+BIN := rmat
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
@@ -23,13 +23,14 @@ check: fmt lint test
 
 install: release
 	install -Dm755 target/release/$(BIN) $(BINDIR)/$(BIN)
-	@echo "installed: $(BINDIR)/$(BIN)"
+	install -Dm755 target/release/rmat-demo $(BINDIR)/rmat-demo
+	@echo "installed: $(BINDIR)/$(BIN) (+ rmat-demo)"
 
 uninstall:
-	rm -f $(BINDIR)/$(BIN)
+	rm -f $(BINDIR)/$(BIN) $(BINDIR)/rmat-demo
 
 demo:
-	python3 scripts/demo-mock.py --port 18082
+	cargo run --bin rmat-demo -- --port 18082
 
 clean:
 	cargo clean

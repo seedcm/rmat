@@ -220,7 +220,7 @@ impl App {
                             json!({
                                 "role": "system",
                                 "content": format!(
-                                    "你正在参与 MT 多模型并行任务（{} · {}）。请直接、完整地回答用户任务，不要调用工具；回答将作为并行结果返回给用户。",
+                                    "你正在参与 RMAT 多模型并行任务（{} · {}）。请直接、完整地回答用户任务，不要调用工具；回答将作为并行结果返回给用户。",
                                     label, endpoint.model
                                 )
                             }),
@@ -882,7 +882,7 @@ mod tests {
     use super::*;
 
     fn test_app() -> (App, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("mt-models-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-models-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

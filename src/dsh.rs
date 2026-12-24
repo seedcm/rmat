@@ -626,7 +626,7 @@ impl DshClient {
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(6))
-            .user_agent(format!("mt/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("rmat/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| DshError::Other(format!("初始化 DSH HTTP 客户端失败：{e}")))?;
         Ok(Arc::new(Self {
@@ -1114,7 +1114,7 @@ impl DshClient {
         loop {
             if started.elapsed() > wait_timeout {
                 return Err(DshError::Other(format!(
-                    "等待在线 DSH 完成超时（{} 秒）。可在 DSH Web 中查看会话，或在 MT 中按 Esc 取消。",
+                    "等待在线 DSH 完成超时（{} 秒）。可在 DSH Web 中查看会话，或在 RMAT 中按 Esc 取消。",
                     wait_timeout.as_secs()
                 )));
             }

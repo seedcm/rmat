@@ -13,8 +13,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
-    App, DshConnStatus, ModelStatusEntry, ModelStatusTone, OverlayKind, PaneFocus, TerminalLineKind,
-    ToastLevel, UiRects,
+    App, DshConnStatus, ModelStatusEntry, ModelStatusTone, OverlayKind, PaneFocus, ToastLevel, UiRects,
 };
 use crate::config::{BackendKind, format_clock_secs, format_duration_ms, format_timestamp_secs, now_millis};
 use crate::model::{Message, MessageStats, RequestTiming, Role, TokenTotals, ToolCallStatus, request_timing};
@@ -76,6 +75,7 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::ThinkingDetail) => overlays::draw_thinking_detail(frame, app, p),
         Some(OverlayKind::ToolDetail) => overlays::draw_tool_detail(frame, app, p),
         Some(OverlayKind::QueueQuick) => overlays::draw_queue_picker(frame, app, p),
+        Some(OverlayKind::RecentCommands) => overlays::draw_recent_commands(frame, app, p),
         None => {}
     }
 }
@@ -403,21 +403,53 @@ fn draw_thinking_pane(frame: &mut Frame, rect: Rect, messages: &[Message], app: 
     app.think_scroll = scroll;
 }
 
+fn vt_color(color: vt100::Color, default: Color) -> Color {
+    match color {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(idx) => match idx {
+            0 => Color::Black,
+            1 => Color::Red,
+            2 => Color::Green,
+            3 => Color::Yellow,
+            4 => Color::Blue,
+            5 => Color::Magenta,
+            6 => Color::Cyan,
+            7 => Color::Gray,
+            8 => Color::DarkGray,
+            9 => Color::LightRed,
+            10 => Color::LightGreen,
+            11 => Color::LightYellow,
+            12 => Color::LightBlue,
+            13 => Color::LightMagenta,
+            14 => Color::LightCyan,
+            15 => Color::White,
+            other => Color::Indexed(other),
+        },
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
 fn draw_terminal_pane(frame: &mut Frame, rect: Rect, app: &mut App, p: &Palette, expanded: bool) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
     let focused = expanded || app.pane_focus == PaneFocus::Terminal;
+    if focused && !app.terminal.started {
+        app.ensure_terminal_started();
+    }
     let border = if focused { p.accent2 } else { p.border };
+    let shell = app.terminal.title_shell();
     let cwd =
-        truncate_display(&app.terminal.cwd.display().to_string(), rect.width.saturating_sub(20) as usize);
-    let running = if app.terminal.running {
-        format!(" · {} 运行中…", spinner_frame(app.tick))
-    } else {
-        String::new()
-    };
+        truncate_display(&app.terminal.cwd.display().to_string(), rect.width.saturating_sub(26) as usize);
     let marker = if focused { "▶ " } else { "" };
-    let title = format!(" {marker}系统命令行 · {cwd}{running} ");
+    let title = if !app.terminal.started {
+        format!(" {marker}系统命令行 · 系统终端（聚焦启动） ")
+    } else if let Some(code) = app.terminal.exited {
+        let code_text = code.map(|c| format!("[{c}]")).unwrap_or_default();
+        format!(" {marker}系统命令行 · {shell} · 已退出{code_text}（Enter 重启） ")
+    } else {
+        format!(" {marker}系统命令行 · {shell} · {cwd} ")
+    };
     let title = truncate_display(&title, rect.width.saturating_sub(2) as usize);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -430,68 +462,92 @@ fn draw_terminal_pane(frame: &mut Frame, rect: Rect, app: &mut App, p: &Palette,
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let width = inner.width as usize;
-    let input_h = 1usize.min(inner.height as usize);
-    let output_h = (inner.height as usize).saturating_sub(input_h);
-    if output_h > 0 {
-        let mut out_lines: Vec<Line<'static>> = Vec::new();
-        for line in &app.terminal.lines {
-            let style = match line.kind {
-                TerminalLineKind::Command => {
-                    Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD)
-                }
-                TerminalLineKind::Output => Style::default().fg(p.text).bg(p.bg),
-                TerminalLineKind::Error => Style::default().fg(p.red).bg(p.bg),
-                TerminalLineKind::Info => {
-                    Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC)
-                }
-            };
-            for raw in line.text.split('\n') {
-                if raw.is_empty() {
-                    out_lines.push(Line::from(""));
+    if !app.terminal.started || app.terminal.screen().is_none() {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                " 系统终端尚未启动",
+                Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                " 聚焦本窗口（Alt+4 / Shift+←→ / 点击）或直接输入即可启动当前系统登录 Shell 终端",
+                Style::default().fg(p.muted).bg(p.bg),
+            )),
+            Line::from(Span::styled(
+                " 支持全部系统命令、原生 Tab 补全、中文输入、交互式程序（vim/htop/ssh 等）与持久 Shell 状态",
+                Style::default().fg(p.muted).bg(p.bg),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.bg)), inner);
+        return;
+    }
+    app.terminal.resize(inner.height, inner.width);
+    let cursor_visible = focused && app.terminal.exited.is_none() && app.terminal.scroll == 0;
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
+    if let Some(screen) = app.terminal.screen() {
+        let (cur_row, cur_col) = screen.cursor_position();
+        let show_cursor = cursor_visible && !screen.hide_cursor();
+        for row in 0..inner.height {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut current = String::new();
+            let mut current_style = Style::default().fg(p.text).bg(p.bg);
+            let mut have_style = false;
+            for col in 0..inner.width {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
                     continue;
                 }
-                for part in wrap_line(raw, width) {
-                    out_lines.push(Line::from(Span::styled(part, style)));
+                let symbol = if cell.contents().is_empty() { " " } else { cell.contents() };
+                let mut fg = vt_color(cell.fgcolor(), p.text);
+                let mut bg = vt_color(cell.bgcolor(), p.bg);
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
                 }
+                let mut style = Style::default().fg(fg).bg(bg);
+                if cell.bold() {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if cell.dim() {
+                    style = style.add_modifier(Modifier::DIM);
+                }
+                if cell.italic() {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if cell.underline() {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                if show_cursor && row == cur_row && col == cur_col {
+                    style = Style::default().fg(p.bg).bg(p.accent2).add_modifier(Modifier::BOLD);
+                }
+                if !have_style {
+                    current_style = style;
+                    have_style = true;
+                } else if style != current_style {
+                    spans.push(Span::styled(std::mem::take(&mut current), current_style));
+                    current_style = style;
+                }
+                current.push_str(symbol);
             }
+            if !current.is_empty() {
+                spans.push(Span::styled(current, current_style));
+            }
+            if spans.is_empty() {
+                spans.push(Span::styled(" ".repeat(inner.width as usize), Style::default().bg(p.bg)));
+            }
+            rendered.push(Line::from(spans));
         }
-        let total = out_lines.len();
-        let max_scroll = total.saturating_sub(output_h);
-        let scroll = app.terminal.scroll.min(max_scroll);
-        app.terminal.scroll = scroll;
-        app.terminal.scroll_max = max_scroll;
-        let top = max_scroll.saturating_sub(scroll);
-        let window: Vec<Line<'static>> = out_lines.into_iter().skip(top).take(output_h).collect();
-        let out_rect = Rect::new(inner.x, inner.y, inner.width, output_h as u16);
-        frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.bg)), out_rect);
     }
-    let input_rect = Rect::new(inner.x, inner.y + output_h as u16, inner.width, input_h as u16);
-    let mut spans =
-        vec![Span::styled("$ ", Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD))];
-    let text = app.terminal.editor.text.replace('\n', " ");
-    if focused {
-        let chars: Vec<char> = text.chars().collect();
-        let pos = app.terminal.editor.cursor.min(chars.len());
-        let before: String = chars[..pos].iter().collect();
-        let after: String = chars[pos..].iter().collect();
-        spans.push(Span::styled(before, Style::default().fg(p.text).bg(p.bg)));
-        spans.push(Span::styled("▌", Style::default().fg(p.accent2).bg(p.bg).add_modifier(Modifier::BOLD)));
-        spans.push(Span::styled(after, Style::default().fg(p.text).bg(p.bg)));
-    } else if text.is_empty() {
-        spans.push(Span::styled(
-            "聚焦后可输入系统命令…",
-            Style::default().fg(p.muted).bg(p.bg).add_modifier(Modifier::ITALIC),
-        ));
-    } else {
-        spans.push(Span::styled(text, Style::default().fg(p.text).bg(p.bg)));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(p.bg)), input_rect);
+    frame.render_widget(Paragraph::new(Text::from(rendered)).style(Style::default().bg(p.bg)), inner);
 }
 
 fn draw_too_small(frame: &mut Frame, area: Rect, p: &Palette, app: &App) {
     let lines = vec![
-        Line::from(Span::styled("◆ MT · AI-TUI", Style::default().fg(p.accent).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            "◆ RMAT · RUST-MY-AI-TUI",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
         Line::from(""),
         Line::from(Span::styled(
             format!("终端窗口过小（当前 {}×{}）", area.width, area.height),
@@ -532,26 +588,21 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
     // 品牌区
     if area.height >= 40 {
-        for raw in [
-            "███╗   ███╗ ████████╗",
-            "████╗ ████║ ╚══██╔══╝",
-            "██╔████╔██║    ██║",
-            "██║╚██╔╝██║    ██║",
-            "╚═╝ ╚═╝ ╚═╝    ╚═╝",
-        ] {
+        for raw in ["██▀▀ █▄ ▄█ ▄█▀█▄ ▀█▀", "██▄▄ █ ▀ █ █▀▀▀█  █ ", "██ █ █   █ █   █  █ "]
+        {
             lines.push(Line::from(Span::styled(
                 raw,
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             )));
         }
         lines.push(Line::from(Span::styled(
-            format!("  A I · T U I   v{}", env!("CARGO_PKG_VERSION")),
+            format!("  RUST-MY-AI-TUI v{}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
         )));
     } else {
         lines.push(Line::from(vec![
-            Span::styled("◆ MT", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" · AI-TUI", Style::default().fg(p.muted)),
+            Span::styled("◆ RMAT", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(" · RUST-MY-AI-TUI", Style::default().fg(p.muted)),
         ]));
     }
     lines.push(Line::from(""));
@@ -1979,7 +2030,7 @@ fn build_assistant_message(
     p: &Palette,
     include_reasoning: bool,
 ) {
-    let badge = Span::styled(" ✦ MT ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD));
+    let badge = Span::styled(" ✦ RMAT ", Style::default().fg(p.bg).bg(p.purple).add_modifier(Modifier::BOLD));
     let mut head: Vec<Span<'static>> = vec![badge];
     if let Some(model) = &msg.model
         && !model.trim().is_empty()
@@ -2286,8 +2337,8 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
     let title_style = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
     lines.push(Line::from(vec![
-        Span::styled("◆ MT", title_style),
-        Span::styled("  ·  AI-TUI", Style::default().fg(p.accent2).add_modifier(Modifier::BOLD)),
+        Span::styled("◆ RMAT", title_style),
+        Span::styled("  ·  RUST-MY-AI-TUI", Style::default().fg(p.accent2).add_modifier(Modifier::BOLD)),
         Span::styled("   本地优先的终端 AI 工作台", Style::default().fg(p.muted)),
     ]));
     lines.push(Line::from(""));
@@ -2598,9 +2649,9 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
     let text_rect = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
     if app.editor.is_empty() {
         let placeholder = if app.active_generating() || !app.queue.is_empty() {
-            "给 MT 发消息…  回车加入排队；F10 管理队列 · F9 权限 · ? 帮助"
+            "给 RMAT 发消息…  回车加入排队；F10 管理队列 · F9 权限 · ? 帮助"
         } else {
-            "给 MT 发消息…  输入 / 打开命令 · ? 查看帮助"
+            "给 RMAT 发消息…  输入 / 打开命令 · ? 查看帮助"
         };
         let ph = truncate_display(placeholder, text_rect.width as usize);
         frame.render_widget(
@@ -2689,7 +2740,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         )]
     } else {
         let mut spans =
-            vec![Span::styled(" MT ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD))];
+            vec![Span::styled(" RMAT ", Style::default().fg(p.bg).bg(p.accent).add_modifier(Modifier::BOLD))];
         for mut h in status_hints(app, popup_open) {
             h.style = if h.style == Style::default() {
                 Style::default().fg(p.muted).bg(p.panel_alt)
@@ -2818,8 +2869,12 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     } else {
         "即将执行"
     };
-    let title =
-        format!(" 排队请求 · {} 项 · {} · F10 管理 · Alt+E 编辑 · Alt+` 快捷面板 ", app.queue.len(), state);
+    let title = format!(
+        " 排队请求 · {} 项 · 按 #1→#{} 从上到下执行 · {} · F10 管理 · Alt+E 编辑 · Alt+` 快捷面板 ",
+        app.queue.len(),
+        app.queue.len(),
+        state
+    );
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -2843,7 +2898,7 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         let bg = if is_sel { p.accent } else { p.panel_alt };
         let fg = if is_sel { p.bg } else { p.text };
         let marker = if is_sel { " ▸ " } else { "   " };
-        let number = format!("{:>2}. ", idx + 1);
+        let number = format!("#{:>2} ", idx + 1);
         let prefix_w = UnicodeWidthStr::width(marker) + UnicodeWidthStr::width(number.as_str());
         let now = now_millis();
         let waited = now.saturating_sub(item.created_at).max(0) as u64;

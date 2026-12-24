@@ -32,6 +32,7 @@ impl App {
                 OverlayKind::Commands => self.handle_commands_key(key),
                 OverlayKind::ThinkingDetail | OverlayKind::ToolDetail => self.handle_detail_key(key),
                 OverlayKind::QueueQuick => self.handle_queue_picker_key(key),
+                OverlayKind::RecentCommands => self.handle_recent_commands_key(key),
             }
             return;
         }
@@ -129,7 +130,11 @@ impl App {
             None => {}
         }
         if self.pane_focus == PaneFocus::Terminal {
-            self.terminal.editor.insert_str(&text.replace(['\r', '\n'], " "));
+            self.ensure_terminal_started();
+            if self.terminal.exited.is_none() {
+                let data = self.terminal.paste_bytes(text);
+                self.terminal.send_bytes(&data);
+            }
             return;
         }
         self.pane_focus = PaneFocus::Input;
@@ -151,6 +156,20 @@ impl App {
         if let Some(focus) = self.configured_pane_shortcut(&key) {
             self.focus_pane(focus);
             return;
+        }
+        // Alt+↑/↓（非系统终端焦点）：↑ 历史命令面板（Enter 写入输入框）；↓ 最近有效命令（Enter 执行）
+        if alt && !ctrl && !shift && self.pane_focus != PaneFocus::Terminal {
+            match key.code {
+                KeyCode::Up => {
+                    self.open_input_history_overlay();
+                    return;
+                }
+                KeyCode::Down => {
+                    self.open_recent_commands_overlay();
+                    return;
+                }
+                _ => {}
+            }
         }
         // Shift+←/→：切换焦点；Shift+↑：历史输入内容列表；Shift+↓：所有命令列表
         if shift && !ctrl && !alt {
@@ -174,12 +193,18 @@ impl App {
                 _ => {}
             }
         }
-        // 已取消 Ctrl/Alt + 方向键快捷键
-        if (ctrl || alt) && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) {
+        // 已取消 Ctrl/Alt + 方向键快捷键（系统终端内仍透传给 Shell，如 Ctrl+←/→ 按词移动）
+        if (ctrl || alt)
+            && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)
+            && self.pane_focus != PaneFocus::Terminal
+        {
             return;
         }
-        // 焦点在窗格时按 Esc 回到输入框（不取消生成/不清空输入）
-        if key.code == KeyCode::Esc && self.pane_focus != PaneFocus::Input {
+        // 焦点在窗格时按 Esc 回到输入框（不取消生成/不清空输入）；系统终端 Esc 透传给 Shell
+        if key.code == KeyCode::Esc
+            && self.pane_focus != PaneFocus::Input
+            && self.pane_focus != PaneFocus::Terminal
+        {
             self.pane_focus = PaneFocus::Input;
             return;
         }
@@ -258,7 +283,7 @@ impl App {
                     }
                     _ => {}
                 },
-                PaneFocus::Results | PaneFocus::Terminal => match key.code {
+                PaneFocus::Results => match key.code {
                     KeyCode::Up => {
                         self.scroll_focused_pane(true, PANE_SCROLL_STEP);
                         return;
@@ -269,6 +294,7 @@ impl App {
                     }
                     _ => {}
                 },
+                PaneFocus::Terminal => {}
                 PaneFocus::Input => {}
             }
         }
@@ -278,7 +304,7 @@ impl App {
             && !c.is_ascii()
         {
             if self.pane_focus == PaneFocus::Terminal {
-                self.terminal.editor.insert_char(c);
+                self.handle_terminal_key(key);
             } else {
                 self.pane_focus = PaneFocus::Input;
                 self.editor.insert_char(c);
@@ -286,56 +312,9 @@ impl App {
             }
             return;
         }
-        // 焦点在系统命令行：把编辑键/回车路由到终端输入，不修改主输入框
+        // 焦点在系统终端：所有按键交给 PTY 中的真实 Shell。
         if self.pane_focus == PaneFocus::Terminal {
-            match key.code {
-                KeyCode::Enter => {
-                    self.execute_terminal_command();
-                }
-                KeyCode::Backspace => {
-                    self.terminal.editor.backspace();
-                }
-                KeyCode::Delete => {
-                    self.terminal.editor.delete();
-                }
-                KeyCode::Left => {
-                    self.terminal.editor.move_left();
-                }
-                KeyCode::Right => {
-                    self.terminal.editor.move_right();
-                }
-                KeyCode::Home => {
-                    self.terminal.editor.home();
-                }
-                KeyCode::End => {
-                    self.terminal.editor.end();
-                }
-                KeyCode::PageUp => {
-                    self.terminal.scroll = self.terminal.scroll.saturating_add(10);
-                }
-                KeyCode::PageDown => {
-                    self.terminal.scroll = self.terminal.scroll.saturating_sub(10);
-                }
-                KeyCode::Tab => {
-                    self.complete_terminal_input();
-                }
-                KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
-                    'c' => self.terminal.editor.clear(),
-                    'u' => self.terminal.editor.kill_to_start(),
-                    'k' => self.terminal.editor.kill_to_end(),
-                    'w' => self.terminal.editor.delete_word_back(),
-                    'a' => self.terminal.editor.home(),
-                    'e' => self.terminal.editor.end(),
-                    'h' => {
-                        self.terminal.editor.backspace();
-                    }
-                    _ => {}
-                },
-                KeyCode::Char(c) if !alt => {
-                    self.terminal.editor.insert_char(c);
-                }
-                _ => {}
-            }
+            self.handle_terminal_key(key);
             return;
         }
         // 输入编辑键：焦点回到输入框
@@ -370,12 +349,12 @@ impl App {
             }
             KeyCode::Char('c') if ctrl => self.handle_ctrl_c(),
             KeyCode::Char('q') if ctrl => {
-                self.toast(ToastLevel::Info, "退出快捷键已禁用：请在命令行输入 /quit 退出 MT");
+                self.toast(ToastLevel::Info, "退出快捷键已禁用：请在命令行输入 /quit 退出 RMAT");
             }
             KeyCode::Char('n') if ctrl => self.new_session(),
             KeyCode::Char('d') if ctrl => {
                 if self.editor.is_empty() {
-                    self.toast(ToastLevel::Info, "退出快捷键已禁用：请在命令行输入 /quit 退出 MT");
+                    self.toast(ToastLevel::Info, "退出快捷键已禁用：请在命令行输入 /quit 退出 RMAT");
                 } else if self.editor.delete() {
                     self.menu_selected = 0;
                 }
@@ -589,7 +568,7 @@ impl App {
             self.menu_selected = 0;
             return;
         }
-        self.toast(ToastLevel::Info, "Ctrl+C 不再退出 MT：请在命令行输入 /quit 退出");
+        self.toast(ToastLevel::Info, "Ctrl+C 不再退出 RMAT：请在命令行输入 /quit 退出");
     }
 
     // ───────────────────────────── 退出确认弹层 ─────────────────────────────
@@ -829,17 +808,98 @@ impl App {
                 }
             }
             PaneFocus::Terminal => {
-                if up {
-                    self.terminal.scroll = self.terminal.scroll.saturating_add(step).min(1_000_000);
-                } else {
-                    self.terminal.scroll = self.terminal.scroll.saturating_sub(step);
-                }
+                self.terminal.scroll_by(up, step);
             }
             PaneFocus::Input => {}
         }
     }
 
+    /// 后台定期重读输入历史文件：外部更新或新提交内容都会同步到当前输入框历史。
+    pub(crate) fn refresh_input_history_from_disk(&mut self) {
+        let path = self.paths.history_file();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        let mtime = meta.modified().ok();
+        if mtime.is_some() && mtime == self.history_file_mtime {
+            return;
+        }
+        let loaded = load_history(&path);
+        self.history_file_mtime = mtime;
+        if loaded != self.editor.history {
+            self.editor.history = loaded;
+            self.editor.hist_pos = None;
+        }
+    }
+
+    fn is_valid_history_command(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            !name.is_empty() && find_command(name).is_some()
+        } else {
+            true
+        }
+    }
+
+    pub(crate) fn recent_valid_commands(&self) -> Vec<String> {
+        self.editor.history.iter().filter(|text| Self::is_valid_history_command(text)).cloned().collect()
+    }
+
+    pub(crate) fn open_recent_commands_overlay(&mut self) {
+        self.refresh_input_history_from_disk();
+        let entries = self.recent_valid_commands();
+        if entries.is_empty() {
+            self.toast(ToastLevel::Info, "暂无最近使用过的有效命令");
+            return;
+        }
+        self.recent_commands_selected = entries.len() - 1;
+        self.recent_commands_entries = entries;
+        self.overlay = Some(OverlayKind::RecentCommands);
+        self.pane_focus = PaneFocus::Input;
+    }
+
+    pub(crate) fn handle_recent_commands_key(&mut self, key: KeyEvent) {
+        let len = self.recent_commands_entries.len().max(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.overlay = None;
+                self.pane_focus = PaneFocus::Input;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.recent_commands_selected = self.recent_commands_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.recent_commands_selected = (self.recent_commands_selected + 1).min(len - 1);
+            }
+            KeyCode::PageUp => {
+                self.recent_commands_selected = self.recent_commands_selected.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                self.recent_commands_selected = (self.recent_commands_selected + 8).min(len - 1);
+            }
+            KeyCode::Home => self.recent_commands_selected = 0,
+            KeyCode::End => self.recent_commands_selected = len - 1,
+            KeyCode::Enter => {
+                let Some(cmd) = self.recent_commands_entries.get(self.recent_commands_selected).cloned()
+                else {
+                    return;
+                };
+                self.overlay = None;
+                self.pane_focus = PaneFocus::Input;
+                self.editor.set_text(cmd);
+                self.menu_selected = 0;
+                self.handle_enter();
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn open_input_history_overlay(&mut self) {
+        self.refresh_input_history_from_disk();
         if self.editor.history.is_empty() {
             self.toast(ToastLevel::Info, "暂无历史输入内容");
             return;
@@ -848,6 +908,7 @@ impl App {
         self.input_history_scroll = 0;
         self.input_history_preview_scroll = 0;
         self.overlay = Some(OverlayKind::InputHistory);
+        self.pane_focus = PaneFocus::Input;
     }
 
     fn history_entry_at(&self, display_index: usize) -> Option<&str> {
@@ -895,7 +956,7 @@ impl App {
                     self.menu_selected = 0;
                     self.overlay = None;
                     self.pane_focus = PaneFocus::Input;
-                    self.toast(ToastLevel::Info, "已复制选中的历史输入到输入框");
+                    self.toast(ToastLevel::Info, "已把选中的历史命令写入输入框");
                 }
             }
             _ => {}
@@ -932,6 +993,7 @@ impl App {
                     self.editor.clear();
                     self.menu_selected = 0;
                     self.pane_focus = PaneFocus::Input;
+                    self.push_history(&format!("/{name}"));
                     self.execute_command(name, "");
                 }
             }

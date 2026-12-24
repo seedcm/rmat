@@ -107,7 +107,7 @@ pub(crate) fn local_tool_schemas() -> Vec<Value> {
 
 pub(crate) fn local_tool_system_prompt(root: &Path, agent_mode: bool) -> String {
     let base = format!(
-        "你是 MT 的本地编程助手，可以直接调用工具在用户的真实项目目录中创建、修改文件并执行命令。\n当前项目真实绝对路径：{}\n\n必须遵守：\n1. 当用户要求创建项目、编写文件、修改代码或运行测试时，必须调用 write_file / edit_file / run_command 等工具真正写入硬盘并执行，不能只在回复里输出代码文本或声称无法访问文件系统。\n2. 工具路径使用相对项目根目录的路径（例如 mplayer/Cargo.toml）；所有文件操作都被限制在当前项目目录内。\n3. 写入/修改文件和执行命令前，MT 会按权限设置弹出确认框向用户请求授权；若用户拒绝或补充要求，请尊重并调整方案。\n4. 创建新项目时先确定目录结构，再逐个写入文件；完成后用中文简要报告实际创建/修改的绝对路径、文件列表与命令执行结果。",
+        "你是 RMAT 的本地编程助手，可以直接调用工具在用户的真实项目目录中创建、修改文件并执行命令。\n当前项目真实绝对路径：{}\n\n必须遵守：\n1. 当用户要求创建项目、编写文件、修改代码或运行测试时，必须调用 write_file / edit_file / run_command 等工具真正写入硬盘并执行，不能只在回复里输出代码文本或声称无法访问文件系统。\n2. 工具路径使用相对项目根目录的路径（例如 mplayer/Cargo.toml）；所有文件操作都被限制在当前项目目录内。\n3. 写入/修改文件和执行命令前，RMAT 会按权限设置弹出确认框向用户请求授权；若用户拒绝或补充要求，请尊重并调整方案。\n4. 创建新项目时先确定目录结构，再逐个写入文件；完成后用中文简要报告实际创建/修改的绝对路径、文件列表与命令执行结果。",
         root.display()
     );
     if agent_mode {
@@ -951,7 +951,7 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("mt-{tag}-{}", uuid::Uuid::new_v4()))
+        std::env::temp_dir().join(format!("rmat-{tag}-{}", uuid::Uuid::new_v4()))
     }
 
     fn call(name: &str, args: Value) -> LocalToolCallSpec {
@@ -975,13 +975,16 @@ mod tests {
         assert!(root.join("demo/hello.txt").exists());
         let (out, err) = execute_sync_tool(
             &root,
-            &call("edit_file", json!({"path": "demo/hello.txt", "old_string": "world", "new_string": "MT"})),
+            &call(
+                "edit_file",
+                json!({"path": "demo/hello.txt", "old_string": "world", "new_string": "RMAT"}),
+            ),
         );
         assert!(!err, "{out}");
-        assert_eq!(std::fs::read_to_string(root.join("demo/hello.txt")).unwrap(), "hello\nMT\n");
+        assert_eq!(std::fs::read_to_string(root.join("demo/hello.txt")).unwrap(), "hello\nRMAT\n");
         let (out, err) = execute_sync_tool(&root, &call("read_file", json!({"path": "demo/hello.txt"})));
         assert!(!err, "{out}");
-        assert!(out.contains("hello") && out.contains("MT"));
+        assert!(out.contains("hello") && out.contains("RMAT"));
         let (out, err) = execute_sync_tool(&root, &call("list_dir", json!({"path": "demo"})));
         assert!(!err, "{out}");
         assert!(out.contains("hello.txt"));
@@ -1053,7 +1056,7 @@ mod tests {
             tool_calls: vec![ChatToolCall {
                 id: "call_1".into(),
                 name: "write_file".into(),
-                arguments: json!({"path": "demo/hello.txt", "content": "hi MT"}).to_string(),
+                arguments: json!({"path": "demo/hello.txt", "content": "hi RMAT"}).to_string(),
             }],
             ..Default::default()
         };
@@ -1062,7 +1065,7 @@ mod tests {
         assert!(app.approval_queue.iter().any(|a| a.local_call_id.is_some()));
         assert!(!project.join("demo/hello.txt").exists(), "审批前不得写入磁盘");
         app.resolve_front_approval(true);
-        assert_eq!(std::fs::read_to_string(project.join("demo/hello.txt")).unwrap(), "hi MT");
+        assert_eq!(std::fs::read_to_string(project.join("demo/hello.txt")).unwrap(), "hi RMAT");
         assert!(
             app.local_session
                 .messages

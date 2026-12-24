@@ -206,7 +206,7 @@ mod tests {
     use super::*;
 
     fn test_app() -> (App, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("mt-selection-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-selection-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -266,6 +266,69 @@ mod tests {
         app.editor.clear();
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text, "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod history_panel_tests {
+    use super::*;
+    use crate::session::save_history;
+
+    fn test_app() -> (App, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("rmat-history-panel-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        (App::new(paths, Config::default(), tx), root)
+    }
+
+    #[test]
+    fn alt_up_down_history_panels_and_background_reload() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        // 模拟后台写入的历史文件（包含有效斜杠命令、无效斜杠命令与普通消息）
+        let file = app.paths.history_file();
+        save_history(&file, &["/help".into(), "/unknown".into(), "你好 RMAT".into(), "/queue".into()])
+            .unwrap();
+        // 修改时间确保与启动时不同
+        app.history_file_mtime = None;
+        app.strata_last_probe = Some(Instant::now());
+        app.on_tick();
+        assert_eq!(app.editor.history.len(), 4);
+        assert_eq!(app.recent_valid_commands(), vec!["/help", "你好 RMAT", "/queue"]);
+
+        // Alt+↑：历史命令面板；Enter 写入输入框但不执行
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        // 最新条目在最前（/queue），第二条为普通消息
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.editor.text, "你好 RMAT");
+        assert!(app.local_session.messages.is_empty(), "Alt+↑ 只写入输入框不发送");
+        assert_eq!(app.pane_focus, PaneFocus::Input);
+
+        // Alt+↓：最近有效命令面板（按执行顺序，已过滤无效 /unknown）
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
+        assert_eq!(app.recent_commands_entries, vec!["/help", "你好 RMAT", "/queue"]);
+        assert_eq!(app.recent_commands_selected, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.recent_commands_selected, 0);
+        // Enter 执行选中的 /help：打开帮助弹层，输入框清空
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Help));
+        assert_eq!(app.editor.text, "");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+
+        // 再次外部更新历史文件，后台 tick 自动加载
+        save_history(&file, &["/help".into(), "新命令".into()]).unwrap();
+        app.history_file_mtime = None;
+        app.strata_last_probe = Some(Instant::now());
+        app.on_tick();
+        assert_eq!(app.editor.history, vec!["/help", "新命令"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

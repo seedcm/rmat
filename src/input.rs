@@ -292,10 +292,6 @@ impl InputEditor {
         if self.history.last().map(|s| s.as_str()) != Some(text) {
             self.history.push(text.to_string());
         }
-        if self.history.len() > 200 {
-            let start = self.history.len() - 200;
-            self.history.drain(0..start);
-        }
         self.hist_pos = None;
         self.draft.clear();
     }

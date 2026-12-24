@@ -1,7 +1,7 @@
 //! 本机硬件探测与模型参数自动推荐。
 //!
 //! 启动时读取 CPU / 内存（`/proc/meminfo`）与 NVIDIA GPU（`nvidia-smi`）。
-//! 推荐值只决定 MT 发送给模型的采样与上下文预算参数，不修改 Strata 自身的启动配置。
+//! 推荐值只决定 RMAT 发送给模型的采样与上下文预算参数，不修改 Strata 自身的启动配置。
 
 use std::process::Stdio;
 use std::time::Duration;

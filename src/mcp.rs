@@ -62,7 +62,7 @@ fn initialize_params() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {},
-        "clientInfo": {"name": "mt-ai-tui", "version": env!("CARGO_PKG_VERSION")}
+        "clientInfo": {"name": "rmat", "version": env!("CARGO_PKG_VERSION")}
     })
 }
 

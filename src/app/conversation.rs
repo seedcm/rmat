@@ -1,4 +1,4 @@
-//! 项目对话明细：在 <项目>/.mt/conversations/<会话ID>/ 保存 conversation.md 与逐轮
+//! 项目对话明细：在 <项目>/.rmat/conversations/<会话ID>/ 保存 conversation.md 与逐轮
 //! round-NNN-*.md 文件，包含用户需求、完整思考过程、工具调用信息与执行结果。
 
 use std::path::PathBuf;
@@ -53,7 +53,10 @@ impl App {
             self.paths.data_dir.join("conversations")
         } else {
             resolve_project_path(&project_path)
-                .map(|root| root.join(".mt").join("conversations"))
+                .map(|root| {
+                    crate::session::migrate_legacy_project_dir(&root);
+                    root.join(".rmat").join("conversations")
+                })
                 .unwrap_or_else(|| self.paths.data_dir.join("conversations"))
         };
         Some(base.join(safe_component(&session_id, 72, "session")))
@@ -320,7 +323,7 @@ mod tests {
     use super::*;
 
     fn test_app() -> (App, PathBuf) {
-        let root = std::env::temp_dir().join(format!("mt-detail-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-detail-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -360,7 +363,7 @@ mod tests {
         app.local_session.messages.push(Message::user("再加一个测试"));
         app.local_session.messages.push(Message::assistant("测试已添加。"));
         let dir = app.write_conversation_detail().unwrap().unwrap();
-        assert_eq!(dir, project.join(".mt").join("conversations").join(&app.local_session.id));
+        assert_eq!(dir, project.join(".rmat").join("conversations").join(&app.local_session.id));
         let conversation = std::fs::read_to_string(dir.join("conversation.md")).unwrap();
         assert!(conversation.contains("创建项目 MPLAYER"));
         assert!(conversation.contains("模型思考过程"));

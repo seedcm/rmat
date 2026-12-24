@@ -559,8 +559,11 @@ impl App {
                 Ok(path) => self.toast(ToastLevel::Success, format!("聊天记录已保存：{}", path.display())),
                 Err(e) => self.toast(ToastLevel::Error, format!("保存聊天记录失败：{e}")),
             },
-            AppEvent::TerminalDone { seq, command: _, exit_code, stdout, stderr, success } => {
-                self.handle_terminal_done(seq, exit_code, stdout, stderr, success);
+            AppEvent::TerminalBytes { data } => {
+                self.handle_terminal_bytes(&data);
+            }
+            AppEvent::TerminalExit => {
+                self.handle_terminal_exit();
             }
             AppEvent::QuitAfterStop => {
                 self.quit_waiting = false;

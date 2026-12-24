@@ -1,6 +1,6 @@
 //! 内嵌的 Strata 控制面：发现 CLI / profile、探测本地推理服务、启停运行时。
 //!
-//! MT 不重新实现推理引擎；它驱动本机已安装的 `strata`（Terminal / Desktop 均可），
+//! RMAT 不重新实现推理引擎；它驱动本机已安装的 `strata`（Terminal / Desktop 均可），
 //! 并通过 Strata 提供的 OpenAI 兼容接口（`/v1/chat/completions`、`/v1/models`）
 //! 完成完全本地的对话。没有网络请求会离开本机。
 

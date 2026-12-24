@@ -65,7 +65,7 @@ pub fn sanitize_filename(title: &str) -> String {
 pub fn default_export_path(title: &str, now_ms: i64) -> String {
     let name = format!("{}-{}.md", sanitize_filename(title), timestamp_slug(now_ms));
     match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join("mt-exports").join(name).to_string_lossy().to_string(),
+        Some(home) => PathBuf::from(home).join("rmat-exports").join(name).to_string_lossy().to_string(),
         None => name,
     }
 }
@@ -146,8 +146,8 @@ fn ensure_export_within_project(root: &Path, target: &Path) -> Result<(), String
 }
 
 /// 按项目地址解析导出路径：
-/// - 未设置项目地址：保持原有行为（默认 ~/mt-exports，相对路径相对 cwd，可自由指定路径）；
-/// - 已设置项目地址：严格限制在项目目录内；空路径 → <项目>/.mt/exports/<标题>-<时间>.md；
+/// - 未设置项目地址：保持原有行为（默认 ~/rmat-exports，相对路径相对 cwd，可自由指定路径）；
+/// - 已设置项目地址：严格限制在项目目录内；空路径 → <项目>/.rmat/exports/<标题>-<时间>.md；
 ///   相对路径相对项目根；绝对路径必须落在项目目录内；越界或通过软链接逃逸会被拒绝。
 pub fn resolve_export_path_in_project(
     raw: &str,
@@ -160,11 +160,12 @@ pub fn resolve_export_path_in_project(
         return Ok(resolve_export_path(raw, title, now_ms));
     };
     let root = resolve_project_path(project).ok_or_else(|| "项目地址为空".to_string())?;
+    crate::session::migrate_legacy_project_dir(&root);
     std::fs::create_dir_all(&root).map_err(|e| format!("创建项目目录失败：{}：{e}", root.display()))?;
     let filename = format!("{}-{}.md", sanitize_filename(title), timestamp_slug(now_ms));
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(lexical_normalize(&root.join(".mt").join("exports").join(filename)));
+        return Ok(lexical_normalize(&root.join(".rmat").join("exports").join(filename)));
     }
     let expanded = if trimmed == "~" {
         std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
@@ -229,7 +230,7 @@ pub fn render_markdown(
                 out.push_str("\n\n");
             }
             Role::Assistant => {
-                out.push_str("## MT\n\n");
+                out.push_str("## RMAT\n\n");
                 let mut meta: Vec<String> = Vec::new();
                 if let Some(m) = msg.model.as_deref().filter(|m| !m.trim().is_empty()) {
                     meta.push(format!("模型：{m}"));
@@ -315,7 +316,7 @@ pub fn render_plain(
                 }
             }
             Role::Assistant => {
-                out.push_str("\n[MT]");
+                out.push_str("\n[RMAT]");
                 if let Some(m) = msg.model.as_deref().filter(|m| !m.trim().is_empty()) {
                     out.push_str(&format!(" ({m})"));
                 }
@@ -430,7 +431,7 @@ mod tests {
         assert!(md.contains("## 你"));
         assert!(md.contains("提交："));
         assert!(md.contains("总耗时："));
-        assert!(md.contains("## MT"));
+        assert!(md.contains("## RMAT"));
         assert!(md.contains("> **思考过程**"));
         assert!(md.contains("先思考"));
         assert!(md.contains("工具调用"));
@@ -452,7 +453,7 @@ mod tests {
 
     #[test]
     fn resolves_user_paths_and_extensions() {
-        let root = std::env::temp_dir().join(format!("mt-export-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-export-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("chat");
         let resolved = resolve_export_path(file.to_str().unwrap(), "标题", 0);
@@ -471,7 +472,7 @@ mod tests {
 
     #[test]
     fn exports_to_disk_with_private_permissions() {
-        let root = std::env::temp_dir().join(format!("mt-export-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-export-test-{}", uuid::Uuid::new_v4()));
         let path = root.join("nested").join("chat.md");
         let msgs = sample_messages();
         let written = export_chat_to_path(
@@ -504,12 +505,12 @@ mod tests {
 
     #[test]
     fn project_export_paths_stay_within_project() {
-        let root = std::env::temp_dir().join(format!("mt-export-proj-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-export-proj-test-{}", uuid::Uuid::new_v4()));
         let proj = root.join("myproj");
         std::fs::create_dir_all(&proj).unwrap();
         let p = proj.to_string_lossy().to_string();
         let default = resolve_export_path_in_project("", "标题", 0, Some(&p)).unwrap();
-        assert!(default.starts_with(proj.join(".mt").join("exports")));
+        assert!(default.starts_with(proj.join(".rmat").join("exports")));
         assert!(default.extension().and_then(|e| e.to_str()) == Some("md"));
         let relative = resolve_export_path_in_project("notes/chat.txt", "t", 0, Some(&p)).unwrap();
         assert_eq!(relative, proj.join("notes").join("chat.txt"));
@@ -517,7 +518,7 @@ mod tests {
         let resolved = resolve_export_path_in_project(inner_abs.to_str().unwrap(), "t", 0, Some(&p)).unwrap();
         assert_eq!(resolved, inner_abs);
         assert!(resolve_export_path_in_project("../escape.md", "t", 0, Some(&p)).is_err());
-        assert!(resolve_export_path_in_project("/tmp/mt-escape.md", "t", 0, Some(&p)).is_err());
+        assert!(resolve_export_path_in_project("/tmp/rmat-escape.md", "t", 0, Some(&p)).is_err());
         let dir = resolve_export_path_in_project(proj.join("outdir").to_str().unwrap(), "t", 0, Some(&p));
         assert!(dir.unwrap().starts_with(&proj));
         let _ = std::fs::remove_dir_all(&root);

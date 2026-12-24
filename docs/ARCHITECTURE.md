@@ -1,11 +1,11 @@
-# MT (AI-TUI) 架构说明（v0.3）
+# RMAT (RUST-MY-AI-TUI) 架构说明（v0.10）
 
 ## 1. 设计目标
 
 - **本地优先**：默认后端是本地 Strata；只有主动登录 DSH、切换到在线模型提供方或显式配置远程提供方后才会访问远端。
-- **控制面而非重复造轮子**：MT 不内嵌推理引擎或模型权重；驱动本机 Strata，并把任何 OpenAI 兼容服务（在线或本地）视为可插拔提供方。
+- **控制面而非重复造轮子**：RMAT 不内嵌推理引擎或模型权重；驱动本机 Strata，并把任何 OpenAI 兼容服务（在线或本地）视为可插拔提供方。
 - **资源自适应**：启动时探测硬件并按显存档位推荐模型参数，写入配置；用户可随时手动覆盖。
-- **权限可控**：为在线 DSH 会话设定权限预设、审批策略、工具类别与工作区范围；权限预设通过主机 `/permission` 强制应用，审批请求在 MT 内弹出确认菜单。
+- **权限可控**：为在线 DSH 会话设定权限预设、审批策略、工具类别与工作区范围；权限预设通过主机 `/permission` 强制应用，审批请求在 RMAT 内弹出确认菜单。
 - **可排队、可回看、可带走**：模型运行中可继续提交需求，按编号排队并自动续跑；历史会话与 DSH 缓存可预览、离线查看；当前会话可重命名并可导出到用户指定路径；侧栏实时展示本机硬件占用。
 
 ## 2. 模块一览
@@ -13,11 +13,12 @@
 ```
 src/
 ├── main.rs        入口：SIGPIPE 处理、clap 解析 → cli::run
+├── bin/rmat-demo.rs  Rust 实现的 Strata 兼容离线演示 Mock（/v1/models、/v1/status、SSE、/user/balance）
 ├── cli.rs         TUI 启动与 doctor / login / ask 子命令
 ├── tui.rs         终端初始化、EventStream + mpsc + tick 循环、清理
 ├── app.rs         App 状态、构造、硬件/参数、提供方、Strata、DSH、历史、命令入口
 ├── app/
-│   ├── keys.rs    所有键位处理、输入编辑与 22 个弹层交互
+│   ├── keys.rs    所有键位处理、输入编辑与 23 个弹层交互
 │   ├── events.rs  AppEvent 处理（本地流/DSH/审批/导出/监控/重命名）
 │   ├── queue.rs   排队、自动续跑、编辑/排序/删除、DSH 审批弹窗与回传
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
@@ -31,8 +32,7 @@ src/
 │   ├── selection.rs    思考/工具窗格选择、详情弹层与可配置聚焦快捷键
 │   ├── thinking.rs     思考折叠、历史对话选择与定位高亮
 │   ├── restore.rs      启动自动恢复与退出状态持久化
-│   ├── terminal.rs     系统命令行状态与 shell 执行
-│   ├── terminal_complete.rs 系统命令行 TAB 补全（命令、PATH、文件/目录与中文路径）
+│   ├── terminal.rs     真实 PTY 系统终端（portable-pty + vt100、按键编码、回滚、尺寸/生命周期）
 │   └── tools.rs        本地模型工具定义、执行、审批与工具回合状态
 ├── permissions.rs 工具类别分类、权限预设展示与范围判断
 ├── mcp.rs         MCP 客户端（stdio/HTTP JSON-RPC、tools/list 与 tools/call）
@@ -44,7 +44,7 @@ src/
 ├── config.rs      配置、路径、DshAccount、BackendKind、ModelParams、ProviderConfig、PermissionsConfig
 ├── theme.rs       aurora / ember / mono 三套配色
 ├── model.rs       Message / MessageStats / TokenTotals / 需求计时、DSH 事件→消息、上下文预算裁剪
-├── session.rs     会话持久化（项目 .mt/sessions / 全局、迁移、DSH 缓存）、输入历史
+├── session.rs     会话持久化（项目 .rmat/sessions / 全局、迁移、DSH 缓存）、输入历史
 ├── strata.rs      Strata CLI 发现、/v1 探测、runtime start/stop/restart/verify
 ├── openai.rs      OpenAI 兼容流式客户端：SSE 解析、请求参数构造、stream_options 重试
 ├── dsh.rs         DSH /connect 握手、RPC 信封、session/*、commands/execute、permissionPresets/*、account/*
@@ -93,7 +93,7 @@ src/
 - 应用：`set_permission_preset` 调用 `commands/execute` 执行 `/permission <preset>`。
   - 在 F9 中切换预设：立即应用到当前 DSH 会话（有会话且已连接），成功后刷新会话列表；无会话/离线只保存配置并提示新会话生效。
   - `send_dsh`：新会话在创建并选模型后应用预设；已有会话若摘要权限与配置不一致则先应用；应用失败发送 `DshTurnFinished` 错误并中止本次执行（事件处理会把队列暂停）。工作区优先取 `permissions.workspace`，否则 `dsh.default_cwd`。
-  - CLI `mt ask --backend dsh` 同样应用工作区与预设。
+  - CLI `rmat ask --backend dsh` 同样应用工作区与预设。
 - 工具类别：`permissions::classify_tool` 按名称启发式归为 Read / Write / Exec / Network / Other；`category_allowed` 检查开关（Read 恒允许）。`F9` 行 0 预设、行 1 审批策略、行 2–5 类别开关、行 6 工作区（Enter 编辑）。
 - 本地模型工具：`classify_tool` 对 `list_dir/read_file` 归 Read（恒允许且不弹窗），`write_file/edit_file` 归 Write、`run_command` 归 Exec；本地工具在写入/命令前按同一 `app.config.permissions.approval` 与类别开关处理（ask 弹窗、auto_allow 自动批准、auto_deny 自动拒绝），审批弹层复用 `ApprovalQueue` 并以 `local_call_id` 区分 DSH 审批。
 
@@ -121,7 +121,7 @@ src/
    - approval=auto_allow/auto_deny → 自动回传 allowed-once/rejected；
    - approval=ask → 入队 `approval_queue`（VecDeque），弹出 `OverlayKind::Confirm`，支持确认/拒绝/补充要求后重试；多条待确认依次显示。
 4. 回传：`DshClient::resolve_forwarded_event` 使用**事件流 Peer 的 Cookie** 经 `rpc_with_cookie("$events/result")` 发送 `{"clientId","eventId","outcome"}`（主机要求结果必须来自事件流同一 Peer；沿用主 RPC Cookie 会得到 `gateway/interactions-forbidden`）。补充要求：拒绝当前操作，把「原请求 + 【补充要求】…」插入队列最前，当前回合结束时由队列自动重试。
-5. 异常：事件流断开/重连失败发送 `Disconnected`；App 清理待确认弹窗与 Cookie，3 秒后重连；未知 waterfall（如 ask_user_question）由 MT 回传 `next` 委托其它 answerer，不阻塞主机。
+5. 异常：事件流断开/重连失败发送 `Disconnected`；App 清理待确认弹窗与 Cookie，3 秒后重连；未知 waterfall（如 ask_user_question）由 RMAT 回传 `next` 委托其它 answerer，不阻塞主机。
 
 ### 5.7 系统监控
 
@@ -155,7 +155,7 @@ src/
 ### 5.12 退出确认（仅 /quit）
 
 - 退出只能由命令行输入 `/quit`（命令菜单选择亦可）触发 `request_quit`；`Ctrl+Q` / `Ctrl+C` / `Ctrl+D` 均不再退出（前两者/空输入时提示使用 /quit；Ctrl+D 仅删除字符）。空闲且无队列/待审批时直接置 `should_quit`。
-- 若模型正在运行（本地流或 DSH 回合）、队列非空或存在待确认审批：打开 `OverlayKind::Quit`（标题「退出 MT · 模型正在运行」），期间暂停队列（记录 `quit_prev_queue_paused`），防止当前请求结束后继续派发下一条；待确认审批只入队不抢占弹窗。选项：
+- 若模型正在运行（本地流或 DSH 回合）、队列非空或存在待确认审批：打开 `OverlayKind::Quit`（标题「退出 RMAT · 模型正在运行」），期间暂停队列（记录 `quit_prev_queue_paused`），防止当前请求结束后继续派发下一条；待确认审批只入队不抢占弹窗。选项：
   1. **停止模型并退出**（无运行模型时为清空队列并退出）：清空队列/审批；本地生成调用 `cancel_local` 标记为已取消后 `should_quit`；DSH 调用 `stop_dsh_for_exit`：中止本地轮询任务、保存缓存、异步请求 `session/cancel`（最多等待 2 秒），完成后发送 `AppEvent::QuitAfterStop` 再退出（`quit_waiting` 期间显示等待弹层）。
   2. **直接退出**：不发送取消请求，直接 `should_quit`；本地流在 `shutdown` 中止并标记中断，DSH 远端回合可能继续运行。
   3. **取消**：关闭弹层，恢复原队列暂停状态与待确认审批（必要时自动派发下一条）。
@@ -192,8 +192,8 @@ src/
 
 - 状态恢复：`Paths::workspace_file()` 指向数据目录 `workspace.json`（0600），`WorkspaceState { backend, local_session_id, local_project_path, dsh_session_id, dsh_project_path, dsh_title, updated_at }`。`app/restore.rs` 的 `build_restore_plan` 在 App::new 中读取状态并优先恢复保存的后台/会话/项目/DSH 缓存；若保存的是自定义提供方，则沿用 `pending_initial_provider` 在探测完成后切换并恢复；若提供方被禁用/不存在则回退。`save_workspace_state` 在 shutdown、保存本地会话/DSH 缓存、切换后端/会话、项目变更、DSH 创建/载入/重命名、离线打开历史等路径写入状态。
 - 退出保存：`shutdown` 中止后台任务、记录当前请求截至退出的耗时（若仍在生成）、保存本地会话/DSH 缓存、输入历史与 `workspace.json`；直接退出后重启可恢复已知消息，DSH 连接后从远端刷新。DSH 从远端重新载入或轮询刷新消息时，`carry_user_request_timing` 按内容/顺序把本地提交时间与总耗时复制回新的用户消息，避免丢失计时；`DshLoaded / DshCancelDone / DshTurnUpdate` 均调用。
-- 项目路径与目录：`config::real_project_path` 展开 `~`/相对路径、词法折叠 `./..`、解析软链接并返回系统真实绝对路径；设置时立即创建真实项目目录，界面/会话 JSON/`projects.json`/工作目录/本地工具统一使用该路径。`SessionStore` 的 `projects.json` 登记表记录真实项目根；`ensure_project` 创建 `<项目>/.mt/sessions`；`save` 严格写入项目目录（未设置项目则全局 sessions）并清理旧项目/全局副本；`load / list_sessions / delete` 扫描全局 + 所有登记项目目录并按 ID 去重；`load_from_project` 支持按状态文件项目地址提示读取；`register_project` 登记真实路径。
-- 导出项目约束：`export::resolve_export_path_in_project` 在项目已设置时创建项目根、默认 `<项目>/.mt/exports`、相对路径基于项目根、绝对路径必须落在项目内；`lexical_normalize` + `ensure_export_within_project` 校验词法路径与最近已存在祖先的真实路径（防 ../ 与软链接逃逸）。未设置项目时复用原 `resolve_export_path`。`open_save_overlay / spawn_export` 使用当前会话项目地址。
+- 项目路径与目录：`config::real_project_path` 展开 `~`/相对路径、词法折叠 `./..`、解析软链接并返回系统真实绝对路径；设置时立即创建真实项目目录，界面/会话 JSON/`projects.json`/工作目录/本地工具统一使用该路径。`SessionStore` 的 `projects.json` 登记表记录真实项目根；`ensure_project` 创建 `<项目>/.rmat/sessions`；`save` 严格写入项目目录（未设置项目则全局 sessions）并清理旧项目/全局副本；`load / list_sessions / delete` 扫描全局 + 所有登记项目目录并按 ID 去重；`load_from_project` 支持按状态文件项目地址提示读取；`register_project` 登记真实路径。
+- 导出项目约束：`export::resolve_export_path_in_project` 在项目已设置时创建项目根、默认 `<项目>/.rmat/exports`、相对路径基于项目根、绝对路径必须落在项目内；`lexical_normalize` + `ensure_export_within_project` 校验词法路径与最近已存在祖先的真实路径（防 ../ 与软链接逃逸）。未设置项目时复用原 `resolve_export_path`。`open_save_overlay / spawn_export` 使用当前会话项目地址。
 - 项目变更：本地会话切换项目时 `save_local_session` 触发 `SessionStore::save` 迁移文件并删除旧副本；DSH 会话切换项目地址时禁止在运行/载入中修改，先 `save_dsh_cache` 保存旧项目缓存，再清空活动会话/dsh_messages，下一发送在新项目真实路径作为 cwd 创建新 DSH 会话（旧会话保留在历史）。`set_current_project_path` 先调用 `real_project_path(raw, true)` 创建真实目录并解析路径（失败则提示且不改项目），再校验 `ensure_project`。
 - UI：`monitor_lines` 末尾新增「当前时间 MM-DD HH:MM:SS」实时行；思考窗格下方工具面板宽度沿用右栏宽度，高度按 `tool_views.len()*2+2` 自适应（空时 4 行），受右栏保留思考窗格最小高度（6 行或半高）约束，超出时内部滚动到最新。
 
@@ -205,12 +205,13 @@ src/
 - 所有命令弹层：`OverlayKind::Commands`（`draw_commands`）列出全部 `COMMANDS`（usage/desc），↑↓/PgUp/PgDn/Home/End 选择，Enter 清空输入并以空参数执行选中命令（可打开其它弹层或执行动作），Esc 关闭；字段 `commands_selected/scroll`。
 - 统计与滚动条：`render_scroll_pane` 裁剪尾部空行后以 `content_line_stats` 统计总行数与非空白字符数，标题为「base · 行 N · 字 M · X tok」；左窗格 token 为 `TokenTotals::from_messages(messages).total_tokens`，右窗格 token 为 `thinking_tokens`（带思考助手消息 `completion_tokens.or(total_tokens)` 之和）。`draw_scrollbar` 在右边框列绘制轨道与滑块（溢出时按 top/total/visible 计算位置，不足一屏显示完整滑块）；工具窗格溢出时同样绘制。工具高度仍按 `2*count+2` 自适应并受思考窗格最小高度约束。
 
-### 5.18 系统命令行窗口
+### 5.18 系统终端（真实 PTY + vt100）
 
-- 状态：`TerminalPane { editor: InputEditor, lines: Vec<TerminalLine>, scroll, scroll_max, running, cwd, seq }` 与 `TerminalLineKind { Command, Output, Error, Info }`；`App.terminal` 在启动时以恢复会话的项目地址初始化工作目录（`resolve_project_path(project).filter(is_dir)`，否则进程当前目录），`sync_terminal_cwd` 在 `reset_thinking_view`（切换/新建/加载会话）与 `set_current_project_path` 时同步。
-- 执行：焦点在 Terminal 时编辑键/粘贴路由到 `terminal.editor`（不修改主输入框），Enter 调用 `execute_terminal_command`：取命令行、记录 `$ command`、自增 `seq`、`tokio::task::spawn_blocking` 用系统 shell（Unix `sh -c` / Windows `cmd /C`）在 `terminal.cwd` 执行并捕获 stdout/stderr/exit code，发送 `AppEvent::TerminalDone`；事件按 seq 匹配后追加 Output/Error/Info 行（最多 2000 行）与退出码，running=false 并跟随底部。运行时 Enter 提示等待；↑/↓ 通过 `scroll_focused_pane` 滚动终端输出（±3 行）。
-- 布局与尺寸：宽屏（主区 ≥78 列）主区重新布局为左右两列：左列（55%，与执行过程与结果同宽）为执行过程与结果 + 可选排队区 + 输入框；右列（45%，与模型调用工具同宽）为思考过程 + 模型调用工具 + 系统命令行。终端默认高度与左侧输入框高度一致（底部对齐在输入框右侧、模型调用工具下方）；当 `pane_focus == Terminal` 时，`draw_right_column` 用 `Clear` 后在整列右列矩形绘制终端（向上延伸占满右侧主面板内容高度；宽度不变），失焦后恢复默认高度并重新显示思考/工具窗格。焦点为 Thinking/Tools 时同样用整列右列展开对应窗格；焦点为 Results 时左列整列展开结果（隐藏排队区/输入框），失焦恢复。窄屏保持原单栏布局。
-- TAB 补全与中文输入：`terminal_complete.rs` 的 `App::complete_terminal_input` 读取 `terminal.editor` 文本/光标，定位当前 token（按空白与 `|&;()<>` 分隔；支持前导单/双引号），命令位置用 `PATH` 可执行扫描（`OnceLock` 缓存）+ `SHELL_BUILTINS` 补全，参数/含斜杠 token 用 `path_completions` 读取 `terminal.cwd`（支持 `~`、绝对/相对路径、隐藏文件与 Unicode 文件名，目录保留尾随 `/`）；多候选取公共前缀并在终端输出补全候选列表，唯一候选替换并追加空格（目录不加）；使用 `InputEditor::replace_char_range` 按字符下标替换。非 ASCII/IME 字符经 `handle_editor_key` 的直接插入分支写入 `terminal.editor`；Tab 在 Terminal 按键路由中调用补全。- 渲染：`draw_terminal_pane` 绘制圆角边框（聚焦 accent2/带 ▶、失焦 border）、标题「系统命令行 · cwd（运行中 spinner）」、上方可滚动输出（按 `TerminalLineKind` 着色并折行）、底部固定输入行（`$ ` + 编辑文本，聚焦时显示 ▌ 光标）；焦点在输入框时才显示主输入框光标。
+- 状态：`TerminalPane { started, exited: Option<Option<u32>>, scroll, cwd, cols, rows, pushed_error, parser: Option<vt100::Parser>, writer, master, child }`；依赖 `portable-pty`（分配 PTY、resize、spawn 子进程）与 `vt100`（解析终端屏幕、备用屏幕、光标、颜色与 4000 行回滚）。`Drop` 与 `App::shutdown` 杀死子 Shell 并释放 writer/master；启动失败信息经 `pushed_error` 提示。
+- 启动：聚焦 Terminal 时由 `draw_terminal_pane` / `handle_terminal_key` 惰性调用 `ensure_terminal_started`；`TerminalPane::start` 选择当前系统登录 Shell（Unix 读取环境 `$SHELL` 并校验存在，回退 /bin/bash、/bin/zsh、/bin/sh，带 `-l`；Windows 使用 COMSPEC），设置 `TERM=xterm-256color`、`COLORTERM=truecolor` 与 cwd，打开 PTY（默认 24×80，绘制时改为窗格内尺寸），克隆 reader 并启动后台线程循环读取字节发送 `AppEvent::TerminalBytes`，EOF 后发送 `AppEvent::TerminalExit`。
+- 事件与渲染：`handle_terminal_bytes` 把字节喂给 `vt100::Parser::process` 并维持回滚偏移；`handle_terminal_exit` 标记退出状态。`draw_terminal_pane` 聚焦时先 resize（`parser.set_size` + `master.resize` 触发 SIGWINCH），逐行逐列读取 `screen.cell`（跳过 wide continuation，保留宽字符、前景/背景 16/256/RGB、粗体/暗色/斜体/下划线/反显、隐藏光标与光标位置）；聚焦且未滚动时以反色块绘制光标；未启动显示占位说明；退出后标题显示退出码并提示 Enter 重启。终端按键/输出不写入会话文件，回滚不持久化。
+- 输入与按键：焦点在 Terminal 时所有按键（含非 ASCII/IME 字符，即使附带 Ctrl/Alt/Shift 修饰）经 `handle_terminal_key` 交给 `encode_terminal_key`：Ctrl+字母转 ASCII 控制码（Ctrl+C=3、Ctrl+D=4、Ctrl+L=12 等），Enter=CR，Backspace=0x7f，Tab=TAB / Shift+Tab=ESC[Z，方向键按应用光标模式发送 ESC[A..D 或 ESC OA..D，Home/End/Delete/Insert/PageUp/PageDown/F1-F12 发送标准 xterm 序列，Alt+字符加 ESC 前缀，普通/中文 UTF-8 原样发送；焦点离开 Terminal 使用 Alt+1..4 / Shift+←/→ / 鼠标点击，Esc 透传给 Shell。粘贴走 `paste_bytes`：bracketed paste 模式包裹 ESC[200~…ESC[201~，否则把换行转 CR；非 ASCII 直接写入 PTY。PageUp/PageDown 在普通屏幕（非备用屏幕）映射到 `scroll_by(±10)`（调整 `screen.set_scrollback`），备用屏幕/全屏程序时透传；鼠标滚轮同滚动回滚。
+- 尺寸、cwd 与生命周期：`draw_wide_main` 左列 55% / 右列 45%；`draw_right_column` 在 `pane_focus == Terminal` 时用 `Clear` 后在整列右列绘制终端，失焦恢复三窗格默认分栏（Thinking/Tools 同样整列展开，Results 占满左列）。`sync_terminal_cwd` 在会话/项目切换时调用 `TerminalPane::set_cwd`：更新 cwd；若 Shell 已启动且未退出则发送 `cd -- <shell_quote(cwd)>`。Shell 退出后 `exited` 置位，聚焦按 Enter 调用 `restart_terminal` 重启。标题显示 shell 名、cwd 或已退出状态。
 
 ### 5.19 本地模型工具调用与真实项目路径
 
@@ -219,7 +220,7 @@ src/
 - 工具与状态：`app/tools.rs` 定义 6 个本地工具 `list_dir`/`read_file`/`write_file`/`edit_file`/`run_command`/`update_plan`；`send_openai_like` 在系统提示写入当前项目真实绝对路径与「必须调用工具真正写入磁盘」要求，并按 `agent_mode` 追加 Agent 自主规划/验证要求、列出已挂载 MCP 工具；以 `LocalToolTurn { endpoint, seq, api_messages, tools, pending_calls, current_call, iterations }` 保存工具回合上下文。本地工具路径经 `resolve_tool_path` 做词法 + 软链接 containment 检查，限制在项目真实目录内；普通模式最多 16 轮、Agent 模式 32 轮。
 - 回合流转：`LocalDone` 收到 `tool_calls` 时为每个调用生成全局唯一 `local-<uuid>` ID、写入 `ToolCallInfo`（Running），把 assistant tool_call 消息写入 `api_messages`，随后 `process_next_local_tool` 逐个处理；Read 工具直接同步执行；Write/Exec 按审批策略请求审批（`ApprovalPrompt.local_call_id` 入队并弹出 Confirm，标题「本地模型工具审批」）；`run_command` 通过 `tokio::task::spawn_blocking` 执行并发送 `AppEvent::LocalToolDone`；结果写入 `ToolCallInfo` 与 tool 角色消息，全部完成后创建新的 pending assistant 并 `spawn_local_round` 继续下一轮，最多 `MAX_LOCAL_TOOL_ROUNDS=16` 轮。`cancel_local` 清理回合并把未完成工具标记 Failed。
 - 审批交互：`resolve_front_approval` / `submit_approval_supplement` 对本地调用分别执行 `resolve_local_approval`（允许则该轮次执行并继续；拒绝/补充要求则把错误与补充文本作为 tool 结果回传模型调整重试，不插入队列）；`clear_pending_approvals` 只清理 DSH 审批，保留本地审批；本地审批完成/取消后清理 `local_call_id` 项。
-- 项目存储：`SessionStore::target_dir` 对项目路径做 `canonicalize` 后写入 `<项目>/.mt/sessions`；`read_session_file` 读到旧路径时也规整为真实路径；`projects.json` 只记录真实绝对路径。
+- 项目存储：`SessionStore::target_dir` 对项目路径做 `canonicalize` 后写入 `<项目>/.rmat/sessions`；`read_session_file` 读到旧路径时也规整为真实路径；`projects.json` 只记录真实绝对路径。
 
 ### 5.20 中文输入法、粘贴与鼠标
 
@@ -252,7 +253,7 @@ src/
 
 ### 5.24 项目对话明细文件夹
 
-- 路径：`App::conversation_detail_dir` 生成 `<项目真实路径>/.mt/conversations/<安全化会话ID>/`；未设置项目地址时回退 `<数据目录>/conversations/<会话ID>/`；DSH 使用 `dsh_active_session` 与 `dsh_project_path`。`SessionStore::ensure_project` 创建项目时同时创建 `<项目>/.mt/conversations`。
+- 路径：`App::conversation_detail_dir` 生成 `<项目真实路径>/.rmat/conversations/<安全化会话ID>/`；未设置项目地址时回退 `<数据目录>/conversations/<会话ID>/`；DSH 使用 `dsh_active_session` 与 `dsh_project_path`。`SessionStore::ensure_project` 创建项目时同时创建 `<项目>/.rmat/conversations`。
 - 写入：`App::write_conversation_detail` 分组消息（每个 Role::User 开启一轮，后续 assistant/system 归入该轮，前置系统提示单列），清理目录内旧 `*.md` 后原子写入 `conversation.md`（完整元数据 + 逐轮索引 + 全部轮次）与 `round-NNN-<需求slug>.md`（每轮单独文件，0600 权限）。每轮记录用户需求/提交时间/总耗时/附件元数据（名称/类型/大小/路径，不含二进制）、助手模型与 token/耗时统计、完整 reasoning、每个工具调用的名称/状态/call_id/摘要/起止时间/耗时/参数/结果、执行结果、错误、系统提示（含压缩摘要）。
 - 触发：`save_workspace_state` 末尾同步调用 `write_conversation_detail`（本地会话保存、DSH 缓存保存、项目/状态切换、工具执行、压缩上下文、退出等都会触发），`App::startup` 也主动写入；`/detail`（别名 `/details`/`/conversations`）立即写入并通过 `push_system_notice` 显示路径。无对话内容时不创建会话目录。上下文压缩后只反映压缩后的摘要与最近消息（旧逐轮 md 被清理）。单轮文件可用 `/attach` 作为文本附件导入模型。
 
@@ -261,36 +262,42 @@ src/
 - 配置：`UiConfig.pane_shortcuts: PaneShortcutsConfig { results, thinking, tools, terminal }`，默认 `alt+1/2/3/4`；`shortcut_matches` 解析 alt/ctrl/shift + 单字符/方向键/Home/End/PgUp/PgDn/Enter/Esc/Tab/F1–F12（要求修饰键精确匹配，Shift+数字不会聚焦），空值回退默认；`handle_editor_key` 在最前匹配后调用 `focus_pane`（Alt+2 自动显示被隐藏的思考窗格，并在宽屏自动展开聚焦窗口）。Shift+←/→ 循环仍经 `focus_pane`。
 - 选择状态：`thinking_selected` / `tool_selected`、`think_scroll_to_selection` / `tool_scroll_to_selection`、`detail_scroll`、`thinking_detail_index` / `tool_detail_index`，在 `reset_thinking_view` 中重置。`thinking_item_ids` 按右侧思考项过滤规则（带 reasoning 或 pending 的 assistant），`tool_item_count` 统计活跃消息 tool_calls；`↑/↓` 在 Thinking/Tools 焦点下调用 `move_*_selection`（逐项移动、clamp、自动滚到选中），`Enter` 打开对应详情；Results/Terminal 仍由 `scroll_focused_pane` 滚动（Thinking/Tools 的 PageUp/PageDown 也可滚动）。
 - 渲染：`build_thinking_transcript` 返回 `(lines, highlight_start, selected_start)`，焦点在 Thinking 时选中卡片使用 `❯` 标记、`◀ 选中` 与面板底色高亮，`draw_right_column` 根据 `selected_start` 调整 `think_scroll`；`build_tool_lines` 接收 `selected` 并在选中工具首行显示 `▶` 与高亮名称，`draw_tools_pane` 按 `tool_selected*2` 调整 `tool_scroll`。
-- 详情弹层：`OverlayKind::ThinkingDetail` / `ToolDetail`（总弹层 22 个）由 `overlays::draw_thinking_detail` / `draw_tool_detail` 绘制；显示完整需求/思考/关联工具或工具状态/参数/输出/耗时等；`handle_detail_key` 支持 Esc 关闭、↑↓/j/k、PgUp/PgDn、Home/End 滚动，`detail_scroll` 在弹层内 clamp 回写。
+- 详情弹层：`OverlayKind::ThinkingDetail` / `ToolDetail`（总弹层 23 个）由 `overlays::draw_thinking_detail` / `draw_tool_detail` 绘制；显示完整需求/思考/关联工具或工具状态/参数/输出/耗时等；`handle_detail_key` 支持 Esc 关闭、↑↓/j/k、PgUp/PgDn、Home/End 滚动，`detail_scroll` 在弹层内 clamp 回写。
 
-### 5.26 输入框方向键、排队快捷面板与窗口纵向展开
+### 5.26 输入框方向键、历史命令面板、排队快捷面板与窗口纵向展开
 
-- 输入框方向键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`；历史/命令列表仍通过 Shift+↑/↓ 弹层。`replace_char_range` 提供按字符区间的替换与光标更新（供命令行补全）。
-- 排队快捷面板：`OverlayKind::QueueQuick`（总弹层 22 个）由 `Alt+``` 在 `handle_editor_key` 最前分支调用 `open_queue_picker_overlay` 打开；字段 `queue_picker_selected/actions/action`；`handle_queue_picker_key` 处理列表 ↑↓/PgUp/PgDn/Home/End/Enter/Esc 与操作面板 ↑↓/j/k/Tab/1-3/Enter/Esc；`app.queue_picker_action` 执行取消（移除）、往上插队（移动到 0）、往后插队（移动到末尾），同步 `queue_selected` 与 `queue_paused`，空队列自动关闭；`overlays::draw_queue_picker` 绘制列表与操作面板，标题/提示含 `Alt+```。
-- 窗口展开：`draw_wide_main` 左列 55% / 右列 45%；`pane_focus == Results` 时结果占满左列并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键，Shift+数字不再匹配；Shift+←/→ 循环仍经 `focus_pane`。
+- 输入框方向键：`InputEditor::move_up/move_down` 按逻辑换行移动光标并尽量保持列位置（首/末行返回 false，单行不移动）；`handle_editor_up/down` 仅在编辑器非空时调用，不再调用 `history_prev/next` 或修改 `menu_selected`。`Shift+数字` 不匹配 `configured_pane_shortcut`。
+- 历史后台同步与 Alt+↑/↓：`load_history/save_history` 不再截断 200 条，完整保存所有提交命令；`InputEditor::push_history` 去重连续相同项后追加。`App::push_history` 写入数据目录 `input_history.json`（0600）并记录 mtime；`on_tick` 调用 `refresh_input_history_from_disk`，文件 mtime 变化时自动重载；命令菜单执行也会 push_history。`Alt+↑` 调用 `open_input_history_overlay`（刷新磁盘历史；`InputHistory` 面板最新在前，Enter 只 `set_text` 写入输入框）；`Alt+↓` 调用 `open_recent_commands_overlay`：`recent_valid_commands` 过滤未知斜杠命令，按执行顺序（旧→新）存入 `app.recent_commands_entries`，默认选中最末，`RecentCommands` 面板渲染 #001.. 编号与预览，Enter 写回输入框并直接调用 `handle_enter` 执行；`Shift+↑/↓` 保留兼容（历史/全部命令定义列表）。
+- 排队快捷面板与 b 绑定移动：`OverlayKind::QueueQuick`（总弹层 23 个）由 ``Alt+` `` 在 `handle_editor_key` 最前分支打开；字段 `queue_picker_selected/actions/action/move_mode/move_origin`。列表显示 `#执行序号` 并按从上到下执行；Enter 操作面板：`x/1` 取消移除、`a/3` 直接移到队尾、`b/2` 或选中「往上插队」进入 `move_mode`（记录 origin；↑/↓ 或 j/k 与相邻项 `swap` 并移动光标，可上可下任意行；Enter 确认保留当前位置；Esc 把当前项移回 origin 恢复原顺序）。确认/取消后同步 `queue_selected` 与固定区/F10 编号；空队列自动关闭。`dispatch_next_queued` 始终从 `queue.remove(0)` 取队首，保持 #1→#N 从上到下执行。
+- 窗口展开：`draw_wide_main` 左列 55% / 右列 45%；`pane_focus == Results` 时结果占满左列并跳过排队区/输入框绘制；`draw_right_column` 对 `Terminal` / `Thinking`（且 show_reasoning）/ `Tools` 用 `Clear` 后在整列右列绘制对应窗格并清零其他 `ui_rects`，失焦后恢复三窗格默认分栏；思考绘制抽为 `draw_thinking_pane`。`configured_pane_shortcut` 精确匹配修饰键；Shift+←/→ 循环仍经 `focus_pane`。
+
+### 5.27 品牌 RMAT、路径迁移与全 Rust 实现
+
+- 包名/可执行文件：Cargo 包与库为 `rmat`，主二进制 `rmat`，演示 Mock 为独立 Rust 二进制 `rmat-demo`（`src/bin/rmat-demo.rs`，std TcpListener + serde_json 实现 /v1/models、/v1/status、/v1/chat/completions 流式 SSE、/user/balance、/health；已移除原 Python 脚本）；CLI/clap/about/doctor/HTTP User-Agent/MCP clientInfo/导出标题/UI Logo（新 3 行 RMAT 字形）/欢迎页/徽标全部为 RMAT (RUST-MY-AI-TUI)。仓库代码除外部命令执行（系统 Shell/strata/nvidia-smi）外均为 Rust。
+- 路径：`Paths::from_env` 默认 `~/.config/rmat` 与 `~/.local/share/rmat`，优先读取 `RMAT_CONFIG_DIR` / `RMAT_DATA_DIR`，兼容旧 `MT_CONFIG_DIR` / `MT_DATA_DIR`；首次启动若旧目录存在且新目录不存在则 fs::rename 迁移。项目目录统一为 `<项目>/.rmat/{sessions,conversations,exports}`；`session::migrate_legacy_project_dir` 在 `ensure_project`、`target_dir`、`load_from_project`、`conversation_detail_dir` 与导出解析时若只有旧 `.mt` 则原子重命名为 `.rmat`（两者并存时使用 `.rmat`）。权限/导出 containment 规则保持不变。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
 - 根布局：侧栏（宽度 ≥112 且高度 ≥24）+ 主区。宽屏（主区 ≥78 列）主区为头部 3 行 + 模型状态面板 + 主体左右两列 + 状态栏 1 行：左列 55% = 执行过程与结果（Min 3，聚焦时占满整列）+ 排队固定区（仅队列非空，最多 min(队列长度,4)+2 行）+ 输入框（1–6 行 + 边框）；右列 45% = 思考过程（Min 4）+ 模型调用工具（按内容自适应）+ 系统命令行（默认高度与输入框一致），焦点为 Thinking/Tools/Terminal 时对应窗格占满整列右列，失焦恢复。窄屏退化为原单栏垂直布局。命令菜单向上覆盖于输入框上方。
 - 对话区：空会话欢迎页；有消息且内容宽度 ≥78 时左右分栏（左 55% 执行过程与结果、右 45% 上下分为思考过程/模型调用工具/系统命令行），独立滚动（`scroll` / `think_scroll`，工具面板自动跟随最新）；窄屏合并单栏。窄屏/小高度下头部右侧会被裁剪，状态栏保留。
-- 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、状态和快捷键提示；行内容为选中标记 + 编号 + 摘要文本，选中行反色。
-- 弹层共 22 个：帮助、登录、Strata、历史、历史对话、历史输入、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情、排队快捷面板。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
+- 排队固定区：圆角边框（暂停时 accent2，生成中 accent，空闲 green），标题显示数量、`按 #1→#N 从上到下执行`、状态和快捷键提示；行内容为选中标记 + `#执行序号` + 摘要文本，选中行反色。
+- 弹层共 23 个：帮助、登录、Strata、历史、历史对话、历史输入、最近有效命令、所有命令、项目会话、模型、DSH、参数、权限、队列、审批确认、退出确认、重命名、保存、用量余额、后端提供方、思考详情、工具详情、排队快捷面板。审批/编辑类弹层在正文中显示光标标记 `▌`；登录弹层使用真实终端光标。
 - 系统监控侧栏与欢迎页信息（硬件/参数/权限/队列/导出提示）均实时读取 App 状态。
 
 ## 7. 持久化
 
 | 路径 | 内容 | 权限 |
 | --- | --- | --- |
-| `~/.config/mt/config.toml` | 配置（含 [params]、[permissions]、[[providers]]） | 0600 原子写 |
-| `~/.config/mt/dsh_account.toml` | DSH 地址、用户名、密码、令牌 | 0600 原子写 |
-| `~/.local/share/mt/sessions/<id>.json` | 所有后端会话（DSH 缓存用远端 id） | 0600 |
-| `~/.local/share/mt/input_history.json` | 最近 200 条输入 | 0600 |
-| 用户指定导出路径（默认 `~/mt-exports/`） | Markdown / JSON / TXT 聊天记录 | 0600 原子写，父目录自动创建 |
+| `~/.config/rmat/config.toml` | 配置（含 [params]、[permissions]、[[providers]]） | 0600 原子写 |
+| `~/.config/rmat/dsh_account.toml` | DSH 地址、用户名、密码、令牌 | 0600 原子写 |
+| `~/.local/share/rmat/sessions/<id>.json` | 所有后端会话（DSH 缓存用远端 id） | 0600 |
+| `~/.local/share/rmat/input_history.json` | 全部提交过的输入命令（后台 tick 同步，0600 原子写） | 0600 |
+| 用户指定导出路径（默认 `~/rmat-exports/`） | Markdown / JSON / TXT 聊天记录 | 0600 原子写，父目录自动创建 |
 
-队列与待确认审批/事件流 Cookie 仅保存在内存，不写入磁盘。
+此外项目会话/明细/导出保存在 `<项目>/.rmat/{sessions,conversations,exports}`（旧 `<项目>/.mt` 自动迁移）。队列与待确认审批/事件流 Cookie 仅保存在内存，不写入磁盘。
 
 ## 8. 测试策略
 
-- **109 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/焦点窗格↑↓滚动/历史输入与全部命令弹层、系统命令行输入路由与 shell 执行、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **110 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点循环/历史输入与全部命令/最近有效命令与后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
-- **实时联调**：demo mock、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。
+- **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

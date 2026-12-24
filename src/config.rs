@@ -1,8 +1,8 @@
 //! 配置、路径、凭据与 URL 规整。
 //!
-//! 配置位于 `~/.config/mt/config.toml`（可用 `MT_CONFIG_DIR` 覆盖），
+//! 配置位于 `~/.config/rmat/config.toml`（可用 `RMAT_CONFIG_DIR` 覆盖），
 //! 在线 DSH 的账号凭据单独存放在 `dsh_account.toml`（0600 权限），
-//! 本地会话与输入历史位于 `~/.local/share/mt`（可用 `MT_DATA_DIR` 覆盖）。
+//! 本地会话与输入历史位于 `~/.local/share/rmat`（可用 `RMAT_DATA_DIR` 覆盖）。
 
 use std::fmt;
 use std::fs;
@@ -225,7 +225,7 @@ impl ProviderConfig {
     }
 }
 
-/// 模型请求参数。默认 `auto = true`：MT 启动时按当前硬件推荐值自动填写；手动修改后变为手动模式。
+/// 模型请求参数。默认 `auto = true`：RMAT 启动时按当前硬件推荐值自动填写；手动修改后变为手动模式。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ModelParams {
@@ -461,7 +461,7 @@ pub struct StrataConfig {
     pub profile: String,
     /// 若 Strata 服务启用了 API key，在此填写（也读取 `STRATA_API_KEY`）。
     pub api_key: String,
-    /// 打开 MT 时是否自动启动 Strata 运行时。
+    /// 打开 RMAT 时是否自动启动 Strata 运行时。
     pub auto_start: bool,
     /// 启动运行时等待就绪的秒数。
     pub start_timeout_secs: u64,
@@ -607,15 +607,31 @@ pub struct Paths {
     pub data_dir: PathBuf,
 }
 
+fn migrate_legacy_dir(old: &Path, new: &Path) {
+    if !new.exists() && old.exists() && fs::rename(old, new).is_err() {
+        // 迁移失败时保留旧目录，继续使用新的默认目录。
+    }
+}
+
 impl Paths {
     pub fn from_env() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        let config_dir = std::env::var_os("MT_CONFIG_DIR")
+        let config_dir = std::env::var_os("RMAT_CONFIG_DIR")
+            .or_else(|| std::env::var_os("MT_CONFIG_DIR"))
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config").join("mt"));
-        let data_dir = std::env::var_os("MT_DATA_DIR")
+            .unwrap_or_else(|| {
+                let dir = home.join(".config").join("rmat");
+                migrate_legacy_dir(&home.join(".config").join("mt"), &dir);
+                dir
+            });
+        let data_dir = std::env::var_os("RMAT_DATA_DIR")
+            .or_else(|| std::env::var_os("MT_DATA_DIR"))
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local").join("share").join("mt"));
+            .unwrap_or_else(|| {
+                let dir = home.join(".local").join("share").join("rmat");
+                migrate_legacy_dir(&home.join(".local").join("share").join("mt"), &dir);
+                dir
+            });
         Self { config_dir, data_dir }
     }
 
@@ -718,7 +734,7 @@ pub fn real_project_path(raw: &str, create: bool) -> Result<String, String> {
     Ok(out)
 }
 
-/// MT 上次退出/操作时的后台、会话与项目状态（启动时自动恢复）。
+/// RMAT 上次退出/操作时的后台、会话与项目状态（启动时自动恢复）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceState {
     #[serde(default)]
@@ -840,7 +856,7 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> 
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(
         ".{}.tmp-{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("mt"),
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("rmat"),
         uuid::Uuid::new_v4()
     ));
     {
@@ -1076,7 +1092,7 @@ mod tests {
 
     #[test]
     fn account_roundtrip_is_private_and_redacted() {
-        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-config-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let account = DshAccount {
@@ -1106,7 +1122,7 @@ mod tests {
 
     #[test]
     fn config_roundtrip_and_defaults() {
-        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-config-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         let mut cfg = Config::default();
         assert_eq!(cfg.general.default_backend, BackendKind::Strata);
@@ -1133,7 +1149,7 @@ mod tests {
         assert!(BackendKind::parse("provider:Bad ID").is_none());
         assert!(BackendKind::parse("strata").unwrap() != BackendKind::Dsh);
 
-        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-config-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         let mut cfg = Config::default();
         cfg.general.default_backend = BackendKind::Provider("demo-local".into());
@@ -1146,7 +1162,7 @@ mod tests {
 
     #[test]
     fn params_and_provider_defaults_are_serialized_and_redacted() {
-        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-config-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         let mut cfg = Config::default();
         assert!(cfg.params.auto);
@@ -1200,7 +1216,7 @@ mod tests {
 
     #[test]
     fn permissions_roundtrip_and_normalize() {
-        let root = std::env::temp_dir().join(format!("mt-config-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-config-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         let mut cfg = Config::default();
         cfg.permissions.dsh_preset = "read-only".into();

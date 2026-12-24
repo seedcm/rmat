@@ -459,7 +459,7 @@ impl App {
         let older_tokens: usize = older.iter().map(message_tokens).sum();
         let mut summary_lines: Vec<String> = Vec::new();
         summary_lines.push(format!(
-            "【上下文压缩摘要】已压缩 {} 条早期消息（约 {} tokens），保留最近 {} 条消息。摘要为 MT 自动提取，请结合最近消息继续任务。",
+            "【上下文压缩摘要】已压缩 {} 条早期消息（约 {} tokens），保留最近 {} 条消息。摘要为 RMAT 自动提取，请结合最近消息继续任务。",
             older.len(),
             human_tokens(before_tokens as u64),
             recent.len()
@@ -585,7 +585,7 @@ mod tests {
     use super::*;
 
     fn test_app() -> (App, PathBuf) {
-        let root = std::env::temp_dir().join(format!("mt-context-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-context-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

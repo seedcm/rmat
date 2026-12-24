@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mt_ai_tui::config::{DshAccount, ProviderConfig, ProviderKind};
-use mt_ai_tui::dsh::{DshClient, DshError};
-use mt_ai_tui::model::ChatTurn;
-use mt_ai_tui::openai::{ChatStreamItem, EndpointFlavor, OpenAiEndpoint, RequestParams, stream_chat};
-use mt_ai_tui::providers::{self, BalanceStatus, ProviderSource};
-use mt_ai_tui::strata;
+use rmat::config::{DshAccount, ProviderConfig, ProviderKind};
+use rmat::dsh::{DshClient, DshError};
+use rmat::model::ChatTurn;
+use rmat::openai::{ChatStreamItem, EndpointFlavor, OpenAiEndpoint, RequestParams, stream_chat};
+use rmat::providers::{self, BalanceStatus, ProviderSource};
+use rmat::strata;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -436,10 +436,10 @@ async fn dsh_prompt_turn_polls_until_idle_and_cancel_rpc_works() {
 async fn strata_control_plane_discovers_profile_and_runs_ops_with_fake_cli() {
     use std::os::unix::fs::PermissionsExt;
 
-    use mt_ai_tui::config::StrataConfig;
-    use mt_ai_tui::strata::{StrataOp, discover, run_op};
+    use rmat::config::StrataConfig;
+    use rmat::strata::{StrataOp, discover, run_op};
 
-    let dir = std::env::temp_dir().join(format!("mt-fake-strata-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("rmat-fake-strata-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("strata");
     std::fs::write(

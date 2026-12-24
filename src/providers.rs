@@ -439,7 +439,7 @@ pub async fn fetch_balance(config: &ProviderConfig, client: &Client) -> BalanceS
         .timeout(Duration::from_secs(8))
         .header(reqwest::header::ACCEPT, "application/json");
     // 保持与 DSH 相同的 UA，避免部分网关拒绝空 UA。
-    req = req.header(reqwest::header::USER_AGENT, format!("mt/{}", env!("CARGO_PKG_VERSION")));
+    req = req.header(reqwest::header::USER_AGENT, format!("rmat/{}", env!("CARGO_PKG_VERSION")));
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {

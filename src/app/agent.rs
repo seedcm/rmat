@@ -575,7 +575,7 @@ mod tests {
     use super::*;
 
     fn test_app() -> (App, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("mt-agent-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("rmat-agent-test-{}", uuid::Uuid::new_v4()));
         let paths = Paths::for_test(&root);
         paths.ensure().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
