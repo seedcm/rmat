@@ -21,8 +21,8 @@ use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
 use crate::theme::{Palette, ThemeKind};
 use crate::util::{
-    display_fit, format_amount, human_tokens, plain_title, relative_time, spinner_frame, truncate_path,
-    wrap_line,
+    display_fit, format_amount, human_tokens, plain_title, relative_time, spinner_frame, truncate_display,
+    truncate_path, wrap_line,
 };
 
 struct Modal {
@@ -2523,7 +2523,7 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
                     Style::default().fg(if model.local { p.accent } else { p.purple }).bg(bg),
                 ),
                 Span::styled(
-                    display_fit(
+                    truncate_display(
                         &format!("{} · {}", model.backend_label(), model.name),
                         width.saturating_sub(46),
                     ),
@@ -2553,7 +2553,7 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
             let mut second = vec![
                 Span::styled("    ", Style::default().bg(bg)),
                 Span::styled(
-                    display_fit(&format!("{usage_line}  ·  余额：{balance}"), width.saturating_sub(5)),
+                    truncate_display(&format!("{usage_line}  ·  余额：{balance}"), width.saturating_sub(5)),
                     Style::default().fg(p.muted).bg(bg),
                 ),
             ];
