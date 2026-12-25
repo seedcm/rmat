@@ -8046,4 +8046,84 @@ mod tests {
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn dsh_model_usage_aggregates_all_reasoning_efforts_deterministically() {
+        let (mut app, root) = test_app();
+        let model = DetectedModel {
+            key: "dsh::deepseek-official/deepseek-flash@high".into(),
+            backend: BackendKind::Dsh,
+            provider_id: None,
+            model_id: "deepseek-flash".into(),
+            name: "DeepSeek Flash".into(),
+            local: false,
+            active: false,
+            available: true,
+            status: "已连接".into(),
+            detail: "在线 DSH".into(),
+            context_length: None,
+            dsh_selection: Some(crate::dsh::DshModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: Some("high".into()),
+            }),
+        };
+        let mut totals: HashMap<String, (TokenTotals, usize)> = HashMap::new();
+        totals.insert(
+            "dsh::deepseek-official/deepseek-flash@high".into(),
+            (
+                TokenTotals {
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    total_tokens: 120,
+                    ..Default::default()
+                },
+                1,
+            ),
+        );
+        totals.insert(
+            "dsh::deepseek-official/deepseek-flash@low".into(),
+            (
+                TokenTotals {
+                    prompt_tokens: 200,
+                    completion_tokens: 30,
+                    total_tokens: 230,
+                    ..Default::default()
+                },
+                2,
+            ),
+        );
+        // 相似模型名与其他提供方/模型的用量不得被匹配
+        totals.insert(
+            "dsh::deepseek-official/deepseek-flash-lite@high".into(),
+            (TokenTotals { prompt_tokens: 9_999, total_tokens: 9_999, ..Default::default() }, 5),
+        );
+        totals.insert(
+            "dsh::deepseek-account/deepseek-flash@high".into(),
+            (TokenTotals { prompt_tokens: 7_777, total_tokens: 7_777, ..Default::default() }, 3),
+        );
+        for _ in 0..32 {
+            let (t, n) = app.usage_for_detected_model(&model, &totals);
+            assert_eq!(t.prompt_tokens, 300);
+            assert_eq!(t.completion_tokens, 50);
+            assert_eq!(t.total_tokens, 350);
+            assert_eq!(n, 3);
+        }
+        // 没有当前档位键时（只存在其他档位）也必须稳定聚合，不能随 HashMap 迭代顺序跳动
+        let model_default = DetectedModel {
+            key: "dsh::deepseek-official/deepseek-flash@max".into(),
+            dsh_selection: Some(crate::dsh::DshModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: Some("max".into()),
+            }),
+            ..model.clone()
+        };
+        for _ in 0..32 {
+            let (t, n) = app.usage_for_detected_model(&model_default, &totals);
+            assert_eq!(t.total_tokens, 350);
+            assert_eq!(n, 3);
+        }
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

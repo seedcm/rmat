@@ -384,23 +384,39 @@ impl App {
     }
 
     /// 查找模型描述对应的用量（DSH 模型忽略思考档位差异）。
+    ///
+    /// DSH 会话模型键包含 `@思考档位`；同一模型的不同档位会拆成多个键。这里按
+    /// `provider/model` 基础键确定性聚合所有档位，避免先命中 HashMap 中任意一个
+    /// 档位键导致详情面板的 Token/会话数在多个值之间来回跳动。
     pub(crate) fn usage_for_detected_model(
         &self,
         model: &DetectedModel,
         totals: &HashMap<String, (TokenTotals, usize)>,
     ) -> (TokenTotals, usize) {
-        if let Some(v) = totals.get(&model.key) {
-            return v.clone();
-        }
-        if model.backend == BackendKind::Dsh
-            && let Some(sel) = &model.dsh_selection
-        {
-            let needle = format!("{}/{}", sel.provider, sel.model);
-            for (k, v) in totals {
-                if k.starts_with("dsh::") && k.contains(&needle) {
-                    return v.clone();
-                }
+        if model.backend == BackendKind::Dsh {
+            fn dsh_base(key: &str) -> Option<&str> {
+                key.strip_prefix("dsh::").map(|rest| rest.split('@').next().unwrap_or(rest))
             }
+            let model_base = dsh_base(&model.key);
+            let selection_base =
+                model.dsh_selection.as_ref().map(|sel| format!("{}/{}", sel.provider, sel.model));
+            let mut summed = TokenTotals::default();
+            let mut sessions = 0usize;
+            let mut matched = false;
+            for (key, (item_totals, item_sessions)) in totals {
+                let Some(base) = dsh_base(key) else { continue };
+                if Some(base) != model_base && selection_base.as_deref() != Some(base) {
+                    continue;
+                }
+                summed.add_totals(item_totals);
+                sessions += *item_sessions;
+                matched = true;
+            }
+            if matched {
+                return (summed, sessions);
+            }
+        } else if let Some(v) = totals.get(&model.key) {
+            return v.clone();
         }
         (TokenTotals::default(), 0)
     }
