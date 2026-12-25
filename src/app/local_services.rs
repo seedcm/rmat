@@ -455,6 +455,9 @@ impl App {
                 if self.overlay == Some(OverlayKind::Models) {
                     self.refresh_picker_after_services_change();
                 }
+                if self.overlay == Some(OverlayKind::Services) {
+                    self.refresh_services_state();
+                }
             }
             Err(err) => {
                 self.local_service_op_msg = Some((format!("{service_id} {action}失败：{err}"), true));
@@ -491,6 +494,15 @@ impl App {
 
     // ── 本地服务配置编辑 ─────────────────────────────────────────────
 
+    fn finish_local_service_editor_return(&mut self) {
+        if self.local_service_editor_return_to_services {
+            self.local_service_editor_return_to_services = false;
+            self.overlay = Some(OverlayKind::Services);
+        } else {
+            self.overlay = Some(OverlayKind::Models);
+        }
+    }
+
     pub(crate) fn open_local_service_editor(&mut self) {
         let Some(service) = self.selected_local_service() else {
             self.toast(ToastLevel::Warn, "尚未检测到本地模型服务：按 R 重新检查");
@@ -520,7 +532,12 @@ impl App {
                         "自定义重启命令；留空使用内置 strata runtime restart",
                         &cfg.restart_command,
                     ),
-                    mk("模型目录", "额外扫描的本地模型目录（F6 实时监测；可留空）", &cfg.model_dir),
+                    mk("模型目录", "额外扫描的本地模型目录（实时监测；可留空）", &cfg.model_dir),
+                    mk(
+                        "下载命令",
+                        "在线模型查找/下载命令模板，支持 {model} 占位符（如 ollama pull {model}）",
+                        &cfg.download_command,
+                    ),
                 ],
             )
         } else {
@@ -570,7 +587,12 @@ impl App {
                     mk("启动命令", "启动命令（如 ollama serve / lms server start；空则无法启动）", &start),
                     mk("停止命令", "停止命令（如 lms server stop；空则停止由 RMAT 启动记录的进程）", &stop),
                     mk("重启命令", "重启命令（留空则自动执行停止 + 启动）", &restart),
-                    mk("模型目录", "额外扫描的本地模型目录（F6 实时监测；可留空）", &cfg.model_dir),
+                    mk("模型目录", "额外扫描的本地模型目录（实时监测；可留空）", &cfg.model_dir),
+                    mk(
+                        "下载命令",
+                        "在线模型查找/下载命令模板，支持 {model} 占位符（如 ollama pull {model} / lms get {model}）",
+                        &cfg.download_command,
+                    ),
                 ],
             )
         };
@@ -587,13 +609,13 @@ impl App {
 
     pub(crate) fn handle_local_service_editor_key(&mut self, key: crossterm::event::KeyEvent) {
         let Some(form) = self.local_service_editor.as_mut() else {
-            self.overlay = Some(OverlayKind::Models);
+            self.finish_local_service_editor_return();
             return;
         };
         match key.code {
             KeyCode::Esc => {
                 self.local_service_editor = None;
-                self.overlay = Some(OverlayKind::Models);
+                self.finish_local_service_editor_return();
             }
             KeyCode::Tab | KeyCode::Down => {
                 form.focus = (form.focus + 1) % form.fields.len();
@@ -614,7 +636,8 @@ impl App {
         let Some(form) = self.local_service_editor.take() else { return };
         let values: Vec<String> = form.fields.iter().map(|f| f.editor.text.trim().to_string()).collect();
         if form.is_strata {
-            let [profile, base_url, model, start, stop, restart, model_dir] = values.as_slice() else {
+            let [profile, base_url, model, start, stop, restart, model_dir, download] = values.as_slice()
+            else {
                 return;
             };
             self.config.strata.profile = profile.clone();
@@ -624,6 +647,7 @@ impl App {
             self.config.strata.stop_command = stop.clone();
             self.config.strata.restart_command = restart.clone();
             self.config.strata.model_dir = model_dir.clone();
+            self.config.strata.download_command = download.clone();
             if model.is_empty() {
                 self.selected_local_model = None;
                 self.local_model_override = false;
@@ -637,12 +661,12 @@ impl App {
             self.persist_config();
             self.spawn_strata_init();
             self.refresh_local_services();
-            self.overlay = Some(OverlayKind::Models);
+            self.finish_local_service_editor_return();
             self.local_service_op_msg = Some(("已保存本地 Strata 服务配置".to_string(), false));
             self.toast(ToastLevel::Success, "已保存本地 Strata 服务配置（自动探测更新中）");
             return;
         }
-        let [name, base_url, models, start, stop, restart, model_dir] = values.as_slice() else {
+        let [name, base_url, models, start, stop, restart, model_dir, download] = values.as_slice() else {
             return;
         };
         let parsed_models: Vec<String> = models
@@ -681,6 +705,7 @@ impl App {
         cfg.stop_command = stop.clone();
         cfg.restart_command = restart.clone();
         cfg.model_dir = model_dir.clone();
+        cfg.download_command = download.clone();
         cfg.kind = ProviderKind::Local;
         cfg.enabled = true;
         if let Some(err) = cfg.validate() {
@@ -719,7 +744,7 @@ impl App {
         self.spawn_providers_discover();
         self.refresh_local_services();
         self.refresh_picker_after_services_change();
-        self.overlay = Some(OverlayKind::Models);
+        self.finish_local_service_editor_return();
         self.local_service_op_msg = Some((format!("已保存本地服务 {} 配置", cfg.name), false));
         self.toast(ToastLevel::Success, format!("已保存本地服务 {} 配置（自动探测更新中）", cfg.name));
     }
@@ -807,8 +832,14 @@ impl App {
                 self.local_disk_models_error = Some(err);
             }
         }
-        if matches!(self.overlay, Some(OverlayKind::LocalModelPicker) | Some(OverlayKind::Console)) {
+        if matches!(
+            self.overlay,
+            Some(OverlayKind::LocalModelPicker) | Some(OverlayKind::Console) | Some(OverlayKind::Services)
+        ) {
             self.rebuild_local_model_candidates();
+        }
+        if self.overlay == Some(OverlayKind::Services) {
+            self.services_sync_model_snapshot();
         }
     }
 
@@ -888,22 +919,46 @@ impl App {
             self.toast(ToastLevel::Warn, "控制台尚未检测到模型");
             return;
         };
-        if !target.local {
+        if !self.open_local_model_picker_for_model(target, false) {
             self.toast(ToastLevel::Warn, "请先在控制台模型列表中选择本地模型，再按 M 更换模型");
-            return;
+        }
+    }
+
+    pub(crate) fn open_local_model_picker_for_model(
+        &mut self,
+        target: DetectedModel,
+        return_to_services: bool,
+    ) -> bool {
+        if !target.local {
+            self.toast(ToastLevel::Warn, "仅本地模型支持从硬盘/本地服务模型更换模型");
+            return false;
         }
         self.local_model_candidates = self.build_local_model_candidates();
         if self.local_model_candidates.is_empty() {
             self.toast(ToastLevel::Warn, "尚未监测到可用本地模型：请稍候（硬盘扫描中）或按 R 重新扫描");
-            return;
+            return false;
         }
         self.local_model_picker_selected =
             self.local_model_candidates.iter().position(|c| c.name == target.model_id).unwrap_or(0);
         self.local_model_picker_scroll = 0;
         self.local_model_picker_target = Some(target);
+        self.local_model_picker_return_to_services = return_to_services;
         self.overlay = Some(OverlayKind::LocalModelPicker);
         if !self.local_disk_models_scanning {
             self.spawn_local_disk_scan();
+        }
+        true
+    }
+
+    fn finish_local_model_picker_return(&mut self) {
+        self.local_model_picker_target = None;
+        if self.local_model_picker_return_to_services {
+            self.local_model_picker_return_to_services = false;
+            self.services_sync_model_snapshot();
+            self.refresh_local_services();
+            self.overlay = Some(OverlayKind::Services);
+        } else {
+            self.overlay = Some(OverlayKind::Console);
         }
     }
 
@@ -911,8 +966,7 @@ impl App {
         let len = self.local_model_candidates.len().max(1);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.local_model_picker_target = None;
-                self.overlay = Some(OverlayKind::Console);
+                self.finish_local_model_picker_return();
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.local_model_picker_selected = self.local_model_picker_selected.saturating_sub(1);
@@ -980,7 +1034,7 @@ impl App {
                 else {
                     self.toast(
                         ToastLevel::Warn,
-                        format!("本地服务 {provider_id} 未在配置中：请先在 F4 配置该服务"),
+                        format!("本地服务 {provider_id} 未在配置中：请先在服务设置中配置该服务"),
                     );
                     return;
                 };
@@ -1023,11 +1077,111 @@ impl App {
                 return;
             }
         }
-        self.local_model_picker_target = None;
-        self.overlay = Some(OverlayKind::Console);
         self.refresh_console_models();
         self.refresh_local_services();
         self.rebuild_local_model_candidates();
+        if self.local_model_picker_return_to_services {
+            let backend = target.backend.clone();
+            let chosen = match &backend {
+                BackendKind::Strata => Some(self.effective_local_model()),
+                BackendKind::Provider(id) => self.provider_choices.get(id).cloned(),
+                BackendKind::Dsh => None,
+            };
+            if let Some(chosen) = chosen
+                && let Some(found) =
+                    self.detected_models().into_iter().find(|m| m.backend == backend && m.model_id == chosen)
+            {
+                self.services_model = Some(found);
+            }
+        }
+        self.finish_local_model_picker_return();
+    }
+
+    // ── 在线模型查找与下载（本地服务设置内）────────────────────────────
+
+    pub(crate) fn effective_download_command(&self, service_id: &str) -> String {
+        if service_id == "strata" {
+            return self.config.strata.download_command.trim().to_string();
+        }
+        if let Some(cfg) = self.config.providers.iter().find(|p| p.id == service_id)
+            && !cfg.download_command.trim().is_empty()
+        {
+            return cfg.download_command.trim().to_string();
+        }
+        let lower = service_id.to_ascii_lowercase();
+        if lower.contains("ollama") {
+            "ollama pull {model}".to_string()
+        } else if lower.contains("lmstudio") || lower.contains("lm-studio") {
+            "lms get {model}".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub(crate) fn open_service_model_download(&mut self, service_id: &str, model: &str) {
+        let model = model.trim();
+        if model.is_empty() {
+            self.toast(ToastLevel::Warn, "请先选择或输入要下载的模型名称");
+            return;
+        }
+        let template = self.effective_download_command(service_id);
+        if template.is_empty() {
+            self.toast(
+                ToastLevel::Error,
+                "该本地服务未配置下载命令：请在服务设置中配置 download_command（如 ollama pull {model}）",
+            );
+            return;
+        }
+        let command = if template.contains("{model}") {
+            template.replace("{model}", &shell_quote(model))
+        } else {
+            format!("{template} {}", shell_quote(model))
+        };
+        let log_path =
+            self.paths.data_dir.join("logs").join(format!("local_service_{service_id}_download.log"));
+        let tx = self.tx.clone();
+        let id = service_id.to_string();
+        let model_text = model.to_string();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.toast(ToastLevel::Warn, "当前运行时无法执行模型下载");
+            return;
+        };
+        self.toast(ToastLevel::Info, format!("正在后台下载本地模型 {model}…（日志 data/logs）"));
+        handle.spawn(async move {
+            let result = start_service_detached(&command, &log_path).await.map(Some);
+            let _ = tx.send(AppEvent::LocalServiceDownloadDone { service_id: id, model: model_text, result });
+        });
+    }
+
+    pub(crate) fn handle_local_service_download_done(
+        &mut self,
+        service_id: String,
+        model: String,
+        result: Result<Option<u32>, String>,
+    ) {
+        match result {
+            Ok(pid) => {
+                self.local_service_op_msg = Some((
+                    format!("本地服务 {service_id} 已启动下载模型 {model}（PID {}）", pid.unwrap_or(0)),
+                    false,
+                ));
+                self.toast(
+                    ToastLevel::Success,
+                    format!("本地服务 {service_id} 已启动下载模型 {model}（后台执行，完成后重新扫描）"),
+                );
+            }
+            Err(err) => {
+                self.local_service_op_msg =
+                    Some((format!("本地服务 {service_id} 下载 {model} 失败：{err}"), true));
+                self.toast(ToastLevel::Error, format!("本地服务 {service_id} 下载 {model} 失败：{err}"));
+            }
+        }
+        self.spawn_local_disk_scan();
+        self.spawn_providers_discover();
+        if service_id == "strata" {
+            self.spawn_strata_probe();
+        }
+        self.refresh_local_services();
     }
 }
 

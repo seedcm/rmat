@@ -483,7 +483,7 @@ impl App {
             "上下文用量（实时估算）".to_string(),
             format!("• 已使用：{}（{} tokens）", human_tokens(usage.used as u64), usage.used),
             format!(
-                "• 当前设定：{}（{} tokens）——当前模型有效 context_budget = {}，max_tokens = {}（可在 F6 控制台按模型独立设置）",
+                "• 当前设定：{}（{} tokens）——当前模型有效 context_budget = {}，max_tokens = {}（可在 F2 服务设置 → 模型设置按模型独立设置）",
                 human_tokens(usage.configured as u64),
                 usage.configured,
                 self.active_model_params().context_budget,

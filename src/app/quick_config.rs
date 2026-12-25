@@ -20,7 +20,7 @@ impl App {
         self.deepseek_key_submitting = false;
         self.deepseek_key_error = None;
         self.deepseek_key_field.clear();
-        if self.overlay == Some(OverlayKind::DeepSeekKey) {
+        if self.overlay == Some(OverlayKind::DeepSeekKey) && !self.services_return_from_pending() {
             self.overlay = None;
         }
     }
@@ -133,6 +133,8 @@ impl App {
             );
         }
         self.refresh_provider_balance(&id);
+        self.services_after_quick_key_provider(&id);
+        let _ = self.services_return_from_pending();
     }
 
     pub(crate) fn handle_deepseek_key_key(&mut self, key: KeyEvent) {
@@ -189,7 +191,7 @@ impl App {
         self.account_auth_url.clear();
         self.account_auth_status.clear();
         self.account_auth_error = None;
-        if self.overlay == Some(OverlayKind::AccountAuth) {
+        if self.overlay == Some(OverlayKind::AccountAuth) && !self.services_return_from_pending() {
             self.overlay = None;
         }
     }
@@ -403,7 +405,9 @@ impl App {
                     self.scroll = 0;
                     self.think_scroll = 0;
                     self.dsh_selected_model = Some(access.model.clone());
-                    self.overlay = None;
+                    if !self.services_return_from_pending() {
+                        self.overlay = None;
+                    }
                     self.account_auth_url.clear();
                     self.account_auth_status.clear();
                     self.account_auth_error = None;

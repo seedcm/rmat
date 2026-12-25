@@ -217,7 +217,7 @@ impl App {
         if model.backend == BackendKind::Dsh {
             self.toast(
                 ToastLevel::Info,
-                "在线 DSH 模型的采样与输出参数由服务端管理；可在 F4 切换模型/思考档位，F5 设置权限",
+                "在线 DSH 模型的采样与输出参数由服务端管理；可在 F2 服务设置切换模型/推理强度与权限",
             );
             return;
         }

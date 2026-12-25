@@ -149,6 +149,9 @@ pub struct ProviderConfig {
     pub restart_command: String,
     #[serde(default)]
     pub model_dir: String,
+    /// 本地服务在线查找/下载模型的命令模板（支持 {model} 占位符；留空使用内置默认/需配置）。
+    #[serde(default)]
+    pub download_command: String,
 }
 
 impl Default for ProviderConfig {
@@ -168,6 +171,7 @@ impl Default for ProviderConfig {
             stop_command: String::new(),
             restart_command: String::new(),
             model_dir: String::new(),
+            download_command: String::new(),
         }
     }
 }
@@ -394,7 +398,7 @@ pub struct Config {
     #[serde(default)]
     pub permissions: PermissionsConfig,
     /// 按模型隔离的权限设置（键为 active_model_key，如 strata::<model> / dsh::<model> / provider:<id>::<model>）；
-    /// 未在此表中的模型沿用 permissions 默认值。F5 可为任意检测到的模型设置权限，实时生效。
+    /// 未在此表中的模型沿用 permissions 默认值。F2 服务设置可为任意检测到的模型设置权限，实时生效。
     #[serde(default)]
     pub model_permissions: std::collections::BTreeMap<String, PermissionsConfig>,
     /// 按模型隔离的可选参数覆盖（键为 active_model_key）；未设置时继承全局 [params]。
@@ -595,6 +599,9 @@ pub struct StrataConfig {
     pub restart_command: String,
     #[serde(default)]
     pub model_dir: String,
+    /// 本地服务在线查找/下载模型的命令模板（支持 {model} 占位符；留空使用内置默认/需配置）。
+    #[serde(default)]
+    pub download_command: String,
 }
 
 impl Default for StrataConfig {
@@ -612,6 +619,7 @@ impl Default for StrataConfig {
             stop_command: String::new(),
             restart_command: String::new(),
             model_dir: String::new(),
+            download_command: String::new(),
         }
     }
 }
@@ -674,11 +682,7 @@ impl Default for PaneShortcutsConfig {
 pub const SYSTEM_SHORTCUT_ACTIONS: &[(&str, &str, &str)] = &[
     ("", "（空）", "(empty)"),
     ("help", "帮助", "Help"),
-    ("history", "历史会话", "History"),
-    ("usage", "用量与余额", "Usage & Balance"),
-    ("models", "模型选择", "Model Selection"),
-    ("permissions", "模型权限", "Model Permissions"),
-    ("console", "控制台", "Console"),
+    ("service_settings", "服务设置", "Services"),
     ("system_settings", "系统设置", "System Settings"),
     ("queue", "队列管理", "Queue"),
     ("backends", "后端与提供方", "Backends"),
@@ -696,8 +700,7 @@ pub fn shortcut_action_label(action: &str, english: bool) -> &'static str {
 }
 
 /// F1–F12 功能键绑定（值来自 SYSTEM_SHORTCUT_ACTIONS；空字符串表示未分配）。
-/// 默认：F1 帮助、F2 历史会话、F3 用量与余额、F4 模型选择、F5 模型权限、F6 控制台、
-/// F7–F11 为空、F12 系统设置。
+/// 默认：F1 帮助、F2 服务设置（整合原 F2–F6 全部功能）、F3–F11 为空、F12 系统设置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SystemShortcutsConfig {
@@ -719,11 +722,11 @@ impl Default for SystemShortcutsConfig {
     fn default() -> Self {
         Self {
             f1: "help".to_string(),
-            f2: "history".to_string(),
-            f3: "usage".to_string(),
-            f4: "models".to_string(),
-            f5: "permissions".to_string(),
-            f6: "console".to_string(),
+            f2: "service_settings".to_string(),
+            f3: String::new(),
+            f4: String::new(),
+            f5: String::new(),
+            f6: String::new(),
             f7: String::new(),
             f8: String::new(),
             f9: String::new(),
@@ -778,7 +781,11 @@ impl SystemShortcutsConfig {
         let mut seen = std::collections::HashSet::new();
         for idx in 0..12 {
             let Some(slot) = self.key_action_mut(idx) else { continue };
-            let action = slot.trim().to_ascii_lowercase();
+            let mut action = slot.trim().to_ascii_lowercase();
+            // 升级迁移：旧 F2 历史会话动作迁移为统一服务设置；旧 F3–F6 动作不再作为快捷键动作。
+            if action == "history" {
+                action = "service_settings".to_string();
+            }
             if !action.is_empty() && (!valid.contains(&action.as_str()) || !seen.insert(action.clone())) {
                 slot.clear();
             } else {
@@ -922,11 +929,13 @@ impl Config {
                 config.strata.stop_command = config.strata.stop_command.trim().to_string();
                 config.strata.restart_command = config.strata.restart_command.trim().to_string();
                 config.strata.model_dir = config.strata.model_dir.trim().to_string();
+                config.strata.download_command = config.strata.download_command.trim().to_string();
                 for p in &mut config.providers {
                     p.start_command = p.start_command.trim().to_string();
                     p.stop_command = p.stop_command.trim().to_string();
                     p.restart_command = p.restart_command.trim().to_string();
                     p.model_dir = p.model_dir.trim().to_string();
+                    p.download_command = p.download_command.trim().to_string();
                 }
                 for server in &mut config.mcp_servers {
                     server.normalize();

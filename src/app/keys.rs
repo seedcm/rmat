@@ -102,6 +102,9 @@ impl App {
                 OverlayKind::SystemSettings => self.handle_system_settings_key(key),
                 OverlayKind::LocalServiceConfig => self.handle_local_service_editor_key(key),
                 OverlayKind::LocalModelPicker => self.handle_local_model_picker_key(key),
+                OverlayKind::Services => self.handle_services_key(key),
+                OverlayKind::OnlineProviderConfig => self.handle_online_provider_editor_key(key),
+                OverlayKind::ServiceModelSearch => self.handle_service_model_search_key(key),
             }
             return;
         }
@@ -162,6 +165,7 @@ impl App {
             OverlayShortcut::StagedAttachments => overlay == OverlayKind::StagedAttachments,
             OverlayShortcut::Console => overlay == OverlayKind::Console,
             OverlayShortcut::SystemSettings => overlay == OverlayKind::SystemSettings,
+            OverlayShortcut::Services => overlay == OverlayKind::Services,
         }
     }
 
@@ -190,6 +194,15 @@ impl App {
         if matches!(self.overlay, Some(OverlayKind::AttachPath)) {
             self.attach_path_kind = None;
             self.attach_path_editor.clear();
+        }
+        if matches!(
+            self.overlay,
+            Some(OverlayKind::Login)
+                | Some(OverlayKind::DeepSeekKey)
+                | Some(OverlayKind::AccountAuth)
+                | Some(OverlayKind::Services)
+        ) {
+            self.services_pending_return = None;
         }
         self.overlay = None;
     }
@@ -783,14 +796,18 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 if !self.login_form.submitting {
-                    self.overlay = None;
                     self.login_form.error = None;
+                    if !self.services_return_from_pending() {
+                        self.overlay = None;
+                    }
                 }
             }
             KeyCode::Char('c') if ctrl => {
                 if !self.login_form.submitting {
-                    self.overlay = None;
                     self.login_form.error = None;
+                    if !self.services_return_from_pending() {
+                        self.overlay = None;
+                    }
                 }
             }
             _ if self.login_form.submitting => {}

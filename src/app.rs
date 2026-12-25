@@ -27,6 +27,7 @@ mod input_history;
 mod local_services;
 mod network;
 mod quick_config;
+mod services;
 mod terminal;
 pub use self::terminal::TerminalPane;
 mod voice;
@@ -66,6 +67,10 @@ pub(crate) use self::local_services::{
     LocalDiskModel, LocalModelCandidate, LocalServiceEditorForm, LocalServiceEntry,
 };
 pub(crate) use self::local_services::{LocalServiceAction, format_bytes};
+pub(crate) use self::services::{
+    ModelRowAction, OnlineProviderEditorForm, ServiceModelSearchState, ServiceRowAction, ServiceTarget,
+    ServicesLevel, ServicesPendingReturn, ServicesTab,
+};
 use self::tools::local_tool_system_prompt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +258,9 @@ pub enum OverlayKind {
     SystemSettings,
     LocalServiceConfig,
     LocalModelPicker,
+    Services,
+    OnlineProviderConfig,
+    ServiceModelSearch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +284,7 @@ pub enum OverlayShortcut {
     StagedAttachments,
     Console,
     SystemSettings,
+    Services,
 }
 
 /// DeepSeek 账号网页登录授权后的访问/运行能力检测状态。
@@ -494,6 +503,12 @@ pub struct CommandSpec {
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "help", usage: "/help", desc: "快捷键与命令帮助" },
     CommandSpec {
+        name: "services",
+        usage: "/services",
+        desc: "服务设置（F2 统一面板：本地/在线服务、配置、模型参数/权限/用量/历史）",
+    },
+    CommandSpec { name: "service", usage: "/service", desc: "服务设置（同 /services，F2）" },
+    CommandSpec {
         name: "login", usage: "/login", desc: "登录在线 DSH（用户名/密码 + API 令牌）"
     },
     CommandSpec { name: "logout", usage: "/logout", desc: "退出在线 DSH 并清除本机保存的凭据" },
@@ -507,7 +522,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "mode",
         usage: "/mode [strata|dsh|provider:id]",
-        desc: "选择后端 / 模型提供方（F4 模型选择或 F6 控制台）",
+        desc: "选择后端 / 模型提供方（旧面板；F2 服务设置为统一入口）",
     },
     CommandSpec {
         name: "providers", usage: "/providers", desc: "查看与切换在线/本地模型提供方"
@@ -515,30 +530,42 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "model",
         usage: "/model",
-        desc: "选择全部本地/在线模型（F4；DSH 可用 ←→ 选思考档位）",
+        desc: "选择全部本地/在线模型（旧 /model 面板；F2 服务设置 → 模型）",
     },
     CommandSpec { name: "params", usage: "/params", desc: "模型参数设置（自动/手动）" },
     CommandSpec {
-        name: "console", usage: "/console", desc: "控制台：全部本地/在线模型设置（F6）"
+        name: "console",
+        usage: "/console",
+        desc: "旧控制台面板（/console；F2 服务设置为统一入口）",
     },
     CommandSpec {
         name: "settings", usage: "/settings", desc: "系统设置：语言/主题/插件/快捷键/滚动（F12）"
     },
     CommandSpec { name: "new", usage: "/new", desc: "新建会话（Ctrl+N）" },
     CommandSpec {
-        name: "sessions", usage: "/sessions", desc: "历史会话记录（当前激活模型 + 当前项目，F2）"
+        name: "sessions",
+        usage: "/sessions",
+        desc: "旧历史面板（/sessions；F2 服务设置 → 模型 → 历史会话）",
     },
-    CommandSpec { name: "history", usage: "/history", desc: "历史会话记录（同 /sessions，F2）" },
+    CommandSpec {
+        name: "history",
+        usage: "/history",
+        desc: "旧历史面板（同 /sessions；F2 模型设置内也可打开）",
+    },
     CommandSpec { name: "clear", usage: "/clear", desc: "清空当前会话内容" },
     CommandSpec { name: "reasoning", usage: "/reasoning", desc: "显示/隐藏右侧思考过程窗格" },
-    CommandSpec { name: "usage", usage: "/usage", desc: "全部本地/在线模型用量与余额（F3）" },
+    CommandSpec {
+        name: "usage",
+        usage: "/usage",
+        desc: "旧用量余额面板（/usage；F2 服务设置 → 模型详情实时显示）",
+    },
     CommandSpec {
         name: "balance", usage: "/balance", desc: "刷新并显示当前在线模型余额（右上角）"
     },
     CommandSpec {
         name: "permissions",
         usage: "/permissions",
-        desc: "模型权限：全部本地/在线模型（F5，实时生效）",
+        desc: "旧权限面板（/permissions；F2 服务设置 → 模型 → 权限与审批）",
     },
     CommandSpec {
         name: "project",
@@ -934,6 +961,15 @@ pub enum AppEvent {
         seq: u64,
         result: Result<Vec<LocalDiskModel>, String>,
     },
+    LocalServiceDownloadDone {
+        service_id: String,
+        model: String,
+        result: Result<Option<u32>, String>,
+    },
+    ServiceModelSearchResults {
+        seq: u64,
+        result: Result<Vec<String>, String>,
+    },
     DshConnected {
         seq: u64,
         client: Arc<DshClient>,
@@ -1184,6 +1220,23 @@ pub struct App {
     pub local_model_picker_selected: usize,
     pub local_model_picker_scroll: usize,
     pub local_model_picker_target: Option<DetectedModel>,
+    pub local_model_picker_return_to_services: bool,
+    pub local_service_editor_return_to_services: bool,
+
+    // F2 服务设置（统一整合 F2–F6）
+    pub services_tab: ServicesTab,
+    pub services_level: ServicesLevel,
+    pub services_selected: usize,
+    pub services_scroll: usize,
+    pub services_service: Option<ServiceTarget>,
+    pub services_service_selected: usize,
+    pub services_service_scroll: usize,
+    pub services_model: Option<DetectedModel>,
+    pub services_model_selected: usize,
+    pub services_model_scroll: usize,
+    pub services_pending_return: Option<ServicesPendingReturn>,
+    pub online_provider_editor: Option<OnlineProviderEditorForm>,
+    pub service_search: Option<ServiceModelSearchState>,
 
     // 历史聊天记录弹层
     pub history_entries: Vec<HistoryEntry>,
@@ -1564,6 +1617,21 @@ impl App {
             local_model_picker_selected: 0,
             local_model_picker_scroll: 0,
             local_model_picker_target: None,
+            local_model_picker_return_to_services: false,
+            local_service_editor_return_to_services: false,
+            services_tab: ServicesTab::Local,
+            services_level: ServicesLevel::List,
+            services_selected: 0,
+            services_scroll: 0,
+            services_service: None,
+            services_service_selected: 0,
+            services_service_scroll: 0,
+            services_model: None,
+            services_model_selected: 0,
+            services_model_scroll: 0,
+            services_pending_return: None,
+            online_provider_editor: None,
+            service_search: None,
             history_entries: Vec::new(),
             history_delete: None,
             deleted_remote_sessions,
@@ -1784,6 +1852,24 @@ impl App {
                     if !self.strata_probing && !self.strata_busy {
                         self.spawn_strata_probe();
                     }
+                }
+            }
+            Some(OverlayKind::Services) => {
+                if self.tick.is_multiple_of(24) {
+                    self.refresh_services_state();
+                }
+                if self.tick.is_multiple_of(72) {
+                    if !self.providers_probing {
+                        self.spawn_providers_discover();
+                    }
+                    if !self.strata_probing && !self.strata_busy {
+                        self.spawn_strata_probe();
+                    }
+                }
+                if !self.local_disk_models_scanning
+                    && self.local_disk_models_last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    self.spawn_local_disk_scan();
                 }
             }
             Some(OverlayKind::Console) | Some(OverlayKind::LocalModelPicker) => {
@@ -2555,7 +2641,7 @@ impl App {
             action: BackendAction::Switch,
             title: "本地 Strata".to_string(),
             detail: format!(
-                "本地内置推理 · {strata_status} · 地址 {} · F6 控制台",
+                "本地内置推理 · {strata_status} · 地址 {} · F2 服务设置",
                 self.strata.effective_base_url
             ),
             current: self.backend == BackendKind::Strata,
@@ -2576,15 +2662,15 @@ impl App {
                     DeepSeekAccountCheckState::Unknown => "",
                 };
                 format!(
-                    "在线 DeepSeek Harness · 已连接{login} · {} · {} 个会话 · F6 控制台",
+                    "在线 DeepSeek Harness · 已连接{login} · {} · {} 个会话 · F2 服务设置",
                     a.display_url(),
                     self.dsh_sessions.len()
                 )
             }
             (Some(a), status) => {
-                format!("在线 DeepSeek Harness · {} · {} · F6 控制台", status.label(), a.display_url())
+                format!("在线 DeepSeek Harness · {} · {} · F2 服务设置", status.label(), a.display_url())
             }
-            (None, _) => "在线 DeepSeek Harness · 未登录（Enter 后登录）· F6 控制台".to_string(),
+            (None, _) => "在线 DeepSeek Harness · 未登录（Enter 后登录）· F2 服务设置".to_string(),
         };
         entries.push(BackendEntry {
             kind: BackendKind::Dsh,
@@ -2970,7 +3056,7 @@ impl App {
                 let Some(provider) = self.find_provider(&id).cloned() else {
                     self.toast(
                         ToastLevel::Error,
-                        format!("模型提供方 {id} 不存在，请按 F4 选择或 F6 控制台刷新提供方"),
+                        format!("模型提供方 {id} 不存在，请按 F2 服务设置检查服务配置或刷新提供方"),
                     );
                     return false;
                 };
@@ -2978,7 +3064,7 @@ impl App {
                     self.toast(
                         ToastLevel::Warn,
                         format!(
-                            "提供方 {} 没有可用模型：请检查配置或在 F6 控制台按 R 重新探测",
+                            "提供方 {} 没有可用模型：请检查配置或在 F2 服务设置中刷新探测",
                             provider.name()
                         ),
                     );
@@ -3154,7 +3240,10 @@ impl App {
         match self.store.load(id) {
             Ok(Some(session)) => {
                 if session.backend != self.backend.key() {
-                    self.toast(ToastLevel::Warn, "该历史会话属于其它后端，请切换到对应模型后从 F2 历史打开");
+                    self.toast(
+                        ToastLevel::Warn,
+                        "该历史会话属于其它后端，请切换到对应模型后从 F2 服务设置 → 模型 → 历史会话打开",
+                    );
                     return;
                 }
                 self.local_session = session;
@@ -4251,10 +4340,11 @@ impl App {
                 }
             }
         } else {
-            entries.push(header("在线模型 · DSH · 尚未连接（按 F6 控制台登录/连接）".to_string()));
+            entries.push(header("在线模型 · DSH · 尚未连接（按 F2 服务设置登录/连接）".to_string()));
         }
         if self.dsh_catalog.as_ref().is_some_and(|c| c.groups.is_empty()) {
-            entries.push(header("在线模型 · DSH · 目录中没有可用模型（按 F6 控制台刷新/重连）".to_string()));
+            entries
+                .push(header("在线模型 · DSH · 目录中没有可用模型（按 F2 服务设置刷新/重连）".to_string()));
         }
 
         // 4) 在线模型：在线自定义提供方
@@ -4516,6 +4606,7 @@ impl App {
     pub(crate) fn execute_command(&mut self, name: &str, args: &str) {
         match name {
             "help" => self.open_help(),
+            "services" | "service" => self.open_services_overlay(),
             "login" => self.open_login(),
             "logout" => self.logout_dsh(),
             "dsh" => self.open_dsh_overlay_or_login(),
@@ -4641,7 +4732,7 @@ impl App {
             if project.is_empty() { "未设置".to_string() } else { project }
         ));
         lines.push(format!(
-            "• 当前模型权限范围：{}（F5 权限面板按模型独立设置全部检测到的模型）；当前 DSH 会话权限：{}",
+            "• 当前模型权限范围：{}（F2 服务设置 → 模型 → 权限与审批可按模型独立设置）；当前 DSH 会话权限：{}",
             permissions::summary(self.current_permissions()),
             self.current_dsh_permission()
                 .map(|p| permissions::preset_label(&p))
@@ -4713,7 +4804,18 @@ mod tests {
         assert!(m.iter().all(|c| c.name.starts_with("st")));
         assert!(command_matches("/mode dsh").is_empty());
         assert!(command_matches("hello").is_empty());
-        for name in ["help", "params", "usage", "history", "sessions", "providers", "mode", "new", "model"] {
+        for name in [
+            "help",
+            "services",
+            "params",
+            "usage",
+            "history",
+            "sessions",
+            "providers",
+            "mode",
+            "new",
+            "model",
+        ] {
             assert!(find_command(name).is_some(), "missing command {name}");
         }
         assert!(find_command("nope").is_none());
@@ -5907,15 +6009,10 @@ mod tests {
         let press = |app: &mut App, code: KeyCode, mods: KeyModifiers| {
             app.handle_key(KeyEvent::new(code, mods));
         };
-        // 新默认 F1..F12：F1 帮助 / F2 历史 / F3 用量 / F4 模型 / F5 权限 / F6 控制台 / F12 系统设置；
-        // F7..F11 默认为空（不打开任何面板）。
+        // 新默认 F1..F12：F1 帮助 / F2 服务设置（整合原 F2–F6）/ F3–F11 为空 / F12 系统设置。
         let panels = [
             (KeyCode::F(1), OverlayKind::Help),
-            (KeyCode::F(2), OverlayKind::Sessions),
-            (KeyCode::F(3), OverlayKind::Usage),
-            (KeyCode::F(4), OverlayKind::Models),
-            (KeyCode::F(5), OverlayKind::Permissions),
-            (KeyCode::F(6), OverlayKind::Console),
+            (KeyCode::F(2), OverlayKind::Services),
             (KeyCode::F(12), OverlayKind::SystemSettings),
         ];
         for (code, expected) in panels {
@@ -5928,7 +6025,7 @@ mod tests {
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert_eq!(app.overlay, None, "esc close {expected:?}");
         }
-        for n in 7..=11 {
+        for n in 3..=11 {
             press(&mut app, KeyCode::F(n), KeyModifiers::NONE);
             assert_eq!(app.overlay, None, "F{n} 默认为空");
         }
@@ -5938,12 +6035,12 @@ mod tests {
         press(&mut app, KeyCode::F(7), KeyModifiers::NONE);
         assert_eq!(app.overlay, Some(OverlayKind::Help));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        // 面板间快捷键切换（F1 打开帮助，再按 F3 切换为用量，不滞留在旧面板）
+        // 面板间快捷键切换（F1 打开帮助，再按 F2 切换为服务设置，不滞留在旧面板）
         press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
         assert_eq!(app.overlay, Some(OverlayKind::Help));
-        press(&mut app, KeyCode::F(3), KeyModifiers::NONE);
-        assert_eq!(app.overlay, Some(OverlayKind::Usage));
-        press(&mut app, KeyCode::F(3), KeyModifiers::NONE);
+        press(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
+        press(&mut app, KeyCode::F(2), KeyModifiers::NONE);
         assert_eq!(app.overlay, None);
 
         // 输入框历史/命令/上传面板开关
@@ -6239,22 +6336,22 @@ mod tests {
         app.adjust_param_row(5, 1, false);
         assert_eq!(app.config.params.reasoning_effort, "off");
 
-        // 新 F1-F12 映射：F2 历史 / F3 用量 / F4 模型 / F5 权限 / F6 控制台 / F7-F11 为空 / F12 系统设置
+        // 新 F1-F12 映射：F2 服务设置（整合原 F2–F6）/ F3-F11 为空 / F12 系统设置
         app.overlay = None;
         app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Models));
+        assert_eq!(app.overlay, None, "旧 F4 默认空（融入 F2）");
         app.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Permissions));
+        assert_eq!(app.overlay, None, "旧 F5 默认空（融入 F2）");
         app.handle_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Console));
+        assert_eq!(app.overlay, None, "旧 F6 默认空（融入 F2）");
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
         assert_eq!(app.overlay, Some(OverlayKind::SystemSettings));
         app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
         assert_eq!(app.overlay, Some(OverlayKind::SystemSettings), "默认空的 F7 不应切换面板");
         app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Usage));
+        assert_eq!(app.overlay, Some(OverlayKind::SystemSettings), "默认空的 F3 不应切换面板");
         app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
         // 旧 DSH 面板 U 已移除（用量统一由 F3 打开；旧 DSH 面板仍可通过命令/自定义快捷键打开）
         app.overlay = Some(OverlayKind::Dsh);
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
@@ -6573,12 +6670,8 @@ mod tests {
         use crate::mcp::McpStatus;
         let (mut app, root) = test_app();
         assert_eq!(app.config.ui.shortcuts.f1, "help");
-        assert_eq!(app.config.ui.shortcuts.f2, "history");
-        assert_eq!(app.config.ui.shortcuts.f3, "usage");
-        assert_eq!(app.config.ui.shortcuts.f4, "models");
-        assert_eq!(app.config.ui.shortcuts.f5, "permissions");
-        assert_eq!(app.config.ui.shortcuts.f6, "console");
-        for idx in 6..11 {
+        assert_eq!(app.config.ui.shortcuts.f2, "service_settings");
+        for idx in 2..11 {
             assert!(app.config.ui.shortcuts.key_action(idx).is_empty(), "F{} 默认为空", idx + 1);
         }
         assert_eq!(app.config.ui.shortcuts.f12, "system_settings");
@@ -6612,12 +6705,12 @@ mod tests {
         app.adjust_system_setting(1);
         assert!(!app.config.mcp_servers[0].enabled);
         assert_eq!(app.mcp_servers[0].status, McpStatus::Disabled);
-        // 快捷键修改与去重：F4 models -> 下一个动作 permissions，自动清除旧 F5 绑定
+        // 快捷键修改与去重：空 F3 -> 下一个动作 help，自动清除旧 F1 绑定
         let shortcut_start = app.settings_shortcut_start();
-        app.settings_selected = shortcut_start + 3;
+        app.settings_selected = shortcut_start + 2;
         app.adjust_system_setting(1);
-        assert_eq!(app.config.ui.shortcuts.f4, "permissions");
-        assert!(app.config.ui.shortcuts.f5.is_empty(), "重复动作应自动从旧按键清除");
+        assert_eq!(app.config.ui.shortcuts.f3, "help");
+        assert!(app.config.ui.shortcuts.f1.is_empty(), "重复动作应自动从旧按键清除");
         let mut seen = std::collections::HashSet::new();
         for idx in 0..12 {
             let action = app.config.ui.shortcuts.key_action(idx);
@@ -6625,10 +6718,11 @@ mod tests {
                 assert!(seen.insert(action.to_string()), "快捷键动作不得重复：{action}");
             }
         }
-        // 空按键 F7 绑定动作（空 -> help，自动清除原 F1）
+        // 空按键 F7 绑定动作（空 -> help，但 help 已被 F3 占用则自动清除旧 F3）
         app.settings_selected = shortcut_start + 6;
         app.adjust_system_setting(1);
         assert_eq!(app.config.ui.shortcuts.f7, "help");
+        assert!(app.config.ui.shortcuts.f3.is_empty());
         assert!(app.config.ui.shortcuts.f1.is_empty());
         app.persist_config();
         let path = app.paths.config_file();
@@ -6638,22 +6732,21 @@ mod tests {
         assert_eq!(saved.ui.theme, app.theme.config_name());
         assert!(!saved.ui.marquee_enabled);
         assert!(!saved.mcp_servers[0].enabled);
-        assert_eq!(saved.ui.shortcuts.f4, "permissions");
-        assert!(saved.ui.shortcuts.f5.is_empty());
-        assert_eq!(saved.ui.shortcuts.f7, "help");
+        assert_eq!(saved.ui.shortcuts.f3, "");
         assert!(saved.ui.shortcuts.f1.is_empty());
-        // 快捷键修改后即时按新映射生效：F4 -> 权限，F7 -> 帮助
+        assert_eq!(saved.ui.shortcuts.f7, "help");
+        // 快捷键修改后即时按新映射生效：F7 -> 帮助，F2 -> 服务设置
         app.overlay = None;
-        app.handle_key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::F(4),
-            crossterm::event::KeyModifiers::NONE,
-        ));
-        assert_eq!(app.overlay, Some(OverlayKind::Permissions));
         app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::F(7),
             crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(app.overlay, Some(OverlayKind::Help));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::F(2),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6748,7 +6841,7 @@ mod tests {
         assert_eq!(app.overlay, Some(OverlayKind::LocalServiceConfig));
         {
             let form = app.local_service_editor.as_mut().unwrap();
-            assert_eq!(form.fields.len(), 7);
+            assert_eq!(form.fields.len(), 8);
             form.fields[1].editor.set_text("http://127.0.0.1:19998/v1".to_string());
             form.fields[2].editor.set_text("m2, m3".to_string());
             form.fields[3].editor.set_text("sleep 45".to_string());
@@ -6980,6 +7073,713 @@ mod tests {
         let saved = Config::load(&app.paths.config_file()).unwrap();
         assert_eq!(saved.strata.model, "later");
         assert!(app.local_disk_models.iter().any(|d| d.name == "later"));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn f2_service_settings_local_and_online_flows_settings_and_details() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let root = std::env::temp_dir().join(format!("rmat-f2-services-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        let model_dir = root.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("foo.gguf"), b"fake-gguf-content").unwrap();
+        let local_cfg = ProviderConfig {
+            id: "loc1".into(),
+            name: "Local One".into(),
+            kind: ProviderKind::Local,
+            base_url: "http://127.0.0.1:19991/v1".into(),
+            models: vec!["m1".into(), "m2".into()],
+            default_model: "m1".into(),
+            enabled: true,
+            start_command: "sleep 30".into(),
+            stop_command: String::new(),
+            restart_command: String::new(),
+            model_dir: model_dir.to_string_lossy().to_string(),
+            download_command: "true {model}".into(),
+            ..Default::default()
+        };
+        let online_cfg = ProviderConfig {
+            id: "onp".into(),
+            name: "Online One".into(),
+            kind: ProviderKind::Online,
+            base_url: "http://127.0.0.1:19992/v1".into(),
+            api_key: "sk-old".into(),
+            models: vec!["online-m1".into(), "online-m2".into()],
+            default_model: "online-m1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        app.config.providers = vec![local_cfg.clone(), online_cfg.clone()];
+        app.providers = vec![
+            ProviderState {
+                config: local_cfg,
+                source: ProviderSource::Configured,
+                reachable: true,
+                models: vec![
+                    OpenAiModel { id: "m1".into(), context_length: Some(8192) },
+                    OpenAiModel { id: "m2".into(), context_length: Some(8192) },
+                ],
+                error: None,
+                api_key_configured: false,
+                latency_ms: Some(2),
+            },
+            ProviderState {
+                config: online_cfg,
+                source: ProviderSource::Configured,
+                reachable: true,
+                models: vec![
+                    OpenAiModel { id: "online-m1".into(), context_length: Some(32768) },
+                    OpenAiModel { id: "online-m2".into(), context_length: Some(32768) },
+                ],
+                error: None,
+                api_key_configured: true,
+                latency_ms: Some(5),
+            },
+        ];
+        app.provider_choices.insert("loc1".into(), "m1".into());
+        app.provider_choices.insert("onp".into(), "online-m1".into());
+        app.backend = BackendKind::Provider("loc1".into());
+        app.local_session.backend = "provider:loc1".into();
+        app.local_session.model = "m1".into();
+        app.local_session.messages.push(Message::user("hi"));
+        let mut answer = Message::assistant("hello");
+        answer.stats = Some(MessageStats {
+            prompt_tokens: Some(40),
+            completion_tokens: Some(20),
+            total_tokens: Some(60),
+            cache_read_tokens: Some(7),
+            cache_write_tokens: Some(3),
+            ..Default::default()
+        });
+        app.local_session.messages.push(answer);
+        app.local_disk_models = vec![LocalDiskModel {
+            name: "m1".into(),
+            format: "GGUF".into(),
+            source: "模型目录".into(),
+            path: model_dir.join("m1.gguf").to_string_lossy().to_string(),
+            size_bytes: 1024,
+            available: true,
+        }];
+        // F2 打开 → 服务设置本地列表，Tab 切换在线，高亮已配置运行中的服务
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
+        assert_eq!(app.services_tab, ServicesTab::Local);
+        assert_eq!(app.services_level, ServicesLevel::List);
+        let local_idx = app.local_services.iter().position(|s| s.id == "loc1").unwrap();
+        let loc = &app.local_services[local_idx];
+        assert!(loc.configured && loc.running);
+        app.services_selected = local_idx;
+        // Tab 切换到在线服务列表
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.services_tab, ServicesTab::Online);
+        let online_entries = app.online_service_entries();
+        assert!(online_entries.iter().any(|e| e.id == "dsh"));
+        let onp_idx = online_entries.iter().position(|e| e.id == "onp").unwrap();
+        assert!(online_entries[onp_idx].configured && online_entries[onp_idx].running);
+        assert!(app.services_online_list_len() >= online_entries.len() + 2);
+        // Tab 回本地，Enter 打开本地服务设置
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.services_tab, ServicesTab::Local);
+        app.services_selected = local_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        assert_eq!(app.services_service, Some(ServiceTarget::Local("loc1".into())));
+        let rows = app.service_panel_rows(&ServiceTarget::Local("loc1".into()));
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        for expected in [
+            "Base URL",
+            "启动命令",
+            "停止命令",
+            "重启命令",
+            "下载命令",
+            "启动服务",
+            "停止服务",
+            "重启服务",
+            "查找并下载模型（在线）",
+        ] {
+            assert!(
+                labels.iter().any(|l| l.contains(expected)),
+                "missing service row {expected}: {labels:?}"
+            );
+        }
+        assert!(labels.iter().any(|l| l == &"m1"), "自动发现模型列表应包含 m1: {labels:?}");
+        assert!(labels.iter().any(|l| l == &"m2"), "自动发现模型列表应包含 m2: {labels:?}");
+        let info = app.service_info_lines(&ServiceTarget::Local("loc1".into())).join(" ");
+        assert!(info.contains("http://127.0.0.1:19991/v1"));
+        assert!(info.contains("运行中"));
+        assert!(info.contains("m1"));
+        // 服务配置编辑 → Esc 返回服务设置面板
+        let config_row = rows.iter().position(|r| matches!(r.action, ServiceRowAction::LocalConfig)).unwrap();
+        app.services_service_selected = config_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::LocalServiceConfig));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        // 查找并下载模型面板 → Esc 返回服务
+        let dl_row = app
+            .service_panel_rows(&ServiceTarget::Local("loc1".into()))
+            .iter()
+            .position(|r| matches!(r.action, ServiceRowAction::LocalDownload))
+            .unwrap();
+        app.services_service_selected = dl_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::ServiceModelSearch));
+        assert!(app.service_search.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
+        // 下载命令执行（使用配置的模板 true {model}）
+        app.open_service_model_download("loc1", "foo");
+        let ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceDownloadDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("download event");
+        app.handle_event(ev);
+        assert!(
+            app.local_service_op_msg.as_ref().is_some_and(|(m, _)| m.contains("下载模型 foo")),
+            "download msg: {:?}",
+            app.local_service_op_msg
+        );
+        // 选择模型 m1 → 模型设置/详情
+        let model_row = app
+            .service_panel_rows(&ServiceTarget::Local("loc1".into()))
+            .iter()
+            .position(|r| matches!(&r.action, ServiceRowAction::OpenModel(m) if m.model_id == "m1"))
+            .unwrap();
+        app.services_service_selected = model_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::Model);
+        assert!(app.services_model.is_some());
+        let model_rows = app.model_panel_rows(app.services_model.as_ref().unwrap());
+        let mlabels: Vec<&str> = model_rows.iter().map(|r| r.label.as_str()).collect();
+        for expected in [
+            "切换 / 激活模型",
+            "启动本地服务",
+            "温度 temperature",
+            "读取 / 权限预设",
+            "审批方式",
+            "写入 / 编辑文件权限",
+            "命令执行权限",
+            "网络访问权限",
+            "其他工具调用权限",
+            "工作区范围",
+            "历史会话 / 项目",
+            "更换模型",
+        ] {
+            assert!(
+                mlabels.iter().any(|l| l.contains(expected)),
+                "missing model row {expected}: {mlabels:?}"
+            );
+        }
+        let minfo = app.model_info_lines(app.services_model.as_ref().unwrap()).join(" ");
+        for expected in [
+            "总计 60",
+            "输入 40",
+            "输出 20",
+            "缓存读 7",
+            "缓存写 3",
+            "参与会话 1",
+            "推理强度",
+            "当前权限",
+            "工作区范围",
+            "模型路径",
+            "m1.gguf",
+        ] {
+            assert!(minfo.contains(expected), "missing model detail {expected}: {minfo}");
+        }
+        // 调整参数：温度 +0.1
+        let temp_row = app
+            .model_panel_rows(app.services_model.as_ref().unwrap())
+            .iter()
+            .position(|r| matches!(r.action, ModelRowAction::Param(0)))
+            .unwrap();
+        app.services_model_selected = temp_row;
+        let key = app.services_model.as_ref().unwrap().key.clone();
+        let before_temp = app.model_params_for_key(&key).temperature;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let after_temp = app.model_params_for_key(&key).temperature;
+        assert!((after_temp - (before_temp + 0.1)).abs() < 1e-4, "temperature {before_temp} -> {after_temp}");
+        // 调整权限：审批方式、写入、工作区编辑并持久化
+        let approval_row = app
+            .model_panel_rows(app.services_model.as_ref().unwrap())
+            .iter()
+            .position(|r| matches!(r.action, ModelRowAction::Permission(1)))
+            .unwrap();
+        app.services_model_selected = approval_row;
+        let before_approval = app.config.permissions_for_model(&key).approval.clone();
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let after_approval = app.config.permissions_for_model(&key).approval.clone();
+        assert_ne!(before_approval, after_approval);
+        let write_row = app
+            .model_panel_rows(app.services_model.as_ref().unwrap())
+            .iter()
+            .position(|r| matches!(r.action, ModelRowAction::Permission(2)))
+            .unwrap();
+        app.services_model_selected = write_row;
+        let before_write = app.config.permissions_for_model(&key).allow_write;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_ne!(before_write, app.config.permissions_for_model(&key).allow_write);
+        let ws_row = app
+            .model_panel_rows(app.services_model.as_ref().unwrap())
+            .iter()
+            .position(|r| matches!(r.action, ModelRowAction::Permission(6)))
+            .unwrap();
+        app.services_model_selected = ws_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.permissions_editor.is_some());
+        if let Some(ed) = app.permissions_editor.as_mut() {
+            ed.set_text(model_dir.to_string_lossy().to_string());
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.permissions_editor.is_none());
+        assert_eq!(app.config.permissions_for_model(&key).workspace, model_dir.to_string_lossy());
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        let saved_perms = saved.permissions_for_model(&key);
+        assert_eq!(saved_perms.approval, after_approval);
+        assert_eq!(saved_perms.workspace, model_dir.to_string_lossy());
+        assert!(
+            (saved.model_params.get(&key).map(|p| p.temperature).unwrap_or(0.0) - after_temp).abs() < 1e-4
+        );
+        // 更换模型选择器 → Esc 返回模型设置
+        let change_row = app
+            .model_panel_rows(app.services_model.as_ref().unwrap())
+            .iter()
+            .position(|r| matches!(r.action, ModelRowAction::ChangeModel))
+            .unwrap();
+        app.services_model_selected = change_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::LocalModelPicker));
+        let m2_idx = app.local_model_candidates.iter().position(|c| c.name == "m2").expect("m2 candidate");
+        app.local_model_picker_selected = m2_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
+        assert_eq!(app.services_level, ServicesLevel::Model);
+        assert_eq!(app.services_model.as_ref().map(|m| m.model_id.as_str()), Some("m2"));
+        assert_eq!(app.provider_choices.get("loc1").map(String::as_str), Some("m2"));
+        assert!(
+            app.active_model_key().starts_with("provider:loc1::")
+                || app.backend != BackendKind::Provider("loc1".into())
+        );
+        // 返回服务 → 列表 → 在线服务设置
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::List);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.services_tab, ServicesTab::Online);
+        let entries = app.online_service_entries();
+        let onp_idx = entries.iter().position(|e| e.id == "onp").unwrap();
+        app.services_selected = onp_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        assert_eq!(app.services_service, Some(ServiceTarget::OnlineProvider("onp".into())));
+        let online_rows = app.service_panel_rows(&ServiceTarget::OnlineProvider("onp".into()));
+        let olabels: Vec<&str> = online_rows.iter().map(|r| r.label.as_str()).collect();
+        for expected in [
+            "服务地址 Base URL",
+            "API Key",
+            "API Key 环境变量",
+            "模型列表",
+            "默认模型",
+            "余额查询地址",
+            "网页登录",
+            "测试连接",
+        ] {
+            assert!(
+                olabels.iter().any(|l| l.contains(expected)),
+                "missing online row {expected}: {olabels:?}"
+            );
+        }
+        assert!(olabels.iter().any(|l| l == &"online-m1"));
+        let oinfo = app.service_info_lines(&ServiceTarget::OnlineProvider("onp".into())).join(" ");
+        assert!(oinfo.contains("http://127.0.0.1:19992/v1"));
+        assert!(oinfo.contains("API Key"), "info: {oinfo}");
+        assert!(!oinfo.contains("sk-old"), "API Key 在详情中应脱敏: {oinfo}");
+        // 在线服务连接配置编辑保存
+        let cfg_row = online_rows
+            .iter()
+            .position(|r| matches!(r.action, ServiceRowAction::OnlineProviderConfig))
+            .unwrap();
+        app.services_service_selected = cfg_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::OnlineProviderConfig));
+        {
+            let form = app.online_provider_editor.as_mut().unwrap();
+            assert_eq!(form.fields.len(), 7);
+            form.fields[1].editor.set_text("http://127.0.0.1:19993/v1".to_string());
+            form.fields[2].editor.set_text("sk-new".to_string());
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        let saved_cfg = &app.config.providers.iter().find(|p| p.id == "onp").unwrap();
+        assert_eq!(saved_cfg.base_url, "http://127.0.0.1:19993/v1");
+        assert_eq!(saved_cfg.api_key, "sk-new");
+        // 在线模型列表 → 模型设置 → 激活模型
+        let online_model_row = app
+            .service_panel_rows(&ServiceTarget::OnlineProvider("onp".into()))
+            .iter()
+            .position(|r| matches!(&r.action, ServiceRowAction::OpenModel(m) if m.model_id == "online-m1"))
+            .unwrap();
+        app.services_service_selected = online_model_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::Model);
+        assert!(app.services_model.as_ref().is_some_and(|m| m.model_id == "online-m1"));
+        let activate_row = app
+            .model_panel_rows(app.services_model.as_ref().unwrap())
+            .iter()
+            .position(|r| matches!(r.action, ModelRowAction::Activate))
+            .unwrap();
+        app.services_model_selected = activate_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.active_model_key(), "provider:onp::online-m1");
+        assert_eq!(app.backend, BackendKind::Provider("onp".into()));
+        // DSH 在线服务连接设置项与登录弹层返回
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::List);
+        app.services_selected = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_service, Some(ServiceTarget::Dsh));
+        let dsh_rows = app.service_panel_rows(&ServiceTarget::Dsh);
+        let dlabels: Vec<&str> = dsh_rows.iter().map(|r| r.label.as_str()).collect();
+        for expected in
+            ["服务地址", "用户名", "密码", "API 令牌", "网页登录", "本机 DSH 一键连接", "连接 / 重连服务"]
+        {
+            assert!(dlabels.iter().any(|l| l.contains(expected)), "missing DSH row {expected}: {dlabels:?}");
+        }
+        let login_row =
+            dsh_rows.iter().position(|r| matches!(r.action, ServiceRowAction::DshEditLogin)).unwrap();
+        app.services_service_selected = login_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Login));
+        assert_eq!(app.services_pending_return, Some(ServicesPendingReturn::Service(ServiceTarget::Dsh)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Services));
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        assert_eq!(app.services_service, Some(ServiceTarget::Dsh));
+        // 本机硬盘本地模型监测入口
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.services_tab, ServicesTab::Local);
+        let disk_idx = app.local_services.len();
+        app.services_selected = disk_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_service, Some(ServiceTarget::LocalDisk));
+        let disk_rows = app.service_panel_rows(&ServiceTarget::LocalDisk);
+        assert!(disk_rows.iter().any(|r| matches!(r.action, ServiceRowAction::DiskRescan)));
+        assert!(disk_rows.iter().any(|r| r.label.contains("m1")));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f2_shortcut_migration_and_sidebar_label() {
+        let mut shortcuts = crate::config::SystemShortcutsConfig {
+            f1: "help".into(),
+            f2: "history".into(),
+            f3: "usage".into(),
+            f4: "models".into(),
+            f5: "permissions".into(),
+            f6: "console".into(),
+            f7: String::new(),
+            f8: String::new(),
+            f9: String::new(),
+            f10: String::new(),
+            f11: String::new(),
+            f12: "system_settings".into(),
+        };
+        shortcuts.normalize();
+        assert_eq!(shortcuts.f2, "service_settings");
+        assert!(shortcuts.f3.is_empty());
+        assert!(shortcuts.f4.is_empty());
+        assert!(shortcuts.f5.is_empty());
+        assert!(shortcuts.f6.is_empty());
+        assert_eq!(crate::config::shortcut_action_label("service_settings", false), "服务设置");
+        assert_eq!(crate::config::shortcut_action_label("service_settings", true), "Services");
+    }
+    #[tokio::test]
+    async fn f2_local_service_panel_start_stop_and_disk_rescan() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let root = std::env::temp_dir().join(format!("rmat-f2-local-actions-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        app.config.providers.push(ProviderConfig {
+            id: "svc1".into(),
+            name: "Service One".into(),
+            kind: ProviderKind::Local,
+            base_url: "http://127.0.0.1:19981/v1".into(),
+            models: vec!["m1".into()],
+            default_model: "m1".into(),
+            enabled: true,
+            start_command: "sleep 30".into(),
+            ..Default::default()
+        });
+        app.refresh_local_services();
+        let idx = app.local_services.iter().position(|s| s.id == "svc1").unwrap();
+        app.open_services_overlay();
+        let scan = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalDiskModelsScanned { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("initial scan event");
+        app.handle_event(scan);
+        app.services_selected = idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        let start_row = app
+            .service_panel_rows(&ServiceTarget::Local("svc1".into()))
+            .iter()
+            .position(|r| matches!(r.action, ServiceRowAction::LocalStart))
+            .unwrap();
+        app.services_service_selected = start_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceOpDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("start event");
+        app.handle_event(ev);
+        let pid = *app.local_service_pids.get("svc1").expect("pid recorded");
+        assert!(pid > 0);
+        // 停止服务
+        let stop_row = app
+            .service_panel_rows(&ServiceTarget::Local("svc1".into()))
+            .iter()
+            .position(|r| matches!(r.action, ServiceRowAction::LocalStop))
+            .unwrap();
+        app.services_service_selected = stop_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceOpDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("stop event");
+        app.handle_event(ev);
+        assert!(!app.local_service_pids.contains_key("svc1"));
+        // 硬盘重新扫描（服务设置 → 硬盘本地模型 → Enter）
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::List);
+        let disk_idx = app.local_services.len();
+        app.services_selected = disk_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_service, Some(ServiceTarget::LocalDisk));
+        let rescan_row = app
+            .service_panel_rows(&ServiceTarget::LocalDisk)
+            .iter()
+            .position(|r| matches!(r.action, ServiceRowAction::DiskRescan))
+            .unwrap();
+        app.services_service_selected = rescan_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let ev = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalDiskModelsScanned { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("scan event");
+        app.handle_event(ev);
+        assert!(app.local_disk_models_last_scan.is_some());
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f2_dsh_model_reasoning_effort_and_model_details() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let group = DshModelGroup {
+            id: "grp".into(),
+            name: "Group".into(),
+            models: vec![DshModel {
+                id: "model".into(),
+                name: "Model".into(),
+                description: None,
+                efforts: vec!["low".into(), "high".into()],
+                default_effort: Some("low".into()),
+            }],
+        };
+        app.dsh_catalog = Some(DshModelCatalog {
+            default: DshModelSelection {
+                provider: "grp".into(),
+                model: "model".into(),
+                reasoning_effort: Some("high".into()),
+            },
+            routable_providers: vec!["grp".into()],
+            groups: vec![group],
+            failures: Vec::new(),
+        });
+        let selection = DshModelSelection {
+            provider: "grp".into(),
+            model: "model".into(),
+            reasoning_effort: Some("high".into()),
+        };
+        app.dsh_selected_model = Some(selection.clone());
+        app.config.dsh.model = selection.to_config_string();
+        app.backend = BackendKind::Dsh;
+        let model =
+            app.detected_models().into_iter().find(|m| m.backend == BackendKind::Dsh).expect("dsh model");
+        assert_eq!(model.model_id, "model");
+        app.open_services_overlay_at(ServiceTarget::Dsh);
+        app.services_level = ServicesLevel::Model;
+        app.services_model = Some(model);
+        app.services_model_selected = 0;
+        let effort_row = app
+            .model_panel_rows(app.services_model.as_ref().unwrap())
+            .iter()
+            .position(|r| matches!(r.action, ModelRowAction::DshEffort))
+            .unwrap();
+        app.services_model_selected = effort_row;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.dsh_selected_model.as_ref().and_then(|s| s.reasoning_effort.as_deref()), Some("low"));
+        assert_eq!(app.config.dsh.model, "grp/model@low");
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert_eq!(saved.dsh.model, "grp/model@low");
+        let info = app.model_info_lines(app.services_model.as_ref().unwrap()).join(" ");
+        assert!(info.contains("推理强度"));
+        assert!(info.contains("当前权限"));
+        assert!(info.contains("模型路径"));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn f2_dsh_connected_service_lists_models_and_model_settings() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let account = DshAccount {
+            url: "http://127.0.0.1:1".into(),
+            username: "user".into(),
+            password: String::new(),
+            token: "token".into(),
+            ..Default::default()
+        };
+        let client = DshClient::new(&account, 5).expect("client");
+        app.dsh_client = Some(client);
+        app.dsh_account = Some(account);
+        app.dsh_status = DshConnStatus::Connected;
+        let selection = DshModelSelection {
+            provider: "grp".into(),
+            model: "model".into(),
+            reasoning_effort: Some("high".into()),
+        };
+        app.dsh_selected_model = Some(selection.clone());
+        app.config.dsh.model = selection.to_config_string();
+        app.backend = BackendKind::Dsh;
+        app.dsh_catalog = Some(DshModelCatalog {
+            default: selection.clone(),
+            routable_providers: vec!["grp".into()],
+            groups: vec![DshModelGroup {
+                id: "grp".into(),
+                name: "Group".into(),
+                models: vec![DshModel {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: None,
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                }],
+            }],
+            failures: Vec::new(),
+        });
+        app.open_services_overlay_at(ServiceTarget::Dsh);
+        assert_eq!(app.services_level, ServicesLevel::Service);
+        let rows = app.service_panel_rows(&ServiceTarget::Dsh);
+        let model_row = rows
+            .iter()
+            .position(
+                |r| matches!(&r.action, ServiceRowAction::OpenModel(m) if m.backend == BackendKind::Dsh),
+            )
+            .expect("DSH model listed after connected");
+        let info = app.service_info_lines(&ServiceTarget::Dsh).join(" ");
+        assert!(info.contains("http://127.0.0.1:1"));
+        assert!(info.contains("Connection") || info.contains("已连接") || info.contains("连接"));
+        app.services_service_selected = model_row;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.services_level, ServicesLevel::Model);
+        let model = app.services_model.clone().expect("model");
+        assert_eq!(model.backend, BackendKind::Dsh);
+        let model_rows = app.model_panel_rows(&model);
+        assert!(model_rows.iter().any(|r| matches!(r.action, ModelRowAction::DshEffort)));
+        assert!(model_rows.iter().any(|r| matches!(r.action, ModelRowAction::Permission(1))));
+        assert!(model_rows.iter().any(|r| matches!(r.action, ModelRowAction::Permission(6))));
+        let minfo = app.model_info_lines(&model).join(" ");
+        assert!(minfo.contains("推理强度"));
+        assert!(minfo.contains("http://127.0.0.1:1"));
+        assert!(minfo.contains("工作区范围"));
+        assert!(minfo.contains("输入"));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn f2_model_search_results_and_errors_update_search_panel_state() {
+        let (mut app, root) = test_app();
+        app.config.providers.push(ProviderConfig {
+            id: "ollama".into(),
+            name: "Ollama".into(),
+            kind: ProviderKind::Local,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        app.refresh_local_services();
+        app.open_services_overlay_at(ServiceTarget::Local("ollama".into()));
+        app.open_service_model_search("ollama");
+        assert_eq!(app.overlay, Some(OverlayKind::ServiceModelSearch));
+        let seq = app.service_search.as_ref().unwrap().seq;
+        app.handle_service_model_search_results(seq + 99, Ok(vec!["ignored/model".into()]));
+        assert!(app.service_search.as_ref().unwrap().results.is_empty());
+        app.handle_service_model_search_results(
+            seq + 1,
+            Ok(vec!["org/model-a".into(), "org/model-b".into()]),
+        );
+        {
+            let search = app.service_search.as_mut().unwrap();
+            search.seq = seq + 1;
+        }
+        // 新序列结果生效：已消费后 seq 不匹配被忽略；重新打开搜索面板验证成功/失败状态
+        app.open_service_model_search("ollama");
+        let seq = app.service_search.as_ref().unwrap().seq;
+        app.handle_service_model_search_results(seq, Ok(vec!["org/model-a".into(), "org/model-b".into()]));
+        let search = app.service_search.as_ref().unwrap();
+        assert_eq!(search.results.len(), 2);
+        assert!(search.focus_results);
+        assert!(!search.searching);
+        assert!(search.error.is_none());
+        let seq = search.seq;
+        app.handle_service_model_search_results(seq, Err("network down".into()));
+        let search = app.service_search.as_ref().unwrap();
+        assert_eq!(search.error.as_deref(), Some("network down"));
+        assert!(!search.searching);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

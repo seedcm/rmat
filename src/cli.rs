@@ -127,7 +127,7 @@ async fn login(
             println!("  默认模型：{}", default.display());
         }
         println!(
-            "  提示：复用 dst/dsh 的 ~/.dsh 登录凭据；在 TUI 中按 F4 模型选择或 F6 控制台连接在线 DSH，或 rmat ask --backend dsh ...；TUI /logout 会停止本机 dsh web。"
+            "  提示：复用 dst/dsh 的 ~/.dsh 登录凭据；在 TUI 中按 F2 服务设置 → 在线服务连接在线 DSH，或 rmat ask --backend dsh ...；TUI /logout 会停止本机 dsh web。"
         );
         return Ok(());
     }
@@ -178,7 +178,7 @@ async fn login(
         println!("  默认模型：{}", default.display());
     }
     println!(
-        "  提示：在 TUI 中按 F4 模型选择或 F6 控制台连接在线 DSH，或设置 config.toml 的 [general].default_backend = \"dsh\"。"
+        "  提示：在 TUI 中按 F2 服务设置 → 在线服务连接在线 DSH，或设置 config.toml 的 [general].default_backend = \"dsh\"。"
     );
     Ok(())
 }
@@ -420,7 +420,7 @@ fn doctor_sessions(paths: &Paths) -> Result<()> {
     }
     println!();
     println!(
-        "提示：直接运行 rmat 进入 TUI；本地聊天需要先启动 Strata 服务（TUI 内按 F6 控制台选择 Strata 后按 S）。"
+        "提示：直接运行 rmat 进入 TUI；本地聊天需要先启动 Strata 服务（TUI 内按 F2 服务设置 → 本地服务选择 Strata 并启动）。"
     );
     Ok(())
 }
@@ -544,7 +544,7 @@ async fn ask_provider(
     let discovery = providers::discover_all(&config.providers, &http, &[]).await;
     let Some(state) = discovery.states.into_iter().find(|p| p.id() == provider_id) else {
         bail!(
-            "未找到模型提供方 {provider_id}：请检查 config.toml 的 [[providers]]，或在 TUI 中按 F4 模型选择 / F6 控制台查看可用提供方"
+            "未找到模型提供方 {provider_id}：请检查 config.toml 的 [[providers]]，或在 TUI 中按 F2 服务设置查看可用提供方"
         );
     };
     if !state.reachable {

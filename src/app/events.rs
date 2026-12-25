@@ -11,6 +11,12 @@ impl App {
             AppEvent::LocalDiskModelsScanned { seq, result } => {
                 self.handle_local_disk_models_scanned(seq, result);
             }
+            AppEvent::LocalServiceDownloadDone { service_id, model, result } => {
+                self.handle_local_service_download_done(service_id, model, result);
+            }
+            AppEvent::ServiceModelSearchResults { seq, result } => {
+                self.handle_service_model_search_results(seq, result);
+            }
             AppEvent::ProviderQuickChecked(state) => self.handle_provider_quick_checked(*state),
             AppEvent::NetworkAuthChecked { seq, result } => {
                 self.handle_network_auth_checked(seq, result);
@@ -46,6 +52,7 @@ impl App {
                 if matches!(self.overlay, Some(OverlayKind::Models) | Some(OverlayKind::Console)) {
                     self.refresh_local_services();
                 }
+                self.handle_services_event_refresh();
             }
             AppEvent::StrataProbed(status) => {
                 self.apply_strata_status(status);
@@ -58,6 +65,7 @@ impl App {
                         self.refresh_console_models();
                     }
                 }
+                self.handle_services_event_refresh();
             }
             AppEvent::StrataOpDone { op: _, result } => {
                 self.strata_busy = false;
@@ -78,6 +86,7 @@ impl App {
                 if matches!(self.overlay, Some(OverlayKind::Models) | Some(OverlayKind::Console)) {
                     self.refresh_local_services();
                 }
+                self.handle_services_event_refresh();
             }
             AppEvent::HardwareDetected(info) => {
                 self.apply_hardware_info(info);
@@ -87,6 +96,7 @@ impl App {
             }
             AppEvent::ProvidersDiscovered(discovery) => {
                 self.handle_providers_discovered(discovery);
+                self.handle_services_event_refresh();
                 if matches!(self.overlay, Some(OverlayKind::Models) | Some(OverlayKind::Console)) {
                     self.refresh_local_services();
                     if self.overlay == Some(OverlayKind::Models) {
@@ -242,7 +252,9 @@ impl App {
                     self.account_auth_error = None;
                 }
                 if was_login {
-                    self.overlay = None;
+                    if !self.services_return_from_pending() {
+                        self.overlay = None;
+                    }
                     self.backend = BackendKind::Dsh;
                     self.scroll = 0;
                     self.think_scroll = 0;
@@ -488,7 +500,7 @@ impl App {
                     self.queue_paused = true;
                     self.toast(
                         ToastLevel::Warn,
-                        "权限预设设置失败，排队请求已暂停；请按 F5 检查模型权限设置后在 /queue 或 Alt+` 恢复",
+                        "权限预设设置失败，排队请求已暂停；请按 F2 服务设置 → 模型 → 权限检查权限设置后在 /queue 或 Alt+` 恢复",
                     );
                 }
                 if result.is_ok() {
