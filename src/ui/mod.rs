@@ -2972,6 +2972,18 @@ fn dot_char(app: &App) -> &'static str {
     }
 }
 
+/// 命令菜单几何：从输入框左侧向右扩展至窗口/主区最右（留 2 列边距），宽度随窗口缩放。
+fn command_popup_rect(body: Rect, input: Rect, height: u16) -> Rect {
+    let min_width = 20u16;
+    let right_edge = body.x.saturating_add(body.width);
+    let preferred_x = input.x.saturating_add(2);
+    let x = preferred_x.min(right_edge.saturating_sub(min_width));
+    let max_width = right_edge.saturating_sub(2).saturating_sub(x);
+    let width = max_width.max(min_width).min(body.width).max(1);
+    let y = input.y.saturating_sub(height).max(body.y);
+    Rect::new(x, y, width, height)
+}
+
 fn draw_command_popup(frame: &mut Frame, transcript: Rect, input: Rect, app: &mut App, p: &Palette) {
     let matches = app.menu_matches();
     if matches.is_empty() {
@@ -2982,11 +2994,7 @@ fn draw_command_popup(frame: &mut Frame, transcript: Rect, input: Rect, app: &mu
     app.menu_selected = selected;
     let rows = matches.len().min(max_rows);
     let height = (rows + 2) as u16;
-    let width = 58u16.min(transcript.width.saturating_sub(2)).max(28);
-    let x = input.x + 2;
-    let x = x.min(input.x + input.width.saturating_sub(width));
-    let y = input.y.saturating_sub(height).max(transcript.y);
-    let rect = Rect::new(x, y, width, height);
+    let rect = command_popup_rect(transcript, input, height);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3014,7 +3022,8 @@ fn draw_command_popup(frame: &mut Frame, transcript: Rect, input: Rect, app: &mu
             Style::default().bg(p.panel).fg(p.text)
         };
         let marker = if is_sel { "▸ " } else { "  " };
-        let name_w = 11usize;
+        let name_w =
+            matches.iter().map(|c| 1 + UnicodeWidthStr::width(c.name)).max().unwrap_or(11).max(11) + 1;
         let name = format!("/{:<width$}", cmd.name, width = name_w.saturating_sub(1));
         let name = display_fit(&name, name_w);
         let pad_name =
@@ -3302,5 +3311,28 @@ mod footer_tests {
             assert_eq!(widths, vec![4, 1, 6, 1, 4, 1, 6], "F1..F10 键帽与标签需纵向对齐");
             assert_eq!(widths.iter().sum::<usize>(), 23);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_popup_expands_right_and_scales_with_window() {
+        let input = Rect::new(4, 20, 80, 5);
+        let narrow = command_popup_rect(Rect::new(0, 0, 120, 40), input, 10);
+        assert_eq!(narrow.x, 6);
+        assert_eq!(narrow.x + narrow.width, 118, "右侧仅保留 2 列边距");
+        assert_eq!(narrow.width, 112);
+        let wide = command_popup_rect(Rect::new(0, 0, 220, 50), input, 10);
+        assert_eq!(wide.x, 6);
+        assert_eq!(wide.x + wide.width, 218);
+        assert_eq!(wide.width, 212);
+        let with_sidebar = command_popup_rect(Rect::new(28, 0, 172, 50), Rect::new(32, 20, 80, 5), 10);
+        assert_eq!(with_sidebar.x, 34);
+        assert_eq!(with_sidebar.x + with_sidebar.width, 198);
+        let tiny = command_popup_rect(Rect::new(0, 0, 30, 20), Rect::new(2, 10, 20, 3), 8);
+        assert!(tiny.x + tiny.width <= 30);
     }
 }

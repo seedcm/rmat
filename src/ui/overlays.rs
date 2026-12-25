@@ -295,6 +295,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     );
     help_pair(&mut lines, "F10 或 /queue", "排队请求管理：查看全文、编辑、排序、删除、暂停/恢复", p);
     help_pair(&mut lines, "Ctrl+B / O / L / P", "侧栏 / 思考过程窗格 / 重绘屏幕 / 命令菜单", p);
+    help_pair(
+        &mut lines,
+        "命令菜单",
+        "输入 / 触发：从输入框左侧向右铺满主区可用宽度（右侧留 2 列），随窗口缩放；命令名称列按当前匹配项最长名称自适应，↑↓ 选择 / Tab 补全 / Enter 执行",
+        p,
+    );
     help_pair(&mut lines, "Alt+N", "模型执行完成提示音开关（默认开启；配置 [ui].notification_sound）", p);
     help_pair(
         &mut lines,
