@@ -141,7 +141,9 @@ impl App {
                 let selected_model = self.dsh_selected_model.clone();
                 let model =
                     selected_model.as_ref().map(|m| m.display()).unwrap_or_else(|| "默认模型".to_string());
-                let cwd = if !self.dsh_project_path.trim().is_empty() {
+                let cwd = if !self.dsh_prj_dir.trim().is_empty() {
+                    Some(self.dsh_prj_dir.trim().to_string())
+                } else if !self.dsh_project_path.trim().is_empty() {
                     Some(self.dsh_project_path.trim().to_string())
                 } else if !current_perms.workspace.trim().is_empty() {
                     Some(current_perms.workspace.trim().to_string())

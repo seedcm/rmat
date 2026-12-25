@@ -13,6 +13,8 @@ pub(crate) struct RestorePlan {
     pub dsh_title: Option<String>,
     pub dsh_messages: Vec<Message>,
     pub dsh_project_path: String,
+    pub dsh_prj_dir: String,
+    pub dsh_ud_dir: String,
 }
 
 fn initial_dsh_project(config: &Config) -> String {
@@ -96,6 +98,14 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
             Err(_) => local_session.project_path = normalize_project_path(&local_session.project_path),
         }
     }
+    if let Some(w) = &ws {
+        if local_session.prj_dir.trim().is_empty() && !w.local_prj_dir.trim().is_empty() {
+            local_session.prj_dir = w.local_prj_dir.clone();
+        }
+        if local_session.ud_dir.trim().is_empty() && !w.local_ud_dir.trim().is_empty() {
+            local_session.ud_dir = w.local_ud_dir.clone();
+        }
+    }
     let restored_from_store = local_session.has_conversation();
 
     let mut selected_local_model = None;
@@ -131,6 +141,8 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
     let mut dsh_title =
         ws.as_ref().map(|w| w.dsh_title.trim()).filter(|s| !s.is_empty()).map(ToString::to_string);
     let mut dsh_messages: Vec<Message> = Vec::new();
+    let mut dsh_prj_dir = ws.as_ref().map(|w| w.dsh_prj_dir.trim().to_string()).unwrap_or_default();
+    let mut dsh_ud_dir = ws.as_ref().map(|w| w.dsh_ud_dir.trim().to_string()).unwrap_or_default();
     if let Some(id) = &dsh_active_session {
         let cached = store
             .load(id)
@@ -138,6 +150,12 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
             .flatten()
             .or_else(|| store.load_from_project(id, &dsh_project_path).ok().flatten());
         if let Some(cached) = cached {
+            if !cached.prj_dir.trim().is_empty() {
+                dsh_prj_dir = cached.prj_dir.clone();
+            }
+            if !cached.ud_dir.trim().is_empty() {
+                dsh_ud_dir = cached.ud_dir.clone();
+            }
             if !cached.messages.is_empty() {
                 dsh_messages = cached.messages;
             }
@@ -168,6 +186,8 @@ pub(crate) fn build_restore_plan(paths: &Paths, config: &Config, store: &Session
         dsh_title,
         dsh_messages,
         dsh_project_path,
+        dsh_prj_dir,
+        dsh_ud_dir,
     }
 }
 
@@ -185,12 +205,18 @@ impl App {
         model_workspaces.sort_by(|a, b| a.key.cmp(&b.key));
         WorkspaceState {
             backend: self.backend.key(),
-            local_session_id: if self.local_session.has_conversation() {
+            local_session_id: if self.local_session.has_conversation()
+                || !self.local_session.prj_dir.trim().is_empty()
+            {
                 self.local_session.id.clone()
             } else {
                 String::new()
             },
             local_project_path: self.local_session.project_path.trim().to_string(),
+            local_prj_dir: self.local_session.prj_dir.trim().to_string(),
+            local_ud_dir: self.local_session.ud_dir.trim().to_string(),
+            dsh_prj_dir: self.dsh_prj_dir.trim().to_string(),
+            dsh_ud_dir: self.dsh_ud_dir.trim().to_string(),
             dsh_session_id: self.dsh_active_session.clone().unwrap_or_default(),
             dsh_project_path: self.dsh_project_path.trim().to_string(),
             dsh_title: self.dsh_title.clone().unwrap_or_default(),

@@ -56,9 +56,15 @@ pub struct ToolCallInfo {
     /// 原始参数摘要（压缩空白后最多 200 字符），用于展示具体执行过程。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<String>,
+    /// 完整原始参数（新会话 UD 归档使用；不截断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_args: Option<String>,
     /// 工具结果摘要（失败时为错误信息），最多保留约 500 字符。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// 完整工具结果（新会话 UD 归档使用；不截断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -643,6 +649,10 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                                 .and_then(Value::as_str)
                                 .filter(|id| !id.trim().is_empty())
                                 .map(ToString::to_string);
+                            let full_args = block.get("arguments").map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            });
                             tools.push(ToolCallInfo {
                                 name,
                                 summary,
@@ -650,7 +660,9 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                                 call_id,
                                 status: Some(ToolCallStatus::Running),
                                 args: tool_args_excerpt(block.get("arguments")),
+                                full_args,
                                 output: None,
+                                full_output: None,
                                 started_at: Some(time),
                                 finished_at: None,
                             });
@@ -696,6 +708,10 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                 let name = data.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
                 let summary = summarize_tool_args(data.get("arguments"));
                 let args = tool_args_excerpt(data.get("arguments"));
+                let full_args = data.get("arguments").map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                });
                 let entry = tool_events.entry(call_id.clone()).or_insert_with(|| ToolCallInfo {
                     name: name.clone(),
                     summary: String::new(),
@@ -703,7 +719,9 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                     call_id: Some(call_id.clone()),
                     status: Some(ToolCallStatus::Running),
                     args: args.clone(),
+                    full_args: full_args.clone(),
                     output: None,
+                    full_output: None,
                     started_at: Some(time),
                     finished_at: None,
                 });
@@ -715,6 +733,9 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                 }
                 if entry.args.is_none() && args.is_some() {
                     entry.args = args;
+                }
+                if entry.full_args.is_none() && full_args.is_some() {
+                    entry.full_args = full_args;
                 }
                 if entry.status.is_none() || entry.status == Some(ToolCallStatus::Running) {
                     entry.status = Some(ToolCallStatus::Running);
@@ -752,6 +773,7 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                     format!("{}：{}", reason.trim(), content.trim())
                 };
                 let output = (!merged.is_empty()).then(|| truncate_display(&collapse_ws(&merged), 500));
+                let full_output = (!merged.is_empty()).then(|| merged.clone());
                 let entry = tool_events.entry(call_id.clone()).or_insert_with(|| ToolCallInfo {
                     name: "工具".to_string(),
                     summary: String::new(),
@@ -759,7 +781,9 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                     call_id: Some(call_id.clone()),
                     status: None,
                     args: None,
+                    full_args: None,
                     output: None,
+                    full_output: None,
                     started_at: Some(time),
                     finished_at: None,
                 });
@@ -767,6 +791,7 @@ pub fn messages_from_dsh_events(records: &[Value]) -> Vec<Message> {
                 entry.status =
                     Some(if is_error { ToolCallStatus::Failed } else { ToolCallStatus::Completed });
                 entry.output = output;
+                entry.full_output = full_output;
                 entry.finished_at = Some(time);
                 if entry.started_at.is_none() {
                     entry.started_at = Some(time);

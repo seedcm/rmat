@@ -1980,6 +1980,10 @@ impl App {
                 self.services_manual_refresh();
             }
             ServiceRowAction::DshNewSession => {
+                if self.backend == BackendKind::Dsh {
+                    self.new_session();
+                    return;
+                }
                 let _ = self.new_dsh_session();
                 self.overlay = Some(OverlayKind::Services);
                 self.services_level = ServicesLevel::Service;

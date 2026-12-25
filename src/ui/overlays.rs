@@ -121,6 +121,106 @@ fn wrapped_line(
 
 // ───────────────────────────── 帮助 ─────────────────────────────
 
+pub(super) fn draw_new_session_setup(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal =
+        draw_modal(frame, p, 104, 20, "新会话 · 保存位置设置（会话名称 / 项目地址 / 文件夹）", p.accent);
+    let inner = modal.inner;
+    if inner.height < 10 || inner.width < 40 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let Some(state) = app.new_session_setup.as_ref() else {
+        return;
+    };
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            "确认后在项目地址/文件夹下自动创建 PRJ（模型产物）与 UD（聊天与执行记录），并设为当前会话保存位置。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )),
+        Line::from(Span::styled(
+            "  PRJ/：模型产生的所有文件、资料、信息（本地模型工具与在线 DSH 工作目录均指向此目录）",
+            Style::default().fg(p.accent2).bg(p.panel),
+        )),
+        Line::from(Span::styled(
+            "  UD/：完整聊天记录、执行结果、思考过程（中英文原文完整保留）、工具调用参数/输出/状态（Markdown+JSON）",
+            Style::default().fg(p.accent2).bg(p.panel),
+        )),
+        Line::from(""),
+    ];
+    let label_w = 12usize;
+    let fields: [(&str, &str, &crate::input::InputEditor); 3] = [
+        ("会话名称", "✓", &state.name),
+        ("项目地址", "~/abs/rel", &state.project),
+        ("文件夹", ". 或子目录", &state.folder),
+    ];
+    for (idx, (label, hint, editor)) in fields.iter().enumerate() {
+        let selected = idx == state.focus;
+        let bg = if selected { p.panel_alt } else { p.panel };
+        let label_shown = display_fit(label, label_w);
+        let pad = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
+        let with_cursor = editor_with_cursor(editor);
+        let max_w = width.saturating_sub(label_w + 3);
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default()
+                    .fg(if selected { p.accent } else { p.border })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{label_shown}{}", " ".repeat(pad)),
+                Style::default()
+                    .fg(if selected { p.accent } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(display_fit(&with_cursor, max_w), Style::default().fg(p.text).bg(bg)),
+            Span::styled(format!("  {hint}"), Style::default().fg(p.muted).bg(bg)),
+        ];
+        let used: usize = spans.iter().map(span_width).sum();
+        if used < width {
+            spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(bg)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "文件夹：项目地址下的相对子目录（留空或 . 表示项目地址本身）；例：地址 /work + 文件夹 demo → /work/demo/PRJ 与 /work/demo/UD",
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    let project = state.project.text.trim();
+    let folder = state.folder.text.trim().trim_matches(|c| c == '"' || c == '\'');
+    let preview = if project.is_empty() {
+        "（请输入项目地址）".to_string()
+    } else if folder.is_empty() || folder == "." {
+        project.trim_end_matches('/').to_string()
+    } else {
+        format!("{}/{}", project.trim_end_matches('/'), folder.trim_matches('/'))
+    };
+    lines.push(Line::from(vec![
+        Span::styled("保存位置：", Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            display_fit(&format!("{preview}/PRJ 与 {preview}/UD"), width.saturating_sub(10)),
+            Style::default().fg(p.green).bg(p.panel),
+        ),
+    ]));
+    if let Some(err) = &state.error {
+        lines.push(Line::from(Span::styled(
+            format!("错误：{err}"),
+            Style::default().fg(p.red).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+    render_window(frame, content_rect, lines, p);
+    let footer = footer_keys(&[("Tab/↑↓", "切换字段"), ("Enter", "确认创建 PRJ/UD"), ("Esc", "取消")], p);
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
 pub(super) fn draw_help(frame: &mut Frame, app: &mut App, p: &Palette) {
     let en = app.is_english();
     let title = if en { "Help · Shortcuts & Commands" } else { "帮助 · 快捷键与命令" };
@@ -204,7 +304,12 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
         "唯一退出方式：空闲直接退出；模型运行/队列非空时弹出确认（停止模型并退出 / 直接退出 / 取消）",
         p,
     );
-    help_pair(&mut lines, "Ctrl+N", "新建当前后端的会话", p);
+    help_pair(
+        &mut lines,
+        "Ctrl+N / /new",
+        "新建当前后端会话后弹出保存位置面板：会话名称 / 项目地址 / 文件夹（自动创建 PRJ/UD；Esc 取消保留空白会话）",
+        p,
+    );
     help_pair(&mut lines, "Ctrl+U / K / W", "删除到行首 / 行尾 / 前一个词", p);
     help_pair(&mut lines, "Ctrl+A / E · Home / End", "行首 / 行尾（逻辑行）", p);
     help_pair(
@@ -425,7 +530,7 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "窗格焦点、滚动、滚动条与内容统计", p);
     for text in [
         "• 右列窗格相对左列加宽（左列 55%、右列 45%）。窗格焦点使用 Alt+1/2/3/4（可配置）或鼠标点击切换：Alt+1..4 为开关，第一次聚焦并纵向展开（结果窗口占满左列并隐藏排队区/输入框，思考/工具/命令行占满右列），再按一次收起回到输入框（Alt+4 打开/关闭系统命令行），取消激活后恢复默认大小与布局。Shift+← / Shift+→ 已取消（不切换焦点，也不移动光标）；Shift+数字不移动焦点。焦点窗口边框高亮且标题带 ▶ 标记；三个内容窗口按 Esc 回到输入框，系统终端内 Esc 透传给 Shell。顶部模型状态右侧同高的模型列表列出所有已连接/运行中的模型，Alt+. / Alt+, 或 Ctrl+Tab / Ctrl+Shift+Tab 随时切换活动模型。",
-        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。输入框：Alt+Enter 切换全屏/复原（全屏铺满终端并保留底部状态栏，Esc 仍为清空/取消）；输入内容超过可见行时右侧边框显示滚动条与标题行范围，支持鼠标滚轮、PgUp/PgDn（全屏输入焦点下滚动视口 ±8 行）、点击/拖动滚动条，点击文本区恢复光标跟随；普通按键/输入/粘贴/历史选择会恢复自动跟随光标。截断文本自动左滚：约 1.2 秒无按键/鼠标移动/粘贴操作后，界面与弹层中所有被截断的文本自动向左循环滚动显示完整内容，任意操作后恢复省略号截断；焦点在输入框时，命令菜单可见（输入以 / 开头且无空格）时 ↑↓ 上下选择命令；否则 ↑↓←→ 用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史）；历史输入记录用 Alt+↑（或 Shift+↑，仅用户输入文本），历史有效命令用 Alt+↓（仅有效斜杠命令），所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件、Alt+U 查看已暂存附件列表仅在输入框焦点生效。PgUp/PgDn（±10 行，全屏输入焦点下滚动输入框视口）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
+        "• 窗格内：执行过程与结果焦点时 ↑/↓ 滚动（±3 行）；思考过程 / 模型调用工具焦点时 ↑/↓ 在每一项上移动选择光标（选中项显示 ❯ / ▶ 标记并自动滚动到可见），Enter 打开详情弹层（思考详情显示完整需求/思考/关联工具；工具详情显示状态、参数、输出、耗时等；↑↓/PgUp/PgDn 滚动、Esc 关闭）。系统终端为真实 PTY Shell：↑/↓/←/→ 等按键直接交给 Shell（命令历史、行内光标、全屏程序）；PageUp/PageDown 在普通 Shell 屏幕滚动回滚缓冲，程序处于备用屏幕时交给程序。输入框：Alt+Enter 切换全屏/复原（全屏铺满终端并保留底部状态栏，Esc 仍为清空/取消）；输入内容超过可见行时右侧边框显示滚动条与标题行范围，支持鼠标滚轮、PgUp/PgDn（全屏输入焦点下滚动视口 ±8 行）、点击/拖动滚动条，点击文本区恢复光标跟随；普通按键/输入/粘贴/历史选择会恢复自动跟随光标。截断文本自动左滚：仅主界面（无弹层时）约 1.2 秒无按键/鼠标移动/粘贴操作后，被截断的文本自动向左循环滚动显示完整内容，任意操作后恢复省略号截断；弹层打开期间保持静态截断（避免 F2 设置/详情信息抖动）；焦点在输入框时，命令菜单可见（输入以 / 开头且无空格）时 ↑↓ 上下选择命令；否则 ↑↓←→ 用于在已输入的单段/多段内容上移动光标（多段按逻辑行上下移动并保持列位置；空输入不浏览历史）；历史输入记录用 Alt+↑（或 Shift+↑，仅用户输入文本），历史有效命令用 Alt+↓（仅有效斜杠命令），所有命令定义用 Shift+↓；Alt+← 语音输入、Alt+→ 上传附件、Alt+U 查看已暂存附件列表仅在输入框焦点生效。PgUp/PgDn（±10 行，全屏输入焦点下滚动输入框视口）、Ctrl+PgUp/PgDn、Ctrl/Alt+Home/End 仍可使用。",
         "• Alt+↑ / Shift+↑ 打开「历史输入记录」列表：仅列出当前模型 + 当前会话范围的用户输入文本记录（不包含任何斜杠命令；最新在前），左侧摘要 + 右侧完整内容；↑↓ 选择、PgUp/PgDn 滚动预览、Enter 复制到输入框、Esc 关闭。Alt+↓ 打开「历史有效命令」列表：仅列出当前模型 + 当前会话范围已注册的有效斜杠命令（不包含历史需求文本），按执行顺序显示，Enter 立即执行选中命令。切换模型、后端或会话（新建/打开/清空/切换工作区/DSH 会话创建等）时记录按新模型+会话范围切换；每个范围独立保存到 input_history_scopes.json（旧全局 input_history.json 首次自动迁移到当前范围）；DSH 新会话创建后占位范围历史自动迁移到真实 session id。Shift+↓ 打开「所有命令」列表：↑↓/PgUp/PgDn 选择、Enter 执行选中命令、Esc 关闭。",
         "• 执行过程与结果、思考过程窗格的右侧边框显示竖向滚动条：滑块长度与位置对应当前可视范围/滚动位置，内容不足一屏时显示完整滑块；工具窗格超出高度时也会显示滚动条。",
         "• 左右窗格标题实时显示「行 N · 字 M · X tok」：行数为当前渲染内容总行数；字数为渲染内容中非空白字符总数；左侧 token 为本会话所有消息 stats.total 累加，右侧 token 为带思考内容的助手消息 completion_tokens 之和（无统计时显示 0）。",
@@ -461,12 +566,24 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
+    help_section(&mut lines, "新会话保存位置与 PRJ/UD 归档（v0.34.0）", p);
+    for text in [
+        "• 所有模型（本地 Strata / 自定义提供方 / 在线 DSH）通过 Ctrl+N、/new、F2/F3 新建或 DSH 面板新建会话后弹出保存位置面板：会话名称、项目地址、文件夹（相对项目地址的子目录，留空或 . 表示项目地址本身）；Tab/↑↓ 切换字段、Enter 确认、Esc 取消（保留空白新会话）。",
+        "• 确认后创建 <项目地址>/<文件夹>/PRJ 与 <项目地址>/<文件夹>/UD（0600 权限写文件）。PRJ 是模型产物目录：本地模型工具工作根目录与在线 DSH 新会话 cwd 均指向 PRJ，模型产生的所有文件/资料/信息都保存在这里；UD 是与产物分开的完整聊天归档目录。",
+        "• UD 自动/持续写入：chat.md（完整聊天/执行/思考/工具记录）、chat.json（结构化原始消息与元数据）、execution.md（逐轮执行结果/耗时/用量/工具结果）、thinking.md（思考过程完整原文，中文/English 原文均不翻译不截断，含中英文双语标签）、tools.md（工具调用完整参数/输出/状态/起止时间）、project_files.md（PRJ 当前文件清单）、README.md（目录说明）。每次保存会话、消息/回合/工具结果更新、切换会话/模型、退出时同步刷新；本地工具参数与输出完整保存（full_args/full_output 不截断，chat.json 含全部字段）。",
+        "• 会话名称写入会话标题并保留（DSH 自动标题不会覆盖新会话面板设置）；PRJ/UD 路径随会话缓存与 workspace.json/模型工作区保存与恢复，切换历史会话时恢复对应归档目录；手动修改项目地址会清除旧归档绑定（需重新新建会话或重新配置）。",
+    ] {
+        for line in wrap_line(text, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+        }
+    }
+
     help_section(&mut lines, "启动恢复、项目目录与文件保存", p);
     for text in [
         "• 启动自动恢复：退出/操作变化时把当前后台、本地会话 ID、项目地址与 DSH 会话 ID/项目/标题保存到数据目录 workspace.json；下次启动自动恢复上次的后台、项目与会话，并从本地/项目 .rmat/sessions 缓存恢复历史消息（需求、执行结果、思考过程、工具调用摘要/状态/输出与总耗时）。DSH 登录后还会从远端刷新会话内容，同时保留本地提交时间与已完成耗时。",
         "• 严格项目目录：设置项目地址后自动创建 <项目>/.rmat/sessions，该项目的本地会话与 DSH 本地缓存会话都保存在 <项目>/.rmat/sessions 下；修改项目地址时旧项目副本会迁移/清理；重命名、清空、默认导出等后续修改都写入当前项目目录。未设置项目地址时使用全局 ~/.local/share/rmat/sessions。",
         "• 文件导出限制：设置项目地址后，默认导出到 <项目>/.rmat/exports/；相对路径相对项目根目录解析；绝对路径必须位于项目目录内，越界（含 ../ 与软链接逃逸）会被拒绝并提示；未设置项目地址时保持原有 ~/rmat-exports 与自由路径行为。",
-        "• 在线 DSH：新会话项目地址严格作为 cwd 创建；已有 DSH 会话工作目录不可变，因此在运行中禁止修改项目地址，切换项目地址时会先把旧会话缓存保存到旧项目，再准备在新项目地址创建新的 DSH 会话。",
+        "• 在线 DSH：新会话项目地址作为项目根；若通过新会话面板配置了保存位置，则 session/create 的 cwd 使用 <项目文件夹>/PRJ（模型产物目录），否则回退项目地址/权限工作区/服务端默认目录；已有 DSH 会话工作目录不可变，因此运行中禁止修改项目地址，切换项目地址时会先把旧会话缓存保存到旧项目，再准备在新项目地址创建新的 DSH 会话。",
         "• 工具调用窗格：宽度与思考窗格一致且固定不变；高度按工具条目数量自动调整（每个工具 2 行 + 上下边框，空时显示占位），最大不超过右栏保留思考窗格最小高度后的可用高度，超出时自动滚动到最新工具调用。",
         "• 系统监控侧栏新增「当前时间 MM-DD HH:MM:SS」实时行，随 tick 每秒更新。",
     ] {
@@ -573,7 +690,7 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，仅统计当前模型的会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；x 删除选中项目对应的本地所有历史记录和文件（弹出确认面板，Enter 确认 / Esc 取消，删除项目 .rmat/ 整个目录、全局缓存/工作区引用/项目登记，保留项目源码与 .rmat 之外文件；正在生成时禁止删除）；R 刷新；Esc 关闭。",
         "• 历史会话记录（F2 服务设置 → 模型 → 历史会话；旧 /history 面板）：只列出当前激活模型（当前后端 + 模型）且属于当前项目的历史会话；切换模型或当前项目后自动更新范围与当前高亮；每个会话显示项目地址与预览；按 P 打开项目选择器（选择项目并切换当前项目）；选中会话按 x 弹出删除确认（删除该会话本地历史、明细目录、DSH 本地缓存/隐藏远端；Enter 确认 / Esc 取消），按 X 删除当前项目或选中会话关联项目的本地全部历史，正在生成时阻止删除；新建会话入口不可删除。",
         "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.rmat/sessions 与 <项目>/.rmat/exports）；切换项目会把会话文件迁移到新项目目录。",
-        "• 在线 DSH：新会话项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话工作目录固定，切换项目地址会保留旧项目缓存并重置活动会话，下一次发送在新项目创建 DSH 会话；连接后远端 cwd 会自动同步到项目列表。",
+        "• 在线 DSH：新会话项目地址作为项目根；配置了保存位置时 session/create 的 cwd 为 <项目文件夹>/PRJ（未配置时回退项目地址/权限工作区/服务端默认目录）；已有远端会话工作目录固定，切换项目地址会保留旧项目缓存并重置活动会话，下一次发送在新项目创建 DSH 会话；连接后远端 cwd 会自动同步到项目列表。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -5476,7 +5593,7 @@ pub(super) fn draw_system_settings(frame: &mut Frame, app: &mut App, p: &Palette
         if en {
             "←→/Enter toggle idle marquee scrolling".into()
         } else {
-            "←→ / Enter 开关：空闲时被截断文本自动左滚".into()
+            "←→ / Enter 开关：主界面空闲时被截断文本自动左滚（弹层打开期间保持静态截断）".into()
         },
         app.settings_selected == 2,
     ));

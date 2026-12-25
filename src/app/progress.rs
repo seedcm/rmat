@@ -502,7 +502,9 @@ mod tests {
             call_id: Some("c1".into()),
             status: Some(ToolCallStatus::Running),
             args: None,
+            full_args: None,
             output: None,
+            full_output: None,
             started_at: Some(now_millis() - 1000),
             finished_at: None,
         };

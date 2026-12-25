@@ -31,6 +31,8 @@ pub struct ModelWorkspace {
     pub dsh_title: Option<String>,
     pub dsh_messages: Vec<Message>,
     pub dsh_project_path: String,
+    pub dsh_prj_dir: String,
+    pub dsh_ud_dir: String,
     pub dsh_selected_model: Option<DshModelSelection>,
     pub runtime: ModelRuntime,
 }
@@ -294,6 +296,10 @@ impl App {
                 dsh_title: self.dsh_title.clone().unwrap_or_default(),
                 dsh_project_path: self.dsh_project_path.trim().to_string(),
                 dsh_model: self.dsh_selected_model.as_ref().map(|m| m.to_config_string()).unwrap_or_default(),
+                local_prj_dir: String::new(),
+                local_ud_dir: String::new(),
+                dsh_prj_dir: self.dsh_prj_dir.trim().to_string(),
+                dsh_ud_dir: self.dsh_ud_dir.trim().to_string(),
             },
             _ => ModelWorkspaceState {
                 key,
@@ -306,6 +312,10 @@ impl App {
                 dsh_title: String::new(),
                 dsh_project_path: String::new(),
                 dsh_model: String::new(),
+                local_prj_dir: self.local_session.prj_dir.trim().to_string(),
+                local_ud_dir: self.local_session.ud_dir.trim().to_string(),
+                dsh_prj_dir: String::new(),
+                dsh_ud_dir: String::new(),
             },
         }
     }
@@ -326,6 +336,18 @@ impl App {
             dsh_title: space.dsh_title.clone().unwrap_or_default(),
             dsh_project_path: space.dsh_project_path.trim().to_string(),
             dsh_model: space.dsh_selected_model.as_ref().map(|m| m.to_config_string()).unwrap_or_default(),
+            local_prj_dir: space
+                .local_session
+                .as_ref()
+                .map(|s| s.prj_dir.trim().to_string())
+                .unwrap_or_default(),
+            local_ud_dir: space
+                .local_session
+                .as_ref()
+                .map(|s| s.ud_dir.trim().to_string())
+                .unwrap_or_default(),
+            dsh_prj_dir: space.dsh_prj_dir.trim().to_string(),
+            dsh_ud_dir: space.dsh_ud_dir.trim().to_string(),
         }
     }
 
@@ -358,6 +380,8 @@ impl App {
                 space.dsh_title = self.dsh_title.clone();
                 space.dsh_messages = self.dsh_messages.clone();
                 space.dsh_project_path = self.dsh_project_path.clone();
+                space.dsh_prj_dir = self.dsh_prj_dir.clone();
+                space.dsh_ud_dir = self.dsh_ud_dir.clone();
                 space.dsh_selected_model = self.dsh_selected_model.clone();
             }
             _ => {
@@ -406,6 +430,8 @@ impl App {
             backend: target.backend.clone(),
             model: target.model.clone(),
             label: target.label.clone(),
+            dsh_prj_dir: link.dsh_prj_dir.clone(),
+            dsh_ud_dir: link.dsh_ud_dir.clone(),
             ..Default::default()
         };
         match &target.backend {
@@ -508,6 +534,8 @@ impl App {
                 self.dsh_title = space.dsh_title.take();
                 self.dsh_messages = std::mem::take(&mut space.dsh_messages);
                 self.dsh_project_path = space.dsh_project_path.clone();
+                self.dsh_prj_dir = space.dsh_prj_dir.clone();
+                self.dsh_ud_dir = space.dsh_ud_dir.clone();
                 self.dsh_loading_session = false;
                 self.dsh_polling = runtime.dsh_polling;
                 self.dsh_task = runtime.dsh_task;
@@ -822,7 +850,14 @@ impl App {
                 if let Some(active) = &space.dsh_active_session
                     && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
                 {
-                    space.dsh_title = Some(found.title.clone());
+                    let generic = space
+                        .dsh_title
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(|v| v.is_empty() || v == "新会话" || v == "未命名会话");
+                    if generic {
+                        space.dsh_title = Some(found.title.clone());
+                    }
                 }
             }
             let submitted = space.runtime.active_request_submitted_at.take();

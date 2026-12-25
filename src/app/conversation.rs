@@ -357,7 +357,9 @@ mod tests {
             call_id: Some("call-1".into()),
             status: Some(ToolCallStatus::Completed),
             args: Some("{\"path\":\"mplayer/Cargo.toml\",\"content\":\"...\"}".into()),
+            full_args: None,
             output: Some("已写入文件".into()),
+            full_output: None,
             started_at: Some(1000),
             finished_at: Some(1200),
         });

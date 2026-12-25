@@ -271,6 +271,12 @@ impl App {
                         if !cached.project_path.trim().is_empty() {
                             self.dsh_project_path = cached.project_path.clone();
                         }
+                        if !cached.prj_dir.trim().is_empty() {
+                            self.dsh_prj_dir = cached.prj_dir.clone();
+                        }
+                        if !cached.ud_dir.trim().is_empty() {
+                            self.dsh_ud_dir = cached.ud_dir.clone();
+                        }
                         self.dsh_messages = cached.messages.clone();
                         self.dsh_run_state = DshRunState::default();
                     } else {
@@ -322,10 +328,13 @@ impl App {
             AppEvent::DshSessionsRefreshed(result) => match result {
                 Ok(sessions) => {
                     self.dsh_sessions = sessions;
+                    let generic_title = self.dsh_title_is_generic();
                     if let Some(active) = &self.dsh_active_session
                         && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
                     {
-                        self.dsh_title = Some(found.title.clone());
+                        if generic_title && !found.title.trim().is_empty() {
+                            self.dsh_title = Some(found.title.clone());
+                        }
                         if self.dsh_project_path.trim().is_empty()
                             && let Some(cwd) = found.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty())
                         {
@@ -371,12 +380,18 @@ impl App {
                     && let Ok(Some(cached)) = self.store.load(&active)
                 {
                     carry_user_request_timing(&cached.messages, &mut next_messages);
+                    if self.dsh_prj_dir.trim().is_empty() && !cached.prj_dir.trim().is_empty() {
+                        self.dsh_prj_dir = cached.prj_dir.clone();
+                    }
+                    if self.dsh_ud_dir.trim().is_empty() && !cached.ud_dir.trim().is_empty() {
+                        self.dsh_ud_dir = cached.ud_dir.clone();
+                    }
                 }
                 self.dsh_messages = next_messages;
                 self.dsh_run_state = loaded.state;
                 self.dsh_polling = false;
                 if let Some(t) = title {
-                    self.dsh_title = Some(t);
+                    self.update_dsh_title_from_remote(&t);
                 } else if self.dsh_title.is_none() {
                     self.dsh_title = Some(title_for_messages(&self.dsh_messages));
                 }
@@ -407,7 +422,10 @@ impl App {
                     let old_scope = self.input_history_scope_key();
                     let was_new = self.dsh_active_session.is_none();
                     self.dsh_active_session = Some(session_id);
-                    self.dsh_title = None;
+                    // 保留新会话面板设置的会话名称（若存在）；未设置时才由后续内容生成。
+                    if self.dsh_title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                        self.dsh_title = None;
+                    }
                     self.dsh_run_state = DshRunState::default();
                     self.dsh_loading_session = false;
                     if was_new {
@@ -468,8 +486,11 @@ impl App {
                 }
                 if let Some(Ok(list)) = sessions.clone() {
                     self.dsh_sessions = list;
+                    let generic_title = self.dsh_title_is_generic();
                     if let Some(active) = &self.dsh_active_session
+                        && generic_title
                         && let Some(found) = self.dsh_sessions.iter().find(|s| &s.id == active)
+                        && !found.title.trim().is_empty()
                     {
                         self.dsh_title = Some(found.title.clone());
                     }

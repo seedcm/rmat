@@ -146,8 +146,12 @@ impl App {
             KeyCode::Char('v') | KeyCode::Char('V') => self.console_verify_strata(),
             KeyCode::Char('p') | KeyCode::Char('P') => self.console_probe_backend(),
             KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.overlay = None;
-                self.new_dsh_session();
+                if self.backend == BackendKind::Dsh {
+                    self.new_session();
+                } else {
+                    self.overlay = None;
+                    self.new_dsh_session();
+                }
             }
             _ => {}
         }

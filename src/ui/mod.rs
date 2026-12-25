@@ -25,13 +25,17 @@ use crate::util::{
     display_fit, human_tokens, plain_title, set_marquee_phase, spinner_frame, truncate_path, wrap_line,
 };
 
+/// 约 1.2s 无按键/鼠标/粘贴操作后，主界面（无弹层时）截断文本自动向左滚动显示完整内容；
+/// 弹层打开期间保持静态截断，避免设置面板/详情信息抖动。
+const MARQUEE_IDLE_TICKS: u64 = 10;
+
+pub(crate) fn marquee_phase_for(app: &App) -> Option<u64> {
+    (app.config.ui.marquee_enabled && app.overlay.is_none() && app.idle_ticks >= MARQUEE_IDLE_TICKS)
+        .then(|| app.idle_ticks - MARQUEE_IDLE_TICKS)
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    // 约 1.2s 无按键/鼠标/粘贴操作后，截断文本自动向左滚动显示完整内容。
-    const MARQUEE_IDLE_TICKS: u64 = 10;
-    set_marquee_phase(
-        (app.config.ui.marquee_enabled && app.idle_ticks >= MARQUEE_IDLE_TICKS)
-            .then(|| app.idle_ticks - MARQUEE_IDLE_TICKS),
-    );
+    set_marquee_phase(marquee_phase_for(app));
     draw_inner(frame, app);
     set_marquee_phase(None);
 }
@@ -109,6 +113,7 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::Services) => overlays::draw_services(frame, app, p),
         Some(OverlayKind::OnlineProviderConfig) => overlays::draw_online_provider_config(frame, app, p),
         Some(OverlayKind::ServiceModelSearch) => overlays::draw_service_model_search(frame, app, p),
+        Some(OverlayKind::NewSessionSetup) => overlays::draw_new_session_setup(frame, app, p),
         None => {}
     }
 }

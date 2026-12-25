@@ -3,6 +3,7 @@
 //! 本文件定义状态与核心任务派发；键盘处理位于 `app/keys.rs`，事件处理位于 `app/events.rs`。
 
 mod agent;
+mod archive;
 mod catalog;
 mod console;
 mod context;
@@ -27,6 +28,7 @@ mod input_history;
 mod input_view;
 mod local_services;
 mod network;
+mod new_session_setup;
 mod quick_config;
 mod services;
 mod terminal;
@@ -262,6 +264,7 @@ pub enum OverlayKind {
     Services,
     OnlineProviderConfig,
     ServiceModelSearch,
+    NewSessionSetup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -859,6 +862,15 @@ pub struct QueueEditState {
 }
 
 #[derive(Debug, Clone)]
+pub struct NewSessionSetupState {
+    pub name: InputEditor,
+    pub project: InputEditor,
+    pub folder: InputEditor,
+    pub focus: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SaveState {
     pub path: InputEditor,
     pub focus: usize,
@@ -1299,9 +1311,13 @@ pub struct App {
     pub permissions_editor: Option<InputEditor>,
     pub rename_editor: InputEditor,
     pub save_state: Option<SaveState>,
+    pub new_session_setup: Option<NewSessionSetupState>,
 
     // 会话项目地址与项目会话选择
     pub dsh_project_path: String,
+    /// DSH 当前会话的模型产物目录 PRJ 与聊天归档目录 UD（新会话保存位置设置）。
+    pub dsh_prj_dir: String,
+    pub dsh_ud_dir: String,
     pub history_project_filter: Option<String>,
     /// 历史弹层范围：false=当前模型+当前项目（F2 服务设置历史）；true=当前模型全部项目会话（F3 模型会话）。
     pub history_all_projects: bool,
@@ -1496,6 +1512,8 @@ impl App {
         let show_sidebar = config.ui.show_sidebar;
         let show_reasoning = config.ui.show_reasoning;
         let initial_dsh_project = restore.dsh_project_path;
+        let initial_dsh_prj_dir = restore.dsh_prj_dir;
+        let initial_dsh_ud_dir = restore.dsh_ud_dir;
         let restored_dsh_active = restore.dsh_active_session;
         let restored_dsh_title = restore.dsh_title;
         let restored_dsh_messages = restore.dsh_messages;
@@ -1686,7 +1704,10 @@ impl App {
             permissions_editor: None,
             rename_editor: InputEditor::new(Vec::new()),
             save_state: None,
+            new_session_setup: None,
             dsh_project_path: initial_dsh_project,
+            dsh_prj_dir: initial_dsh_prj_dir,
+            dsh_ud_dir: initial_dsh_ud_dir,
             history_project_filter: None,
             history_all_projects: false,
             project_entries: Vec::new(),
@@ -1785,6 +1806,7 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        let _ = self.sync_session_archive();
         self.terminal.shutdown();
         self.voice.shutdown();
         if let Some(task) = self.local_task.take() {
@@ -1982,6 +2004,20 @@ impl App {
         }
     }
 
+    pub(crate) fn dsh_title_is_generic(&self) -> bool {
+        self.dsh_title
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|v| v.is_empty() || v == "新会话" || v == "未命名会话")
+    }
+
+    /// 远端会话标题仅在本地未自定义时同步（新会话面板输入的名称不被 DSH 自动标题覆盖）。
+    pub(crate) fn update_dsh_title_from_remote(&mut self, title: &str) {
+        if self.dsh_title_is_generic() && !title.trim().is_empty() {
+            self.dsh_title = Some(title.to_string());
+        }
+    }
+
     pub fn active_title(&self) -> String {
         match &self.backend {
             BackendKind::Strata | BackendKind::Provider(_) => {
@@ -2175,6 +2211,7 @@ impl App {
         if let Err(e) = self.store.save(&self.local_session) {
             self.toast(ToastLevel::Error, format!("保存会话失败：{e}"));
         }
+        let _ = self.sync_session_archive();
         self.refresh_local_sessions();
         self.save_workspace_state();
     }
@@ -2226,7 +2263,7 @@ impl App {
             self.dsh_sessions.iter().find(|s| s.id == active).and_then(|s| s.cwd.clone()).unwrap_or_default()
         };
         let existing = self.store.load(&active).ok().flatten();
-        let session = Session::dsh_cache(
+        let mut session = Session::dsh_cache(
             &active,
             &title,
             &model,
@@ -2234,9 +2271,12 @@ impl App {
             self.dsh_messages.clone(),
             existing.as_ref(),
         );
+        session.prj_dir = self.dsh_prj_dir.trim().to_string();
+        session.ud_dir = self.dsh_ud_dir.trim().to_string();
         if let Err(e) = self.store.save(&session) {
             self.toast(ToastLevel::Warn, format!("保存 DSH 历史缓存失败：{e}"));
         }
+        let _ = self.sync_session_archive();
         self.refresh_local_sessions();
         self.save_workspace_state();
     }
@@ -2451,7 +2491,9 @@ impl App {
             && self.find_provider(&id).is_some_and(|p| p.config.kind == ProviderKind::Online)
             && !matches!(
                 self.provider_balances.get(&id),
-                Some(BalanceStatus::Loading) | Some(BalanceStatus::Ready(_))
+                Some(BalanceStatus::Loading)
+                    | Some(BalanceStatus::Ready(_))
+                    | Some(BalanceStatus::Unsupported(_))
             )
         {
             self.refresh_provider_balance(&id);
@@ -3285,6 +3327,7 @@ impl App {
                 self.reset_thinking_view();
                 self.overlay = None;
                 self.refresh_local_sessions();
+                let _ = self.sync_session_archive();
                 self.save_workspace_state();
                 self.refresh_history_entries_following_current();
                 self.toast(ToastLevel::Info, format!("已载入历史会话：{}", self.local_session.title));
@@ -3520,6 +3563,8 @@ impl App {
         self.dsh_active_session = None;
         self.dsh_title = None;
         self.dsh_messages.clear();
+        self.dsh_prj_dir.clear();
+        self.dsh_ud_dir.clear();
         self.dsh_run_state = DshRunState::default();
         self.dsh_loading_session = false;
         self.dsh_selected_model = DshModelSelection::parse_config(&self.config.dsh.model);
@@ -3567,6 +3612,8 @@ impl App {
         let cached_project = cached.as_ref().map(|s| s.project_path.clone()).unwrap_or_default();
         let remote_cwd = summary.as_ref().and_then(|s| s.cwd.clone()).unwrap_or_default();
         self.dsh_project_path = if !cached_project.trim().is_empty() { cached_project } else { remote_cwd };
+        self.dsh_prj_dir = cached.as_ref().map(|s| s.prj_dir.clone()).unwrap_or_default();
+        self.dsh_ud_dir = cached.as_ref().map(|s| s.ud_dir.clone()).unwrap_or_default();
         self.dsh_title = title.clone();
         self.dsh_loading_session = true;
         self.sync_input_history_scope();
@@ -3659,11 +3706,12 @@ impl App {
         if existing.is_none() && self.dsh_project_path.trim().is_empty() && !project_for_session.is_empty() {
             self.dsh_project_path = project_for_session.clone();
         }
-        let cwd = if existing.is_none() && !project_for_session.is_empty() {
-            Some(project_for_session)
+        let cwd_for_create = if !self.dsh_prj_dir.trim().is_empty() {
+            self.dsh_prj_dir.trim().to_string()
         } else {
-            None
+            project_for_session.clone()
         };
+        let cwd = if existing.is_none() && !cwd_for_create.is_empty() { Some(cwd_for_create) } else { None };
         let permission_preset = self.current_permissions().dsh_preset.trim().to_string();
         let existing_permission = self.current_dsh_permission();
         let selected_model = self.dsh_selected_model.clone();
@@ -4197,6 +4245,9 @@ impl App {
                     self.dsh_active_session = Some(entry.key.clone());
                     self.dsh_title = Some(entry.title.clone());
                     self.dsh_project_path = entry.project_path.clone();
+                    let cached = self.store.load(&entry.key).ok().flatten();
+                    self.dsh_prj_dir = cached.as_ref().map(|s| s.prj_dir.clone()).unwrap_or_default();
+                    self.dsh_ud_dir = cached.as_ref().map(|s| s.ud_dir.clone()).unwrap_or_default();
                     self.dsh_messages = entry.messages.clone();
                     self.dsh_run_state = DshRunState::default();
                     self.dsh_polling = false;
@@ -4631,7 +4682,14 @@ impl App {
         };
         if ok {
             self.overlay = None;
-            self.toast(ToastLevel::Info, format!("已新建{}会话", self.backend_display_name()));
+            self.open_new_session_setup();
+            self.toast(
+                ToastLevel::Info,
+                format!(
+                    "已新建{}会话：请填写会话名称、项目地址与文件夹（自动创建 PRJ/UD）",
+                    self.backend_display_name()
+                ),
+            );
         }
     }
 
@@ -5784,7 +5842,9 @@ mod tests {
                 call_id: Some(format!("call_{i}")),
                 status: Some(ToolCallStatus::Completed),
                 args: Some(format!("arg={i}")),
+                full_args: None,
                 output: Some(format!("output_{i}")),
+                full_output: None,
                 started_at: Some(1000),
                 finished_at: Some(1200),
             });
@@ -8123,6 +8183,206 @@ mod tests {
             assert_eq!(t.total_tokens, 350);
             assert_eq!(n, 3);
         }
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn new_session_setup_creates_prj_ud_and_full_archive() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let project = root.join("workspace");
+        std::fs::create_dir_all(&project).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.overlay, Some(OverlayKind::NewSessionSetup));
+        let state = app.new_session_setup.as_mut().expect("setup state");
+        assert!(state.name.text.starts_with("会话-"));
+        state.name.set_text("测试归档会话");
+        state.project.set_text(project.to_string_lossy().to_string());
+        state.folder.set_text("demo");
+        app.submit_new_session_setup();
+        assert_eq!(app.overlay, None);
+        assert!(app.new_session_setup.is_none());
+        let base = std::fs::canonicalize(project.join("demo")).unwrap();
+        let prj = base.join("PRJ");
+        let ud = base.join("UD");
+        assert!(prj.is_dir());
+        assert!(ud.is_dir());
+        assert_eq!(app.local_session.title, "测试归档会话");
+        assert_eq!(app.local_session.project_path, base.to_string_lossy());
+        assert_eq!(app.local_session.prj_dir, prj.to_string_lossy());
+        assert_eq!(app.local_session.ud_dir, ud.to_string_lossy());
+        assert_eq!(app.local_project_root(), std::fs::canonicalize(&prj).unwrap());
+        // 构造完整消息（含思考中英文、工具调用参数/输出）与 PRJ 产物
+        std::fs::write(prj.join("hello.txt"), "hello project").unwrap();
+        app.local_session.messages.push(Message::user("请创建 hello.txt"));
+        let mut assistant = Message::assistant("已完成文件创建与执行结果。");
+        assistant.model = Some("demo-model".into());
+        assistant.reasoning =
+            Some("中文思考：先分析需求。\nEnglish thinking: analyze requirements then write file.".into());
+        assistant.tool_calls.push(ToolCallInfo {
+            name: "write_file".into(),
+            summary: "写入 hello.txt".into(),
+            is_error: false,
+            call_id: Some("call-1".into()),
+            status: Some(ToolCallStatus::Completed),
+            args: Some("摘要参数".into()),
+            full_args: Some(format!("{{\"path\":\"hello.txt\",\"tail\":\"{}\"}}", "A".repeat(700))),
+            output: Some("摘要输出".into()),
+            full_output: Some(format!("完整工具输出 {}", "B".repeat(900))),
+            started_at: Some(1_700_000_000_000),
+            finished_at: Some(1_700_000_001_500),
+        });
+        assistant.stats = Some(MessageStats {
+            prompt_tokens: Some(12),
+            completion_tokens: Some(8),
+            total_tokens: Some(20),
+            ..Default::default()
+        });
+        app.local_session.messages.push(assistant);
+        app.save_local_session();
+        for name in [
+            "chat.md",
+            "chat.json",
+            "execution.md",
+            "thinking.md",
+            "tools.md",
+            "project_files.md",
+            "README.md",
+        ] {
+            assert!(ud.join(name).is_file(), "缺少归档文件 {name}");
+        }
+        let chat_md = std::fs::read_to_string(ud.join("chat.md")).unwrap();
+        assert!(chat_md.contains("完整聊天与执行记录"));
+        assert!(chat_md.contains("用户需求 / User Request"));
+        assert!(chat_md.contains("请创建 hello.txt"));
+        assert!(chat_md.contains("执行结果与回答"));
+        assert!(chat_md.contains("中文思考：先分析需求。"));
+        assert!(chat_md.contains("English thinking: analyze requirements"));
+        assert!(chat_md.contains("write_file"));
+        assert!(chat_md.contains("hello.txt"));
+        assert!(chat_md.contains("完整工具输出"));
+        assert!(chat_md.contains(&"B".repeat(900)));
+        assert!(chat_md.contains(&"A".repeat(700)));
+        assert!(chat_md.contains("输入/Prompt"));
+        let thinking = std::fs::read_to_string(ud.join("thinking.md")).unwrap();
+        assert!(thinking.contains("中文思考"));
+        assert!(thinking.contains("English thinking"));
+        let tools = std::fs::read_to_string(ud.join("tools.md")).unwrap();
+        assert!(tools.contains("write_file"));
+        assert!(tools.contains(&"A".repeat(700)));
+        assert!(tools.contains(&"B".repeat(900)));
+        assert!(tools.contains("完整工具输出"));
+        let execution = std::fs::read_to_string(ud.join("execution.md")).unwrap();
+        assert!(execution.contains("已完成文件创建与执行结果"));
+        assert!(execution.contains("write_file"));
+        assert!(execution.contains(&"B".repeat(900)));
+        let files = std::fs::read_to_string(ud.join("project_files.md")).unwrap();
+        assert!(files.contains("hello.txt"));
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ud.join("chat.json")).unwrap()).unwrap();
+        assert_eq!(json["title"], "测试归档会话");
+        assert_eq!(json["message_count"], 2);
+        let msgs = json["messages"].as_array().unwrap();
+        assert!(msgs[1]["reasoning"].as_str().unwrap().contains("English thinking"));
+        assert_eq!(msgs[1]["tool_calls"][0]["name"], "write_file");
+        // 选中失败校验：非法文件夹（绝对路径/..）保留面板并显示错误
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        let state = app.new_session_setup.as_mut().unwrap();
+        state.project.set_text(project.to_string_lossy().to_string());
+        state.folder.set_text("../escape");
+        app.submit_new_session_setup();
+        assert_eq!(app.overlay, Some(OverlayKind::NewSessionSetup));
+        assert!(app.new_session_setup.as_ref().unwrap().error.as_deref().unwrap().contains("相对子目录"));
+        assert!(!project.join("../escape").exists());
+        let state = app.new_session_setup.as_mut().unwrap();
+        state.folder.set_text("/tmp/absolute-not-allowed");
+        app.submit_new_session_setup();
+        assert_eq!(app.overlay, Some(OverlayKind::NewSessionSetup));
+        assert!(app.new_session_setup.as_ref().unwrap().error.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_session_setup_supports_dsh_and_workspace_archive_fields() {
+        let (mut app, root) = test_app();
+        let project = root.join("dshproj");
+        let account = DshAccount {
+            url: "http://127.0.0.1:1".into(),
+            username: "user".into(),
+            password: String::new(),
+            token: "token".into(),
+            ..Default::default()
+        };
+        let client = DshClient::new(&account, 5).expect("client");
+        app.backend = BackendKind::Dsh;
+        app.dsh_client = Some(client);
+        app.dsh_account = Some(account);
+        app.dsh_status = DshConnStatus::Connected;
+        app.new_session();
+        assert_eq!(app.overlay, Some(OverlayKind::NewSessionSetup));
+        let state = app.new_session_setup.as_mut().unwrap();
+        state.name.set_text("DSH 归档会话");
+        state.project.set_text(project.to_string_lossy().to_string());
+        state.folder.set_text("chat1");
+        app.submit_new_session_setup();
+        assert_eq!(app.overlay, None);
+        let base = std::fs::canonicalize(project.join("chat1")).unwrap();
+        assert_eq!(app.dsh_title.as_deref(), Some("DSH 归档会话"));
+        assert_eq!(app.dsh_project_path, base.to_string_lossy());
+        assert_eq!(app.dsh_prj_dir, base.join("PRJ").to_string_lossy());
+        assert_eq!(app.dsh_ud_dir, base.join("UD").to_string_lossy());
+        assert!(base.join("PRJ").is_dir());
+        assert!(base.join("UD").is_dir());
+        assert!(base.join("UD").join("chat.md").is_file());
+        assert!(base.join("UD").join("README.md").is_file());
+        // 模拟 DSH 首条消息完成后的会话缓存与归档同步
+        app.dsh_active_session = Some("dsh-sid".into());
+        app.dsh_messages.push(Message::user("DSH 项目需求"));
+        let mut answer = Message::assistant("DSH 执行结果");
+        answer.reasoning = Some("DSH thinking 中英文".into());
+        answer.tool_calls.push(ToolCallInfo {
+            name: "bash".into(),
+            summary: "echo hi".into(),
+            status: Some(ToolCallStatus::Completed),
+            args: Some("摘要参数".into()),
+            full_args: Some(format!("{{\"path\":\"hello.txt\",\"tail\":\"{}\"}}", "A".repeat(700))),
+            output: Some("hi".into()),
+            ..Default::default()
+        });
+        app.dsh_messages.push(answer);
+        std::fs::write(base.join("PRJ").join("dsh.txt"), "dsh output").unwrap();
+        app.save_dsh_cache();
+        let ud = base.join("UD");
+        let chat = std::fs::read_to_string(ud.join("chat.md")).unwrap();
+        assert!(chat.contains("DSH 项目需求"));
+        assert!(chat.contains("DSH thinking 中英文"));
+        assert!(chat.contains("bash"));
+        let files = std::fs::read_to_string(ud.join("project_files.md")).unwrap();
+        assert!(files.contains("dsh.txt"));
+        let cached = app.store.load("dsh-sid").unwrap().unwrap();
+        assert_eq!(cached.prj_dir, base.join("PRJ").to_string_lossy());
+        assert_eq!(cached.ud_dir, base.join("UD").to_string_lossy());
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_disables_marquee_to_prevent_info_jitter() {
+        let (mut app, root) = test_app();
+        app.idle_ticks = 50;
+        assert!(crate::ui::marquee_phase_for(&app).is_some());
+        for overlay in
+            [OverlayKind::Services, OverlayKind::NewSessionSetup, OverlayKind::Help, OverlayKind::Sessions]
+        {
+            app.overlay = Some(overlay);
+            assert!(crate::ui::marquee_phase_for(&app).is_none(), "弹层 {overlay:?} 打开期间不应跑马灯抖动");
+        }
+        app.overlay = None;
+        app.config.ui.marquee_enabled = false;
+        assert!(crate::ui::marquee_phase_for(&app).is_none());
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

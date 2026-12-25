@@ -27,6 +27,12 @@ pub struct Session {
     /// 会话所属项目地址（本地路径；DSH 会话创建时作为远端 cwd，也支持本地项目分组）。
     #[serde(default)]
     pub project_path: String,
+    /// 模型产物目录 PRJ（新会话保存位置设置；模型工具/DSH cwd 写入此目录）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prj_dir: String,
+    /// 聊天记录归档目录 UD（完整对话/执行/思考/工具记录）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ud_dir: String,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -53,6 +59,8 @@ impl Session {
             remote_id: None,
             model: model.into(),
             project_path: String::new(),
+            prj_dir: String::new(),
+            ud_dir: String::new(),
             created_at: now,
             updated_at: now,
             messages: Vec::new(),
@@ -82,6 +90,8 @@ impl Session {
                 project_path.trim().to_string()
             },
             created_at,
+            prj_dir: existing.map(|s| s.prj_dir.clone()).unwrap_or_default(),
+            ud_dir: existing.map(|s| s.ud_dir.clone()).unwrap_or_default(),
             updated_at: now,
             messages,
         }

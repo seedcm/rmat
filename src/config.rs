@@ -1154,6 +1154,14 @@ pub struct WorkspaceState {
     #[serde(default)]
     pub dsh_title: String,
     #[serde(default)]
+    pub local_prj_dir: String,
+    #[serde(default)]
+    pub local_ud_dir: String,
+    #[serde(default)]
+    pub dsh_prj_dir: String,
+    #[serde(default)]
+    pub dsh_ud_dir: String,
+    #[serde(default)]
     pub updated_at: i64,
     /// 当前激活的模型端点键（按模型隔离项目/会话/记录）。
     #[serde(default)]
@@ -1176,6 +1184,10 @@ pub struct ModelWorkspaceState {
     pub dsh_title: String,
     pub dsh_project_path: String,
     pub dsh_model: String,
+    pub local_prj_dir: String,
+    pub local_ud_dir: String,
+    pub dsh_prj_dir: String,
+    pub dsh_ud_dir: String,
 }
 
 pub fn load_workspace_state(path: &Path) -> Option<WorkspaceState> {

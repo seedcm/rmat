@@ -105,6 +105,7 @@ impl App {
                 OverlayKind::Services => self.handle_services_key(key),
                 OverlayKind::OnlineProviderConfig => self.handle_online_provider_editor_key(key),
                 OverlayKind::ServiceModelSearch => self.handle_service_model_search_key(key),
+                OverlayKind::NewSessionSetup => self.handle_new_session_setup_key(key),
             }
             return;
         }
@@ -233,6 +234,10 @@ impl App {
             }
             Some(OverlayKind::Rename) => {
                 self.rename_editor.insert_str(&text.replace(['\r', '\n'], " "));
+                return;
+            }
+            Some(OverlayKind::NewSessionSetup) => {
+                self.paste_new_session_setup(text);
                 return;
             }
             Some(OverlayKind::Permissions) if self.permissions_editor.is_some() => {
@@ -1490,8 +1495,12 @@ impl App {
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
-                self.overlay = None;
-                self.new_dsh_session();
+                if self.backend == BackendKind::Dsh {
+                    self.new_session();
+                } else {
+                    self.overlay = None;
+                    self.new_dsh_session();
+                }
             }
             _ => {}
         }

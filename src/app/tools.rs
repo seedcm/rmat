@@ -445,6 +445,13 @@ pub(crate) fn run_local_shell(root: &Path, command: &str) -> (String, bool) {
 
 impl App {
     pub(crate) fn local_project_root(&self) -> PathBuf {
+        let prj = self.local_session.prj_dir.trim();
+        if !prj.is_empty() {
+            let path = PathBuf::from(prj);
+            if std::fs::create_dir_all(&path).is_ok() {
+                return std::fs::canonicalize(&path).unwrap_or(path);
+            }
+        }
         let raw = self.current_project_path();
         let root = resolve_project_path(&raw)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -580,7 +587,9 @@ impl App {
                     call_id: Some(id.clone()),
                     status: Some(ToolCallStatus::Running),
                     args: Some(args_for_ui),
+                    full_args: Some(arguments.clone()),
                     output: None,
+                    full_output: None,
                     started_at: Some(now),
                     finished_at: None,
                 });
@@ -691,6 +700,7 @@ impl App {
                     }
                     if let Some(out) = &output {
                         tc.output = Some(truncate_display(out, 500));
+                        tc.full_output = Some(out.clone());
                     }
                     if finished {
                         tc.finished_at = Some(now);

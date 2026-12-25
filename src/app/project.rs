@@ -75,6 +75,8 @@ impl App {
                     self.sync_input_history_scope();
                 }
                 self.dsh_project_path = path.clone();
+                self.dsh_prj_dir.clear();
+                self.dsh_ud_dir.clear();
                 if path.is_empty() {
                     self.toast(
                         ToastLevel::Info,
@@ -100,6 +102,10 @@ impl App {
                 }
             }
             BackendKind::Strata | BackendKind::Provider(_) => {
+                if self.local_session.project_path.trim() != path.trim() {
+                    self.local_session.prj_dir.clear();
+                    self.local_session.ud_dir.clear();
+                }
                 self.local_session.project_path = path.clone();
                 self.local_session.touch();
                 if self.local_session.has_conversation() {
