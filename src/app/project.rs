@@ -72,6 +72,7 @@ impl App {
                     self.scroll = 0;
                     self.think_scroll = 0;
                     self.reset_thinking_view();
+                    self.sync_input_history_scope();
                 }
                 self.dsh_project_path = path.clone();
                 if path.is_empty() {

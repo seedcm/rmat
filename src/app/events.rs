@@ -243,11 +243,12 @@ impl App {
                         self.dsh_run_state = DshRunState::default();
                     }
                 }
+                self.sync_input_history_scope();
                 if self.overlay == Some(OverlayKind::Backends) {
                     self.rebuild_backend_entries();
                 }
                 if self.overlay == Some(OverlayKind::Sessions) {
-                    self.rebuild_history_entries();
+                    self.refresh_history_entries_following_current();
                 }
                 // 启动 $events 转发事件流，用于接收审批请求并弹出确认菜单。
                 self.clear_pending_approvals();
@@ -363,10 +364,16 @@ impl App {
             }
             AppEvent::DshSessionCreated { turn_seq, session_id } => {
                 if turn_seq == self.active_dsh_turn_seq {
+                    let old_scope = self.input_history_scope_key();
+                    let was_new = self.dsh_active_session.is_none();
                     self.dsh_active_session = Some(session_id);
                     self.dsh_title = None;
                     self.dsh_run_state = DshRunState::default();
                     self.dsh_loading_session = false;
+                    if was_new {
+                        let new_scope = self.input_history_scope_key();
+                        self.migrate_input_history_scope(&old_scope, &new_scope);
+                    }
                     self.save_workspace_state();
                     self.refresh_history_entries_following_current();
                 } else {

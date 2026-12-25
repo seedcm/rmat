@@ -1002,24 +1002,6 @@ impl App {
         }
     }
 
-    /// 后台定期重读输入历史文件：外部更新或新提交内容都会同步到当前输入框历史。
-    pub(crate) fn refresh_input_history_from_disk(&mut self) {
-        let path = self.paths.history_file();
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
-        };
-        let mtime = meta.modified().ok();
-        if mtime.is_some() && mtime == self.history_file_mtime {
-            return;
-        }
-        let loaded = load_history(&path);
-        self.history_file_mtime = mtime;
-        if loaded != self.editor.history {
-            self.editor.history = loaded;
-            self.editor.hist_pos = None;
-        }
-    }
-
     fn is_valid_history_command(text: &str) -> bool {
         let trimmed = text.trim();
         let Some(rest) = trimmed.strip_prefix('/') else {

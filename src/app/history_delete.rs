@@ -168,6 +168,7 @@ impl App {
             }
         }
         self.refresh_local_sessions();
+        self.sync_input_history_scope();
         self.save_workspace_state();
         match return_to {
             OverlayKind::Projects => {

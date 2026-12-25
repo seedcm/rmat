@@ -273,7 +273,6 @@ mod tests {
 #[cfg(test)]
 mod history_panel_tests {
     use super::*;
-    use crate::session::save_history;
 
     fn test_app() -> (App, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("rmat-history-panel-test-{}", uuid::Uuid::new_v4()));
@@ -283,14 +282,21 @@ mod history_panel_tests {
         (App::new(paths, Config::default(), tx), root)
     }
 
+    fn write_scope_history(app: &App, entries: &[&str]) {
+        use std::collections::BTreeMap;
+        let key = app.input_history_scope_key();
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        map.insert(key, entries.iter().map(|s| s.to_string()).collect());
+        let text = serde_json::to_string_pretty(&map).unwrap();
+        std::fs::write(app.input_history_store_path(), text).unwrap();
+    }
+
     #[test]
     fn alt_up_down_valid_history_panels_and_background_reload() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, root) = test_app();
-        // 模拟后台写入的历史文件（包含有效斜杠命令、无效斜杠命令与普通消息）
-        let file = app.paths.history_file();
-        save_history(&file, &["/help".into(), "/unknown".into(), "你好 RMAT".into(), "/queue".into()])
-            .unwrap();
+        // 模拟后台写入当前模型+会话的历史文件（包含有效斜杠命令、无效斜杠命令与普通消息）
+        write_scope_history(&app, &["/help", "/unknown", "你好 RMAT", "/queue"]);
         // 修改时间确保与启动时不同
         app.history_file_mtime = None;
         app.strata_last_probe = Some(Instant::now());
@@ -323,12 +329,95 @@ mod history_panel_tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overlay, None);
 
-        // 再次外部更新历史文件，后台 tick 自动加载
-        save_history(&file, &["/help".into(), "新命令".into()]).unwrap();
+        // 再次外部更新当前范围历史文件，后台 tick 自动加载
+        write_scope_history(&app, &["/help", "新命令"]);
         app.history_file_mtime = None;
         app.strata_last_probe = Some(Instant::now());
         app.on_tick();
         assert_eq!(app.editor.history, vec!["/help", "新命令"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn input_history_follows_model_and_session_switching() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let active_model = app.active_model_id_for_history();
+        app.push_history("/help");
+        app.push_history("会话一输入");
+        assert_eq!(app.editor.history, vec!["/help", "会话一输入"]);
+        assert!(app.input_history_store_path().exists());
+        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::InputHistory));
+        assert_eq!(app.input_history_entries, vec!["会话一输入"]);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.overlay, Some(OverlayKind::RecentCommands));
+        assert_eq!(app.recent_commands_entries, vec!["/help"]);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // 保存旧会话，再新建会话：输入历史/命令切换到新会话范围
+        let old_id = app.local_session.id.clone();
+        app.local_session.messages.push(Message::user("会话一问题"));
+        app.save_local_session();
+        app.new_local_session();
+        assert_ne!(app.local_session.id, old_id);
+        assert!(app.editor.history.is_empty());
+        assert!(app.valid_history_commands().is_empty());
+        app.push_history("/queue");
+        app.push_history("会话二输入");
+        assert_eq!(app.editor.history, vec!["/queue", "会话二输入"]);
+        assert_eq!(app.valid_history_commands(), vec!["/queue"]);
+
+        // 切回旧会话：旧会话输入历史/命令恢复
+        app.load_local_session(&old_id);
+        assert_eq!(app.local_session.id, old_id);
+        assert_eq!(app.editor.history, vec!["/help", "会话一输入"]);
+        assert_eq!(app.history_input_records(), vec!["会话一输入"]);
+        assert_eq!(app.valid_history_commands(), vec!["/help"]);
+
+        // 切换模型（同一会话 id）：输入历史按模型隔离
+        app.selected_local_model = Some("other-model".into());
+        app.local_model_override = true;
+        app.local_session.model = "other-model".into();
+        app.refresh_history_entries_following_current();
+        assert!(app.editor.history.is_empty());
+        app.push_history("其他模型输入");
+        assert_eq!(app.editor.history, vec!["其他模型输入"]);
+        app.selected_local_model = Some(active_model.clone());
+        app.local_model_override = true;
+        app.local_session.model = active_model;
+        app.refresh_history_entries_following_current();
+        assert_eq!(app.editor.history, vec!["/help", "会话一输入"]);
+
+        // DSH：新会话占位范围 → 首次创建会话后历史随 session id 迁移；再切换会话/模型互不串
+        app.backend = BackendKind::Dsh;
+        app.dsh_active_session = None;
+        app.refresh_history_entries_following_current();
+        assert!(app.input_history_scope_key().ends_with("::new"));
+        assert!(app.editor.history.is_empty());
+        app.push_history("/context");
+        app.push_history("DSH 输入");
+        app.active_dsh_turn_seq = 1;
+        app.handle_event(AppEvent::DshSessionCreated { turn_seq: 1, session_id: "sid-h1".into() });
+        assert!(app.input_history_scope_key().ends_with("::sid-h1"));
+        assert_eq!(app.editor.history, vec!["/context", "DSH 输入"]);
+        assert_eq!(app.valid_history_commands(), vec!["/context"]);
+        // 切到新会话占位：空历史；切回 sid-h1 恢复
+        app.dsh_active_session = None;
+        app.refresh_history_entries_following_current();
+        assert!(app.editor.history.is_empty());
+        app.dsh_active_session = Some("sid-h1".into());
+        app.refresh_history_entries_following_current();
+        assert_eq!(app.editor.history, vec!["/context", "DSH 输入"]);
+        // 切换 DSH 模型：独立的输入历史范围
+        app.dsh_selected_model =
+            Some(DshModelSelection { provider: "demo".into(), model: "m1".into(), reasoning_effort: None });
+        app.refresh_history_entries_following_current();
+        assert!(app.editor.history.is_empty());
+        app.dsh_selected_model = None;
+        app.refresh_history_entries_following_current();
+        assert_eq!(app.editor.history, vec!["/context", "DSH 输入"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

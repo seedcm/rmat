@@ -20,6 +20,7 @@ pub use self::multi_model::{ConnectedModel, ModelRuntime, ModelWorkspace};
 mod progress;
 pub use self::progress::ProgressInfo;
 mod history_delete;
+mod input_history;
 mod network;
 mod quick_config;
 mod terminal;
@@ -1128,8 +1129,10 @@ pub struct App {
     pub queue_picker_move_mode: bool,
     pub queue_picker_move_origin: usize,
 
-    // 历史命令后台同步与 Alt+↓ 最近有效命令面板
+    // 历史命令后台同步与 Alt+↑/↓ 面板（按模型+会话分范围存储）
     pub history_file_mtime: Option<std::time::SystemTime>,
+    pub input_history_scopes: std::collections::BTreeMap<String, Vec<String>>,
+    pub history_scope_key: String,
     pub recent_commands_entries: Vec<String>,
     pub recent_commands_selected: usize,
     // Alt+↑ 历史有效用户输入记录快照
@@ -1233,10 +1236,8 @@ impl App {
         let local_model_override = restore.local_model_override;
 
         let voice = VoiceState::new(&paths);
-        let history_path = paths.history_file();
-        let history = load_history(&history_path);
-        let history_file_mtime = std::fs::metadata(&history_path).ok().and_then(|m| m.modified().ok());
-        let editor = InputEditor::new(history);
+        let editor = InputEditor::new(Vec::new());
+        let history_file_mtime = None;
 
         let mut strata = StrataDiscovery::default();
         strata.effective_base_url =
@@ -1255,7 +1256,7 @@ impl App {
             local_session.project_path.clone()
         };
 
-        Self {
+        let mut app = Self {
             http,
             paths,
             config,
@@ -1433,6 +1434,8 @@ impl App {
             queue_picker_move_mode: false,
             queue_picker_move_origin: 0,
             history_file_mtime,
+            input_history_scopes: std::collections::BTreeMap::new(),
+            history_scope_key: String::new(),
             recent_commands_entries: Vec::new(),
             recent_commands_selected: 0,
             input_history_entries: Vec::new(),
@@ -1440,7 +1443,9 @@ impl App {
             staged_selected: 0,
             attach_path_kind: None,
             attach_path_editor: InputEditor::new(Vec::new()),
-        }
+        };
+        app.init_input_history_scope();
+        app
     }
 
     // ───────────────────────────── 生命周期 ─────────────────────────────
@@ -1543,7 +1548,7 @@ impl App {
         if self.dsh_active_session.is_some() && !self.dsh_messages.is_empty() {
             self.save_dsh_cache();
         }
-        let _ = save_history(&self.paths.history_file(), &self.editor.history);
+        self.persist_current_input_history();
         self.save_workspace_state();
     }
 
@@ -1883,10 +1888,9 @@ impl App {
     }
 
     pub(crate) fn push_history(&mut self, text: &str) {
+        self.sync_input_history_scope();
         self.editor.push_history(text);
-        let path = self.paths.history_file();
-        let _ = save_history(&path, &self.editor.history);
-        self.history_file_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        self.persist_current_input_history();
     }
 
     // ───────────────────────────── 硬件与参数 ─────────────────────────────
@@ -3047,6 +3051,7 @@ impl App {
         self.dsh_project_path = if !cached_project.trim().is_empty() { cached_project } else { remote_cwd };
         self.dsh_title = title.clone();
         self.dsh_loading_session = true;
+        self.sync_input_history_scope();
         self.save_workspace_state();
         self.dsh_messages = vec![Message::system("正在载入 DSH 会话…")];
         self.dsh_run_state = DshRunState::default();
@@ -3367,6 +3372,7 @@ impl App {
 
     /// 历史记录跟随模型/会话切换：重建列表并在历史弹层打开时高亮当前会话。
     pub(crate) fn refresh_history_entries_following_current(&mut self) {
+        self.sync_input_history_scope();
         let selected_key =
             self.history_entries.get(self.history_selected).filter(|e| !e.is_new).map(|e| e.key.clone());
         self.rebuild_history_entries();
