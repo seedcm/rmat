@@ -264,6 +264,62 @@ pub enum OverlayShortcut {
     StagedAttachments,
 }
 
+/// DeepSeek 账号网页登录授权后的访问/运行能力检测状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DeepSeekAccountCheckState {
+    #[default]
+    Unknown,
+    Checking,
+    LoggedIn {
+        profile: Option<String>,
+        contact: Option<String>,
+        model: String,
+    },
+    Failed(String),
+}
+
+impl DeepSeekAccountCheckState {
+    pub fn is_logged_in(&self) -> bool {
+        matches!(self, Self::LoggedIn { .. })
+    }
+
+    pub fn identity(&self) -> Option<String> {
+        match self {
+            Self::LoggedIn { profile, contact, .. } => match (profile, contact) {
+                (Some(name), Some(contact)) => Some(format!("{name} · {contact}")),
+                (Some(name), None) => Some(name.clone()),
+                (None, Some(contact)) => Some(contact.clone()),
+                (None, None) => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn model_label(&self) -> Option<&str> {
+        match self {
+            Self::LoggedIn { model, .. } => Some(model.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeepSeekAccountAccess {
+    pub profile_name: Option<String>,
+    pub contact: Option<String>,
+    pub account_info: DshAccountInfo,
+    pub catalog: DshModelCatalog,
+    pub model: DshModelSelection,
+    pub model_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum DeepSeekAccountCheckResult {
+    NotSignedIn,
+    Verified(Box<DeepSeekAccountAccess>),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DshConnStatus {
     Disconnected,
@@ -795,6 +851,11 @@ pub enum AppEvent {
         seq: u64,
         result: Result<DshAccount, String>,
     },
+    DeepSeekAccountChecked {
+        seq: u64,
+        switch_after: bool,
+        result: DeepSeekAccountCheckResult,
+    },
     DshConnected {
         seq: u64,
         client: Arc<DshClient>,
@@ -992,6 +1053,8 @@ pub struct App {
     pub account_auth_task: Option<JoinHandle<()>>,
     pub account_auth_seq: u64,
     pub dsh_switch_after_connect: bool,
+    /// DeepSeek 账号网页登录授权后的访问/运行检测结果（只有验证通过才显示已登录）。
+    pub deepseek_account_check: DeepSeekAccountCheckState,
     // 本地模型联网开关（默认关闭，仅本次会话有效；开启需系统密码确认）
     pub network_enabled: bool,
     pub network_auth_editor: InputEditor,
@@ -1342,6 +1405,7 @@ impl App {
             account_auth_task: None,
             account_auth_seq: 0,
             dsh_switch_after_connect: false,
+            deepseek_account_check: DeepSeekAccountCheckState::Unknown,
             network_enabled: false,
             network_auth_editor: InputEditor::new(Vec::new()),
             network_auth_error: None,
@@ -2246,12 +2310,41 @@ impl App {
                 .to_string(),
             current: false,
         });
+        let (account_title, account_detail) = match &self.deepseek_account_check {
+            DeepSeekAccountCheckState::LoggedIn { model, .. } => {
+                let identity = self
+                    .deepseek_account_check
+                    .identity()
+                    .unwrap_or_else(|| "DeepSeek 账号".to_string());
+                (
+                    "DeepSeek 账号（已登录）".to_string(),
+                    format!(
+                        "✓ 已登录 · {identity} · 模型 {model} · 访问与运行检测通过（按 W 重新网页授权）"
+                    ),
+                )
+            }
+            DeepSeekAccountCheckState::Checking => (
+                "DeepSeek 账号网页登录".to_string(),
+                "账号授权已完成，正在检测 DeepSeek 账号访问与模型运行能力…".to_string(),
+            ),
+            DeepSeekAccountCheckState::Failed(err) => (
+                "DeepSeek 账号网页登录".to_string(),
+                format!(
+                    "未登录 · 授权后访问/运行检测未通过：{}（按 W 重试网页登录）",
+                    truncate_display(err, 72)
+                ),
+            ),
+            DeepSeekAccountCheckState::Unknown => (
+                "＋ DeepSeek 账号网页登录".to_string(),
+                "浏览器打开 DeepSeek 平台登录页（用户名/密码/验证码）· 登录后自动检测账号访问与模型运行，通过后显示已登录（复用本机 DSH）"
+                    .to_string(),
+            ),
+        };
         entries.push(BackendEntry {
             kind: BackendKind::Dsh,
             action: BackendAction::DeepSeekAccount,
-            title: "＋ DeepSeek 账号网页登录".to_string(),
-            detail: "浏览器打开 DeepSeek 平台登录页（用户名/密码/验证码）· 登录后自动连接（复用本机 DSH）"
-                .to_string(),
+            title: account_title,
+            detail: account_detail,
             current: false,
         });
         let strata_status = if self.strata_status.reachable {
@@ -2267,11 +2360,19 @@ impl App {
             current: self.backend == BackendKind::Strata,
         });
         let dsh_detail = match (&self.dsh_account, &self.dsh_status) {
-            (Some(a), DshConnStatus::Connected) => format!(
-                "DeepSeek Harness · 已连接 · {} · {} 个会话",
-                a.display_url(),
-                self.dsh_sessions.len()
-            ),
+            (Some(a), DshConnStatus::Connected) => {
+                let login = match &self.deepseek_account_check {
+                    DeepSeekAccountCheckState::LoggedIn { .. } => " · DeepSeek 账号已登录",
+                    DeepSeekAccountCheckState::Checking => " · 检测账号登录中…",
+                    DeepSeekAccountCheckState::Failed(_) => " · 账号检测未通过",
+                    DeepSeekAccountCheckState::Unknown => "",
+                };
+                format!(
+                    "DeepSeek Harness · 已连接{login} · {} · {} 个会话",
+                    a.display_url(),
+                    self.dsh_sessions.len()
+                )
+            }
             (Some(a), status) => {
                 format!("DeepSeek Harness · {} · {}", status.label(), a.display_url())
             }
@@ -2954,10 +3055,21 @@ impl App {
         }
         self.login_in_progress = false;
         self.login_form.submitting = false;
+        let account_login_failed = self.dsh_switch_after_connect;
         if self.dsh_client.is_some() && self.dsh_account.is_some() {
             self.dsh_status = DshConnStatus::Connected;
         } else {
             self.dsh_status = DshConnStatus::Error(error.clone());
+        }
+        if account_login_failed {
+            self.dsh_switch_after_connect = false;
+            self.deepseek_account_check = DeepSeekAccountCheckState::Failed(error.clone());
+            self.account_auth_url.clear();
+            self.account_auth_status = "DeepSeek 账号授权完成，但连接 DSH / 检测失败".to_string();
+            self.account_auth_error = Some(format!("DeepSeek 账号授权完成，但连接 DSH / 检测失败：{error}"));
+            self.overlay = Some(OverlayKind::AccountAuth);
+            self.toast(ToastLevel::Error, format!("DeepSeek 账号登录检测失败：{error}"));
+            return;
         }
         if self.overlay == Some(OverlayKind::Login) {
             self.login_form.error = Some(error);
@@ -2997,6 +3109,8 @@ impl App {
         self.dsh_account = None;
         self.dsh_client = None;
         self.dsh_status = DshConnStatus::Disconnected;
+        self.dsh_switch_after_connect = false;
+        self.deepseek_account_check = DeepSeekAccountCheckState::Unknown;
         self.dsh_sessions.clear();
         self.dsh_catalog = None;
         self.dsh_active_session = None;

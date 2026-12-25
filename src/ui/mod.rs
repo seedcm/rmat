@@ -1007,13 +1007,29 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
         out.push(compose_inside(line1, Line::from(Span::styled("│", Style::default().fg(border))), w));
         let line2 = match (&app.dsh_account, &app.dsh_status) {
             (Some(acct), DshConnStatus::Connected) => {
-                let who =
-                    if acct.username.is_empty() { String::new() } else { format!("{}@", acct.username) };
-                let text = display_fit(
-                    &format!("{who}{}", crate::config::display_authority(&acct.url)),
-                    w.saturating_sub(4),
-                );
-                vec![Span::raw("│ "), Span::styled(text, Style::default().fg(p.text))]
+                let (text, color) = match &app.deepseek_account_check {
+                    crate::app::DeepSeekAccountCheckState::LoggedIn { .. } => {
+                        let who = app
+                            .deepseek_account_check
+                            .identity()
+                            .unwrap_or_else(|| "DeepSeek 账号".to_string());
+                        (format!("已登录 · {who}"), p.green)
+                    }
+                    crate::app::DeepSeekAccountCheckState::Checking => {
+                        ("正在检测账号登录…".to_string(), p.accent)
+                    }
+                    crate::app::DeepSeekAccountCheckState::Failed(_) => ("账号检测未通过".to_string(), p.red),
+                    crate::app::DeepSeekAccountCheckState::Unknown => {
+                        let who = if acct.username.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}@", acct.username)
+                        };
+                        (format!("{who}{}", crate::config::display_authority(&acct.url)), p.text)
+                    }
+                };
+                let text = display_fit(&text, w.saturating_sub(4));
+                vec![Span::raw("│ "), Span::styled(text, Style::default().fg(color))]
             }
             (Some(acct), _) => {
                 let text = display_fit(&crate::config::display_authority(&acct.url), w.saturating_sub(4));

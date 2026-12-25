@@ -9,7 +9,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::span_width;
 use crate::app::{
-    App, BackendAction, COMMANDS, ConfirmMode, DshConnStatus, HistoryDeleteTarget, LoginField, PickerEntry,
+    App, BackendAction, COMMANDS, ConfirmMode, DeepSeekAccountCheckState, DshConnStatus, HistoryDeleteTarget,
+    LoginField, PickerEntry,
 };
 use crate::config::{
     BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
@@ -339,7 +340,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "在线 DSH 与自定义模型提供方", p);
     for text in [
         "• 在线 DSH 登录：按 Ctrl+L（或 rmat login --local）可自动启动本机 dsh web 并复用 dst/dsh 的 ~/.dsh 登录凭据，无需手动填写地址/Token（需已安装并登录 dsh，可用 dst doctor 检查）；也可手动填写自建 dsh web 启动地址（如 http://127.0.0.1:39123 或自建域名）与启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）。RMAT 以 /connect 换取 dsh-auth-* Cookie 后调用 /api/session/*。platform.deepseek.com / api.deepseek.com 是 DeepSeek 平台/API 而非 DSH，会被拒绝；DeepSeek 官方 API 请用 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。",
-        "• F2 快速连接 DeepSeek：① 按 F2 后按 A（或选择「＋ DeepSeek API Key 快速连接」）输入 API Key，自动验证 https://api.deepseek.com/v1、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换连接（无效 Key 不保存；可用 RMAT_DEEPSEEK_BASE_URL 指向代理）；② 按 F2 后按 W（或选择「＋ DeepSeek 账号网页登录」）自动启动本机 dsh web，并始终打开浏览器 DeepSeek 平台登录/授权页（用户名/密码/验证码）；登录成功回调后自动刷新模型并切换到在线 DSH/DeepSeek 账号模型。若 DSH 已登录且想直接连接，请用 Ctrl+L 或 F2 → 在线 DSH。",
+        "• F2 快速连接 DeepSeek：① 按 F2 后按 A（或选择「＋ DeepSeek API Key 快速连接」）输入 API Key，自动验证 https://api.deepseek.com/v1、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换连接（无效 Key 不保存；可用 RMAT_DEEPSEEK_BASE_URL 指向代理）；② 按 F2 后按 W（或选择「＋ DeepSeek 账号网页登录」）自动启动本机 dsh web，并始终打开浏览器 DeepSeek 平台登录/授权页（用户名/密码/验证码）；授权回调后不会直接宣称已登录，而是自动连接 DSH 并检测：账号凭据状态为已保存、账号资料可访问（account/getProfile ready）、刷新后的模型目录存在可路由的 DeepSeek 账号提供方（deepseek-account）且有可用模型且无该提供方失败记录。只有检测通过后才显示「已登录」并切换到在线 DSH / DeepSeek 账号模型；检测中弹层保持显示进度，失败时保留授权弹层显示原因且不显示已登录（可按 R 重试）。已登录状态会显示在侧栏 DSH 卡片（已登录 · 身份）、F2 快捷项（DeepSeek 账号（已登录）及详情）、DSH 面板账号登录行与 F2 在线 DSH 详情中。若 DSH 已登录且想直接连接，请用 Ctrl+L 或 F2 → 在线 DSH。",
         "• 其他自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
         "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
@@ -907,7 +908,7 @@ pub(super) fn draw_account_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
         y += 1;
     }
     y = y.saturating_add(1);
-    let intro = "浏览器会打开 DeepSeek 平台登录页（可用用户名/密码、短信/邮箱验证码）；登录成功后浏览器回调本机 DSH，RMAT 自动刷新模型并切换连接，无需再输入 API Key。";
+    let intro = "浏览器会打开 DeepSeek 平台登录页（可用用户名/密码、短信/邮箱验证码）；授权成功后 RMAT 会连接本机 DSH，并检测 DeepSeek 账号能否正常访问及是否有可运行模型；检测通过才显示已登录并切换到该账号模型，无需再输入 API Key。";
     for line in wrap_line(intro, width) {
         if y >= end_y {
             break;
@@ -952,17 +953,30 @@ pub(super) fn draw_account_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
             y += 1;
         }
         if y < end_y {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "需要本机已安装 dsh（可用 rmat login --local 检查）；也可取消后用 F2 → A 输入 API Key 连接。",
-                    Style::default().fg(p.muted).bg(p.panel),
-                )),
-                Rect::new(inner.x, y, inner.width, 1),
-            );
+            let hint = if err.contains("dsh") || err.contains("本机 DSH") || err.contains("未找到") {
+                "需要本机已安装 dsh（可用 rmat login --local 检查）；也可取消后用 F2 → A 输入 API Key 连接。"
+            } else {
+                "请确认 DeepSeek 账号授权有效、网络可访问且存在可用的 DeepSeek 账号模型；按 R 可重新登录，或取消后用 F2 → A 输入 API Key 连接。"
+            };
+            for line in wrap_line(hint, width).into_iter().take(2) {
+                if y < end_y {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))),
+                        Rect::new(inner.x, y, inner.width, 1),
+                    );
+                }
+                y += 1;
+            }
         }
     }
-    let footer = if !has_url && app.account_auth_error.is_none() {
+    let checking = app.dsh_switch_after_connect
+        || matches!(app.deepseek_account_check, DeepSeekAccountCheckState::Checking);
+    let footer = if checking && app.account_auth_error.is_none() {
+        "正在连接 DSH 并检测 DeepSeek 账号访问与模型运行能力…（Esc 关闭）"
+    } else if !has_url && app.account_auth_error.is_none() {
         "正在准备登录链接…（Esc 取消）"
+    } else if !has_url && app.account_auth_error.is_some() {
+        "R 重新网页登录 · Esc 关闭"
     } else {
         "O 再次打开浏览器 · R 重新生成登录链接 · Esc 取消"
     };
@@ -1964,7 +1978,12 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     let status_span = match &app.dsh_status {
         DshConnStatus::Connected => {
-            Span::styled("● 已连接", Style::default().fg(p.green).bg(p.panel).add_modifier(Modifier::BOLD))
+            let label = match &app.deepseek_account_check {
+                DeepSeekAccountCheckState::LoggedIn { .. } => "● 已连接 · 已登录",
+                DeepSeekAccountCheckState::Checking => "● 已连接 · 检测账号中…",
+                _ => "● 已连接",
+            };
+            Span::styled(label, Style::default().fg(p.green).bg(p.panel).add_modifier(Modifier::BOLD))
         }
         DshConnStatus::Connecting => Span::styled(
             format!("{} 连接中…", spinner_frame(app.tick)),
@@ -2021,6 +2040,22 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
     lines.push(kv("地址", url, p));
     lines.push(kv("用户名", username, p));
     lines.push(kv("API 令牌", token_masked, p));
+    let account_login = match &app.deepseek_account_check {
+        DeepSeekAccountCheckState::LoggedIn { model, .. } => {
+            let who = app.deepseek_account_check.identity().unwrap_or_else(|| "DeepSeek 账号".to_string());
+            format!("已登录 · {who} · 模型 {model}（访问与运行检测通过）")
+        }
+        DeepSeekAccountCheckState::Checking => "检测中…（正在验证账号访问与模型运行能力）".to_string(),
+        DeepSeekAccountCheckState::Failed(err) => format!("未登录（检测未通过：{err}）"),
+        DeepSeekAccountCheckState::Unknown => {
+            if app.dsh_account_info.signed_in {
+                "未登录（尚未完成访问检测；按 R 重试或 F2 → W 重新登录）".to_string()
+            } else {
+                "未登录（F2 → W 网页登录 DeepSeek 账号）".to_string()
+            }
+        }
+    };
+    lines.push(kv("账号登录", account_login, p));
     let model =
         app.dsh_selected_model.as_ref().map(|m| m.display()).unwrap_or_else(|| "—（尚未选择）".to_string());
     let catalog_info = match &app.dsh_catalog {

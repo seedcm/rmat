@@ -131,6 +131,46 @@ pub struct DshModelCatalog {
     pub failures: Vec<String>,
 }
 
+/// 查找 DeepSeek 账号提供方分组（优先 deepseek-account；兼容旧命名）。
+pub fn find_deepseek_account_group(catalog: &DshModelCatalog) -> Option<&DshModelGroup> {
+    catalog.groups.iter().find(|g| {
+        let id = g.id.to_ascii_lowercase();
+        let name = g.name.to_ascii_lowercase();
+        id.contains("deepseek-account")
+            || name.contains("deepseek account")
+            || g.name.contains("DeepSeek 账号")
+    })
+}
+
+/// 校验 DeepSeek 账号是否具备可访问/可运行的模型路由，并选择账号模型。
+pub fn select_deepseek_account_model(
+    catalog: &DshModelCatalog,
+) -> Result<(DshModelSelection, String), String> {
+    let Some(group) = find_deepseek_account_group(catalog) else {
+        return Err("DSH 模型目录中未找到 DeepSeek 账号提供方（deepseek-account）".to_string());
+    };
+    if group.models.is_empty() {
+        return Err(format!("DeepSeek 账号提供方 {} 没有可用模型", group.id));
+    }
+    if !catalog.routable_providers.is_empty() && !catalog.routable_providers.iter().any(|p| p == &group.id) {
+        return Err(format!("DeepSeek 账号提供方 {} 不在可路由列表中", group.id));
+    }
+    let gid = group.id.to_ascii_lowercase();
+    if let Some(failure) = catalog.failures.iter().find(|f| {
+        let lower = f.to_ascii_lowercase();
+        lower.contains(&gid) || lower.contains("deepseek-account") || lower.contains("deepseek account")
+    }) {
+        return Err(format!("DeepSeek 账号提供方不可用：{failure}"));
+    }
+    let model = &group.models[0];
+    let selection = DshModelSelection {
+        provider: group.id.clone(),
+        model: model.id.clone(),
+        reasoning_effort: model.default_effort.clone(),
+    };
+    Ok((selection, format!("{} / {}", group.name, model.name)))
+}
+
 impl DshModelCatalog {
     pub fn model_count(&self) -> usize {
         self.groups.iter().map(|g| g.models.len()).sum()
@@ -1431,5 +1471,38 @@ mod tests {
             "options": [{"value": "custom-x", "name": "X"}], "defaultPreset": "custom-x"
         }));
         assert_eq!(custom.option_values(), vec!["custom-x"]);
+    }
+    #[test]
+    fn selects_deepseek_account_model_only_when_routable_and_healthy() {
+        let catalog = DshModelCatalog {
+            default: DshModelSelection::default(),
+            routable_providers: vec!["deepseek-account".into()],
+            groups: vec![DshModelGroup {
+                id: "deepseek-account".into(),
+                name: "DeepSeek 账号".into(),
+                models: vec![DshModel {
+                    id: "deepseek-chat".into(),
+                    name: "DeepSeek Chat".into(),
+                    description: None,
+                    efforts: Vec::new(),
+                    default_effort: Some("high".into()),
+                }],
+            }],
+            failures: Vec::new(),
+        };
+        let (selection, label) = select_deepseek_account_model(&catalog).unwrap();
+        assert_eq!(selection.provider, "deepseek-account");
+        assert_eq!(selection.model, "deepseek-chat");
+        assert_eq!(selection.reasoning_effort.as_deref(), Some("high"));
+        assert!(label.contains("DeepSeek 账号"));
+        let mut unroutable = catalog.clone();
+        unroutable.routable_providers = vec!["other-provider".into()];
+        assert!(select_deepseek_account_model(&unroutable).unwrap_err().contains("可路由"));
+        let mut failed = catalog.clone();
+        failed.failures = vec!["deepseek-account: credential expired".into()];
+        assert!(select_deepseek_account_model(&failed).unwrap_err().contains("不可用"));
+        let mut missing = catalog.clone();
+        missing.groups.clear();
+        assert!(select_deepseek_account_model(&missing).unwrap_err().contains("未找到 DeepSeek 账号"));
     }
 }

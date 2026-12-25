@@ -179,7 +179,12 @@ impl App {
     }
 
     pub(crate) fn close_account_auth(&mut self) {
+        let pending_verify = self.dsh_switch_after_connect && self.account_auth_task.is_none();
         self.abort_account_auth();
+        if pending_verify {
+            // 用户在检测阶段关闭弹层：连接/检测继续，但成功后不再强制切换或重开弹层。
+            self.dsh_switch_after_connect = false;
+        }
         self.account_auth_url.clear();
         self.account_auth_status.clear();
         self.account_auth_error = None;
@@ -196,6 +201,8 @@ impl App {
         self.account_auth_url.clear();
         self.account_auth_status = "正在启动本机 DSH 并生成 DeepSeek 登录链接…".to_string();
         self.account_auth_error = None;
+        self.deepseek_account_check = DeepSeekAccountCheckState::Unknown;
+        self.dsh_switch_after_connect = false;
         let paths = self.paths.clone();
         let previous = self.dsh_account.clone().filter(|a| a.local_managed && a.is_configured());
         let tx = self.tx.clone();
@@ -312,7 +319,7 @@ impl App {
         }
         self.account_auth_url = authorize_url.clone();
         self.account_auth_status =
-            "请在浏览器中登录 DeepSeek 账号（支持用户名/密码、验证码）；登录成功后自动返回并连接…"
+            "请在浏览器中登录 DeepSeek 账号（支持用户名/密码、验证码）；授权成功后自动检测账号访问与模型运行能力…"
                 .to_string();
         self.account_auth_error = None;
         open_url(&authorize_url);
@@ -325,12 +332,14 @@ impl App {
         self.account_auth_task = None;
         match result {
             Ok(account) => {
-                self.overlay = None;
+                // 保留认证弹层显示检测进度；只有访问与模型可用性检测通过后才视为已登录并切换。
                 self.account_auth_url.clear();
-                self.account_auth_status.clear();
+                self.account_auth_status =
+                    "DeepSeek 账号授权完成，正在连接本机 DSH 并检测账号访问与模型运行能力…".to_string();
                 self.account_auth_error = None;
+                self.deepseek_account_check = DeepSeekAccountCheckState::Checking;
                 self.dsh_switch_after_connect = true;
-                self.toast(ToastLevel::Info, "DeepSeek 账号登录成功，正在刷新模型并连接…");
+                self.toast(ToastLevel::Info, "DeepSeek 账号授权完成，正在检测访问与运行能力…");
                 self.spawn_dsh_connect(account, false);
             }
             Err(error) => {
@@ -338,6 +347,113 @@ impl App {
                 self.account_auth_error = Some(error);
             }
         }
+    }
+
+    pub(crate) fn spawn_deepseek_account_check(&mut self, switch_after: bool) {
+        let Some(client) = self.dsh_client.clone() else {
+            self.deepseek_account_check = DeepSeekAccountCheckState::Unknown;
+            return;
+        };
+        let seq = self.dsh_connect_seq;
+        let tx = self.tx.clone();
+        self.deepseek_account_check = DeepSeekAccountCheckState::Checking;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.deepseek_account_check = DeepSeekAccountCheckState::Unknown;
+            return;
+        };
+        handle.spawn(async move {
+            let result = check_deepseek_account_access(client).await;
+            let _ = tx.send(AppEvent::DeepSeekAccountChecked { seq, switch_after, result });
+        });
+    }
+
+    pub(crate) fn handle_deepseek_account_checked(
+        &mut self,
+        seq: u64,
+        switch_after: bool,
+        result: DeepSeekAccountCheckResult,
+    ) {
+        if seq != self.dsh_connect_seq {
+            return;
+        }
+        match result {
+            DeepSeekAccountCheckResult::Verified(access) => {
+                let access = *access;
+                let mut info = access.account_info.clone();
+                if info.profile_name.is_none() {
+                    info.profile_name = access.profile_name.clone();
+                }
+                if info.contact.is_none() {
+                    info.contact = access.contact.clone();
+                }
+                info.signed_in = true;
+                self.dsh_account_info = info;
+                self.dsh_catalog = Some(access.catalog.clone());
+                self.deepseek_account_check = DeepSeekAccountCheckState::LoggedIn {
+                    profile: access.profile_name.clone(),
+                    contact: access.contact.clone(),
+                    model: access.model_label.clone(),
+                };
+                let identity =
+                    self.deepseek_account_check.identity().unwrap_or_else(|| "DeepSeek 账号".to_string());
+                if switch_after {
+                    self.dsh_switch_after_connect = false;
+                    self.backend = BackendKind::Dsh;
+                    self.scroll = 0;
+                    self.think_scroll = 0;
+                    self.dsh_selected_model = Some(access.model.clone());
+                    self.overlay = None;
+                    self.account_auth_url.clear();
+                    self.account_auth_status.clear();
+                    self.account_auth_error = None;
+                    self.toast(
+                        ToastLevel::Success,
+                        format!(
+                            "DeepSeek 账号已登录：{identity} · 模型 {}（访问与运行检测通过）",
+                            access.model_label
+                        ),
+                    );
+                    self.refresh_history_entries_following_current();
+                    self.save_workspace_state();
+                } else if self.dsh_selected_model.is_none() {
+                    self.dsh_selected_model = Some(access.model.clone());
+                }
+                if self.overlay == Some(OverlayKind::Backends) {
+                    self.rebuild_backend_entries();
+                }
+            }
+            DeepSeekAccountCheckResult::NotSignedIn => {
+                self.deepseek_account_check = DeepSeekAccountCheckState::Unknown;
+                if switch_after {
+                    self.fail_deepseek_account_login("授权已完成，但未检测到有效的 DeepSeek 账号登录状态");
+                }
+                if self.overlay == Some(OverlayKind::Backends) {
+                    self.rebuild_backend_entries();
+                }
+            }
+            DeepSeekAccountCheckResult::Failed(reason) => {
+                self.deepseek_account_check = DeepSeekAccountCheckState::Failed(reason.clone());
+                if switch_after {
+                    self.fail_deepseek_account_login(&format!(
+                        "账号授权已完成，但访问/运行检测未通过：{reason}"
+                    ));
+                } else {
+                    self.toast(ToastLevel::Warn, format!("DeepSeek 账号访问检测未通过：{reason}"));
+                }
+                if self.overlay == Some(OverlayKind::Backends) {
+                    self.rebuild_backend_entries();
+                }
+            }
+        }
+    }
+
+    fn fail_deepseek_account_login(&mut self, message: &str) {
+        self.dsh_switch_after_connect = false;
+        self.account_auth_url.clear();
+        self.account_auth_status = "DeepSeek 账号访问/运行检测未通过".to_string();
+        self.account_auth_error = Some(message.to_string());
+        self.overlay = Some(OverlayKind::AccountAuth);
+        self.toast(ToastLevel::Error, format!("DeepSeek 账号登录检测未通过：{message}"));
     }
 
     pub(crate) fn handle_account_auth_key(&mut self, key: KeyEvent) {
@@ -353,6 +469,71 @@ impl App {
             KeyCode::Char('r') | KeyCode::Char('R') => self.start_account_web_login(),
             _ => {}
         }
+    }
+}
+
+async fn check_deepseek_account_access(client: Arc<DshClient>) -> DeepSeekAccountCheckResult {
+    let state = match client.account_state().await {
+        Ok(state) => state,
+        Err(e) => {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("404") || lower.contains("405") || lower.contains("not found") {
+                return DeepSeekAccountCheckResult::NotSignedIn;
+            }
+            return DeepSeekAccountCheckResult::Failed(format!("检测 DeepSeek 账号状态失败：{msg}"));
+        }
+    };
+    if state.get("status").and_then(Value::as_str) != Some("credential-stored") {
+        return DeepSeekAccountCheckResult::NotSignedIn;
+    }
+    let (profile_name, contact) = match client.account_profile().await {
+        Ok(Some(profile)) => {
+            if profile.get("status").and_then(Value::as_str) != Some("ready") {
+                let status = profile.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                return DeepSeekAccountCheckResult::Failed(format!(
+                    "DeepSeek 账号凭据已保存，但账号资料不可用（status={status}）"
+                ));
+            }
+            let value = profile.get("value");
+            (
+                value.and_then(|v| v.get("name")).and_then(Value::as_str).map(ToString::to_string),
+                value.and_then(|v| v.get("contact")).and_then(Value::as_str).map(ToString::to_string),
+            )
+        }
+        Ok(None) => {
+            return DeepSeekAccountCheckResult::Failed(
+                "DeepSeek 账号凭据不可用或已过期（无法读取账号资料）".to_string(),
+            );
+        }
+        Err(e) => {
+            return DeepSeekAccountCheckResult::Failed(format!("访问 DeepSeek 账号资料失败：{e}"));
+        }
+    };
+    let mut info = client.account_info().await;
+    info.signed_in = true;
+    if info.profile_name.is_none() {
+        info.profile_name = profile_name.clone();
+    }
+    if info.contact.is_none() {
+        info.contact = contact.clone();
+    }
+    let catalog = match client.model_catalog().await {
+        Ok(catalog) => catalog,
+        Err(e) => {
+            return DeepSeekAccountCheckResult::Failed(format!("读取 DSH 模型目录失败：{e}"));
+        }
+    };
+    match crate::dsh::select_deepseek_account_model(&catalog) {
+        Ok((model, model_label)) => DeepSeekAccountCheckResult::Verified(Box::new(DeepSeekAccountAccess {
+            profile_name,
+            contact,
+            account_info: info,
+            catalog,
+            model,
+            model_label,
+        })),
+        Err(err) => DeepSeekAccountCheckResult::Failed(err),
     }
 }
 
@@ -431,5 +612,111 @@ mod tests {
         assert_eq!(app.menu_selected, 0);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn deepseek_account_check_gates_logged_in_state_and_switching() {
+        let helper = || {
+            let root = std::env::temp_dir().join(format!("rmat-account-check-{}", uuid::Uuid::new_v4()));
+            let paths = Paths::for_test(&root);
+            paths.ensure().unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            (App::new(paths, Config::default(), tx), root)
+        };
+        let catalog = DshModelCatalog {
+            default: DshModelSelection {
+                provider: "deepseek-account".into(),
+                model: "deepseek-chat".into(),
+                reasoning_effort: Some("high".into()),
+            },
+            routable_providers: vec!["deepseek-account".into()],
+            groups: vec![DshModelGroup {
+                id: "deepseek-account".into(),
+                name: "DeepSeek 账号".into(),
+                models: vec![DshModel {
+                    id: "deepseek-chat".into(),
+                    name: "DeepSeek Chat".into(),
+                    description: None,
+                    efforts: Vec::new(),
+                    default_effort: Some("high".into()),
+                }],
+            }],
+            failures: Vec::new(),
+        };
+        let selection = DshModelSelection {
+            provider: "deepseek-account".into(),
+            model: "deepseek-chat".into(),
+            reasoning_effort: Some("high".into()),
+        };
+        let access = DeepSeekAccountAccess {
+            profile_name: Some("测试用户".into()),
+            contact: Some("tester@example.com".into()),
+            account_info: DshAccountInfo {
+                signed_in: true,
+                profile_name: Some("测试用户".into()),
+                contact: Some("tester@example.com".into()),
+                ..Default::default()
+            },
+            catalog: catalog.clone(),
+            model: selection.clone(),
+            model_label: "DeepSeek 账号 / DeepSeek Chat".into(),
+        };
+
+        // 只有验证通过才显示已登录、切换到 DSH 并选择账号模型
+        let (mut app, root) = helper();
+        assert!(!app.deepseek_account_check.is_logged_in());
+        let seq = app.dsh_connect_seq;
+        app.handle_event(AppEvent::DeepSeekAccountChecked {
+            seq,
+            switch_after: true,
+            result: DeepSeekAccountCheckResult::Verified(Box::new(access)),
+        });
+        assert!(app.deepseek_account_check.is_logged_in());
+        assert!(app.deepseek_account_check.identity().unwrap().contains("测试用户"));
+        assert_eq!(app.backend, BackendKind::Dsh);
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.dsh_selected_model.as_ref().unwrap().provider, "deepseek-account");
+        assert!(app.dsh_account_info.signed_in);
+        app.rebuild_backend_entries();
+        let quick = app.backend_entries.iter().find(|e| e.action == BackendAction::DeepSeekAccount).unwrap();
+        assert!(quick.title.contains("已登录"), "{}", quick.title);
+        assert!(quick.detail.contains("已登录"), "{}", quick.detail);
+        assert!(quick.detail.contains("访问与运行检测通过"), "{}", quick.detail);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 验证失败：不显示已登录、不切换，保持/重新打开发授权面板并显示原因
+        let (mut app2, root2) = helper();
+        app2.dsh_switch_after_connect = true;
+        let seq = app2.dsh_connect_seq;
+        app2.handle_event(AppEvent::DeepSeekAccountChecked {
+            seq,
+            switch_after: true,
+            result: DeepSeekAccountCheckResult::Failed("账号凭据已过期".into()),
+        });
+        assert!(!app2.deepseek_account_check.is_logged_in());
+        assert!(matches!(app2.deepseek_account_check, DeepSeekAccountCheckState::Failed(_)));
+        assert_ne!(app2.backend, BackendKind::Dsh);
+        assert_eq!(app2.overlay, Some(OverlayKind::AccountAuth));
+        assert!(app2.account_auth_error.as_deref().unwrap().contains("账号凭据已过期"));
+        app2.rebuild_backend_entries();
+        let quick = app2.backend_entries.iter().find(|e| e.action == BackendAction::DeepSeekAccount).unwrap();
+        assert!(!quick.title.contains("已登录"), "{}", quick.title);
+        assert!(!quick.detail.contains("已登录"), "{}", quick.detail);
+        assert!(quick.detail.contains("未登录"), "{}", quick.detail);
+        app2.shutdown();
+        let _ = std::fs::remove_dir_all(&root2);
+
+        // 未检测到登录状态（非授权切换流程）：不显示已登录
+        let (mut app3, root3) = helper();
+        let seq = app3.dsh_connect_seq;
+        app3.handle_event(AppEvent::DeepSeekAccountChecked {
+            seq,
+            switch_after: false,
+            result: DeepSeekAccountCheckResult::NotSignedIn,
+        });
+        assert!(!app3.deepseek_account_check.is_logged_in());
+        assert!(matches!(app3.deepseek_account_check, DeepSeekAccountCheckState::Unknown));
+        app3.shutdown();
+        let _ = std::fs::remove_dir_all(&root3);
     }
 }

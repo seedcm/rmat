@@ -10,7 +10,7 @@
  ██ █ █   █ █   █  █       │╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
                            │ ╭ 执行过程与结果 ──────────────────────────────────────────────────────╮╭ 思考过程 ────────────────────────────────────╮
                            │ │ 你   22:22                                                           ││ ⋯ 思考   demo-strata-model  22:22  ⠧ 思考中… │
-  RUST-MY-AI-TUI v0.26.0   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
+  RUST-MY-AI-TUI v0.27.0   │ │▌ 用三点介绍 RMAT 的能力，并给一个启动 Strata 的代码示例                │││ 用户想要一个简短介绍和启动示例。先给出三点能│
                            │ │                                                                      │││ 力，再附上一段可执行的命令。                │
  系统监控 · 实时           │ │ ✦ RMAT   demo-strata-model  ⠧ 生成中…                                  ││                                              │
  CPU  ░░░░░░░░ 2% 22核     │ │  本地优先的 AI 工作台                                                ││                                              │
@@ -49,7 +49,7 @@
   F9  权限   F10  队列     │  ℹ 已加入排队：第 2 项（共 2 项）                                                          ● Strata · demo-strata-model
 ```
 
-> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.26.0 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
+> 截图来自 `src/bin/rmat-demo.rs` 离线 Mock 的界面示意（v0.27.0 界面示意：保留 3 行 Logo；实际界面支持更多面板与状态）。界面为中文，三套主题：极光（默认）、余烬、单色。
 
 ---
 
@@ -117,7 +117,7 @@
 - **多模型并发与独立工作区（模型状态右侧模型列表）**：顶部模型状态右侧实时显示所有已连接/运行中的模型（本地 Strata、在线 DSH、已启用自定义提供方与已保存工作区），当前模型带 `▶`、运行中带旋转图标；`Ctrl+Tab / Ctrl+Shift+Tab`、`Alt+. / Alt+,`（或 `Alt+]`）随时循环切换活动模型。每个模型端点按 `strata::<model>` / `dsh::<model>` / `provider:<id>::<model>` 隔离：各自拥有独立项目地址、会话 ID、消息内容/思考/工具/耗时记录与 `.rmat/sessions` 文件；切换时当前生成任务自动停放到该模型工作区并在后台继续流式运行，完成后写回其所属模型会话，切回即可看到结果；`/parallel <任务>` 同时向所有已连接模型发起并行任务，结果分别写入各自模型会话与记录（`workspace.json` 的 `model_workspaces` 持久化各模型工作区引用）。
 - **在线模型凭据加密与密钥托管**：在线模型服务器地址、API key、DSH 地址/用户名/密码/token、Strata 地址/API key、MCP URL/请求头等敏感字段均使用 **AES-256-GCM** 字段级认证加密（随机 nonce + AAD + 完整性校验，密文前缀 `rmat-enc:v1:`）；主密钥优先存入系统 Secret Service（gnome-keyring / secret-tool），其次使用 systemd-creds（host+TPM2）封装，最后回退 0600 `master.key`；也支持 `RMAT_MASTER_KEY` 环境变量。旧版明文配置/凭据在加载时自动迁移为密文；配置文件与凭据文件保持 0600 原子写入，Debug 输出脱敏，`rmat doctor` 显示主密钥托管方式。
 - **本机 DSH 一键连接（复用 dst/dsh 登录）**：`rmat login --local` 或 F6 登录弹层 `Ctrl+L` 自动启动 `dsh web --host 127.0.0.1 --port 0`，从启动横幅读取本地地址与临时 Web Token 并加密保存；复用 `~/.dsh` 中 dst/dsh 的 DeepSeek 账号/API Key 登录（RMAT 不复制凭据）；自动复用/重启本机实例，日志 0600，`/logout` 停止本机 dsh web。
-- **F2 快速连接 DeepSeek（API Key / 账号网页登录）**：按 `F2` 后 `A` 输入 DeepSeek API Key（自动验证 `https://api.deepseek.com/v1`、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换；无效 Key 不保存；`RMAT_DEEPSEEK_BASE_URL` 可指向兼容代理）；或 `F2` 后 `W` 自动启动本机 `dsh web` 并始终打开浏览器 DeepSeek 平台登录/授权页（用户名/密码/验证码），登录成功回调后自动刷新并切换到在线 DSH 的 `deepseek-account/*` 模型。若 DSH 已登录想直接连接请用 `Ctrl+L` 或 `F2 → 在线 DSH`。
+- **F2 快速连接 DeepSeek（API Key / 账号网页登录）**：按 `F2` 后 `A` 输入 DeepSeek API Key（自动验证 `https://api.deepseek.com/v1`、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换；无效 Key 不保存；`RMAT_DEEPSEEK_BASE_URL` 可指向兼容代理）；或 `F2` 后 `W` 自动启动本机 `dsh web` 并始终打开浏览器 DeepSeek 平台登录/授权页（用户名/密码/验证码）。**授权后检测**：回调成功后 RMAT 保持授权弹层显示进度，连接 DSH 并检测账号凭据（`account/getState credential-stored`）、账号资料可访问（`account/getProfile status=ready`）以及刷新后的模型目录（`session/modelCatalog`）存在可路由的 `deepseek-account` 提供方、有可用模型且该提供方无 failures；只有全部通过才切换到在线 DSH / DeepSeek 账号模型并显示「已登录」（侧栏 DSH 卡片、F2 快捷项标题/详情、DSH 面板账号登录行与 F2 在线 DSH 详情同步显示）。检测失败/未检测到登录状态时不会显示已登录，授权弹层保留并显示失败原因（`R` 可重试），连接失败同样回到授权弹层提示。若 DSH 已登录想直接连接请用 `Ctrl+L` 或 `F2 → 在线 DSH`（普通连接后也会后台检测，通过后显示已登录）。
 - **应用定位（模型前端 + Agent 工作台）**：RMAT 只作为连接本地与在线模型的前端，不内置模型推理引擎；本地 Strata 运行时/本机 OpenAI 兼容服务与在线 DSH/OpenAI 兼容提供方均由外部服务提供推理能力。RMAT 提供 Agent 模式、本地工具与 MCP 工具调用审批、上下文用量/压缩、附件/语音/上传、真实 PTY 终端、多模型并发、队列、权限、会话/项目/导出等全部前端与 Agent 能力。`rmat-demo` 仅用于开发演示 Mock。
 - **中文输入法与鼠标支持**：禁用 Kitty 键盘增强协议，保留传统 UTF-8 输入通道，foot 等终端切换中文/日文/韩文输入法后可正常提交（非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也按文本插入当前输入框/系统命令行）；bracketed paste 粘贴保留 Unicode。开启鼠标捕获：左键点击执行过程与结果/思考过程/模型调用工具/系统命令行/输入框切换焦点（点击排队区打开 F10）；滚轮在目标窗格上 ±3 行滚动，弹层内滚轮滚动帮助/历史预览/项目/历史对话/输入历史/全部命令列表；终端原生拖选需按住 Shift。
 - **Agent 模式与编程助手**：`/agent [任务|on|off|status]` 切换/提交自主多步任务（输入框标题显示 Agent 与计划步数）；系统提示要求先用 `update_plan` 记录步骤，自主连续调用文件/命令/MCP 工具、执行构建/测试并修复失败，最多 32 轮工具调用并报告实际修改文件与验证结果。编程助手命令 `/code`、`/explain`、`/review`、`/fix`、`/test` 提供创建/讲解/审查/修复/测试工作流。
@@ -159,7 +159,7 @@ cd rmat
 cargo test
 cargo build --release
 make install            # 安装 rmat（及演示工具 rmat-demo）到 ~/.local/bin
-rmat --version            # rmat 0.26.0
+rmat --version            # rmat 0.27.0
 ```
 
 ## 快速开始
@@ -205,7 +205,7 @@ rmat
 - 本机 `dsh web` 会在后台保持运行以复用（日志 `~/.local/share/rmat/dsh-web.log`，0600，包含临时 Token，请勿公开）；下次启动/重连/再次按 Ctrl+L 会优先复用已运行实例，若已退出或失效则自动重启。TUI 中 `/logout` 会停止该本机 dsh web。
 - 依赖：本机 `dsh` 命令与 `dst` / DSH 登录配置（`~/.dsh`）；可用环境变量 `RMAT_DSH_BIN` 指定 dsh 可执行文件。RMAT 不读取或复制 `~/.dsh/.credentials.yaml`，由 dsh web 使用其自身登录。
 - 之后：直接输入消息创建/续写 DSH 会话；`F3` 远端/缓存历史；`F5` 选模型与思考档位；`F6` 连接面板（R 重连、L 手动登录/切换账号、O 退出登录并停止本机 dsh web、S 刷新会话、N 新建会话、U 用量与余额）。
-- **网页账号登录（推荐）**：按 `F2` 打开后端/提供方选择器，再按 **W**（或选择「＋ DeepSeek 账号网页登录」）。RMAT 自动启动本机 dsh web 并生成授权链接、始终打开浏览器 DeepSeek 平台登录/授权页（弹层保持显示授权链接，浏览器未自动打开时可手动复制）；在浏览器用用户名/密码或验证码登录，平台回调本机 DSH 后 RMAT 自动刷新模型并切换到在线 DSH（优先选 `deepseek-account` 路由模型）。若 DSH 中已登录 DeepSeek 账号且想直接连接，请用 `Ctrl+L` 或 `F2 → 在线 DSH`。需要本机已安装 dsh；无本机 dsh 时可用下面的手动方式或 API Key 快速连接。
+- **网页账号登录（推荐）**：按 `F2` 打开后端/提供方选择器，再按 **W**（或选择「＋ DeepSeek 账号网页登录」）。RMAT 自动启动本机 dsh web 并生成授权链接、始终打开浏览器 DeepSeek 平台登录/授权页（弹层保持显示授权链接，浏览器未自动打开时可手动复制）；在浏览器用用户名/密码或验证码登录，平台回调本机 DSH 后 RMAT 自动连接并**检测账号访问与模型可用性**（凭据状态 + 账号资料可访问 + 模型目录含可路由 `deepseek-account` 模型且无失败记录）。检测通过才显示「已登录」并切换到在线 DSH（优先选 `deepseek-account` 路由模型）；检测中弹层显示进度，失败显示原因并保持未登录（可按 `R` 重新网页登录）。若 DSH 中已登录 DeepSeek 账号且想直接连接，请用 `Ctrl+L` 或 `F2 → 在线 DSH`（连接后后台同样检测并显示已登录）。需要本机已安装 dsh；无本机 dsh 时可用下面的手动方式或 API Key 快速连接。
 
 #### 手动连接远程/自建 DSH Web
 
@@ -1119,7 +1119,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-- **149 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器/逻辑行光标/历史保留、配置路径与目录迁移/凭据权限脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析/DSH 地址拒绝 DeepSeek 平台与 API 校验/DSH 握手 dsh-auth Cookie 校验/本机 dsh web 横幅解析与日志脱敏/DeepSeek 账号登录状态解析/F2 DeepSeek 快捷入口与 API Key 表单/余额摘要格式化/命令菜单方向键/终端查询响应（DSR/DA/窗口尺寸）/模型完成提示音开关与配置持久化/空闲跑马灯窗口（display_fit）与空闲复位/F3 会话与项目本地历史删除确认及文件清理/自动压缩阈值触发与 /autocompact /compact 命令/本地联网密码验证与默认关闭校验/web_search/web_fetch 解析抓取与网络命令识别/Alt+U 暂存附件面板列表/删除/清空/F9 按模型隔离权限与持久化/命令菜单铺满与窗口缩放几何/历史按当前模型隔离并随模型/会话切换跟随/输入历史与有效命令按模型+会话分范围及 DSH new 占位迁移/提供方探测与余额、工具分类与权限、系统监控解析、聊天导出（Markdown/JSON/TXT、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/会话重命名/退出确认/项目地址与真实路径/项目会话迁移/导出限制/思考历史定位/提交时间耗时/启动恢复/窗格焦点与选择（Shift+←/→ 取消）/单功能快捷键开关（含 Alt+4 系统命令行开关）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/凭据 AES-256-GCM 加解密与旧明文迁移/底栏 F1–F10 网格对齐/真实 PTY Shell 执行与状态持久/中文输入/语音输入模板与自定命令实时/最终转写/上传面板多类型多文件暂存与类型校验/排队 b 光标绑定移动/旧 .mt 项目目录迁移/本地工具读写编辑越界审批/MCP/Agent/中文 IME/鼠标点击滚轮/附件多模态/上下文用量压缩/多模型并行状态与 token/对话明细文件夹/思考工具详情/自定义快捷键等。
+- **151 个单元测试**：Unicode 折行/截断、标题清理、金额与 token 格式、输入编辑器/逻辑行光标/历史保留、配置路径与目录迁移/凭据权限脱敏、多后端键解析、模型参数裁剪、硬件档位与显存合并、SSE 解析/跨分片 UTF-8/请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影解析/DSH 地址拒绝 DeepSeek 平台与 API 校验/DSH 握手 dsh-auth Cookie 校验/本机 dsh web 横幅解析与日志脱敏/DeepSeek 账号登录状态解析/F2 DeepSeek 快捷入口与 API Key 表单/余额摘要格式化/命令菜单方向键/终端查询响应（DSR/DA/窗口尺寸）/模型完成提示音开关与配置持久化/空闲跑马灯窗口（display_fit）与空闲复位/F3 会话与项目本地历史删除确认及文件清理/自动压缩阈值触发与 /autocompact /compact 命令/本地联网密码验证与默认关闭校验/web_search/web_fetch 解析抓取与网络命令识别/Alt+U 暂存附件面板列表/删除/清空/F9 按模型隔离权限与持久化/命令菜单铺满与窗口缩放几何/历史按当前模型隔离并随模型/会话切换跟随/输入历史与有效命令按模型+会话分范围及 DSH new 占位迁移/DeepSeek 账号授权后检测（凭据/资料/可路由账号模型）与仅检测通过显示已登录/提供方探测与余额、工具分类与权限、系统监控解析、聊天导出（Markdown/JSON/TXT、路径解析、0600 权限）、$events WebSocket 帧解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/会话重命名/退出确认/项目地址与真实路径/项目会话迁移/导出限制/思考历史定位/提交时间耗时/启动恢复/窗格焦点与选择（Shift+←/→ 取消）/单功能快捷键开关（含 Alt+4 系统命令行开关）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/凭据 AES-256-GCM 加解密与旧明文迁移/底栏 F1–F10 网格对齐/真实 PTY Shell 执行与状态持久/中文输入/语音输入模板与自定命令实时/最终转写/上传面板多类型多文件暂存与类型校验/排队 b 光标绑定移动/旧 .mt 项目目录迁移/本地工具读写编辑越界审批/MCP/Agent/中文 IME/鼠标点击滚轮/附件多模态/上下文用量压缩/多模型并行状态与 token/对话明细文件夹/思考工具详情/自定义快捷键等。
 - **8 个集成测试**（`tests/integration.rs`，进程内 HTTP Mock）：
   - 本地 SSE 流式对话（含参数透传）+ `/v1/models`/`/v1/status` 探测 + API key 错误提示；
   - DSH Basic Auth 握手 + 模型目录/会话列表 + 错误令牌/密码；
@@ -1130,7 +1130,7 @@ cargo clippy --all-targets -- -D warnings
   - 转发事件结果 `$events/result` 使用事件流 Cookie 经 `/api/$events/result` 回传（校验 Cookie 与 args 形状）；
   - 假 `strata` CLI 的发现、启停/校验与失败摘要。
 - **静态检查**：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 全绿。
-- **实时联调（开发时已执行）**：使用 `src/bin/rmat-demo.rs` 与 `strata serve --engine mock` 验证本地对话、分栏、参数自动/手动、用量、历史、系统监控、保存/重命名、排队与 `Alt` 快捷键；使用本机 `dsh web`（模型指向 Mock 及可控工具调用 Mock）验证 DSH 登录、对话、权限目录与 `/permission` 预设切换、审批弹窗（确认/拒绝/补充要求）、工具类别自动拒绝、自动批准策略、队列与审批叠加、`$events` 事件流与 `$events/result` 回传、DSH 重命名/导出、token 与账号钱包余额、历史缓存与离线查看；使用自定义 online/local 提供方验证 F2/F5/F8 与 `rmat ask --backend provider:…`；用 tmux 抓屏核对所有弹层与 120×30 小窗口布局；多模型并发切换实测（两个在线提供方同时流式运行、切换后会话/项目/记录独立、后台完成写回、模型状态右侧模型列表运行状态）；凭据加密迁移实测（明文配置启动后自动变为 rmat-enc:v1 密文，旧明文不残留）；Alt+4 开关系统命令行与 F8 底栏网格对齐实测；终端查询响应实测（rtop 正常显示、q/Ctrl+C 退出、echo/ls 正常）；宽屏自适应实测（175→235 列模型列表/头部标题/弹层宽度随窗口放大，F2/F3/F8 弹层全宽显示）；完成提示音实测（mock 模型完成触发自定义声音命令一次；Alt+N 关闭后不触发并写入 notification_sound=false；再次开启后恢复触发）；跑马灯实测（空闲约 1.2s 后头部模型/标题与模型列表文本向左滚动，按 Down 等任意键立即恢复静态截断）；F3 删除实测（F3 选中会话 x 弹出确认面板、Enter 后项目会话文件与对话明细目录删除、列表与当前会话重置；F3→P 项目选择器 x 删除项目后 .rmat 目录删除、项目源码保留、projects.json 清空）；自动/手动压缩实测（mock 本地提供方低阈值下第二轮请求前与完成后自动生成【上下文压缩摘要】+【自动压缩】提示与 toast；/autocompact status/threshold/keep/off 持久化到 [context]；关闭自动后 /compact 2 手动压缩成功）；联网实测（默认关闭时请求工具列表不含 web_fetch/web_search，模型调用 web_fetch 被拒绝且本地网页零访问；/network on 弹窗错误密码显示 sudo 失败并保持关闭，正确密码后开启且请求工具列表包含 web_search/web_fetch，web_fetch 成功抓取本地网页并返回模型；/network off 后工具列表移除；F9 按 n 再次弹出密码确认；密码仅经 stdin 传入 sudo -S -k -v，未保存）；暂存附件面板实测（/attach 暂存 2 个附件后输入框标题显示附件 2 · Alt+U 列表；Alt+U 面板列出名称/类型/MIME/字节数/token/路径；Down+x 删除选中后剩 1 个、c 清空后显示空列表提示且磁盘文件仍保留；Alt+U/Esc 开关正常）；F9 按模型权限实测（MockA 权限面板切换写入禁止后仅写入 [model_permissions."provider:mock::mock-chat"]，全局 [permissions] 保持允许；F2 切换到 MockB 后 F9 标题为当前模型专用并显示该模型默认允许，MockA 的覆盖仍独立保留）；命令菜单宽度实测（200 列窗口输入 / 后菜单向右扩展至主区右边缘附近，130 列窗口自动收缩；/pe 过滤后 /permissions 完整显示且描述不截断）；历史跟随实测（P1/MockA 与 P2/MockB 各有一条历史：默认 P1 打开 F3 仅显示 P1 会话与模型范围标题；Alt+. 切到 P2 后 F3 仅显示 P2 会话；打开 P2 会话后 F3 当前高亮在 P2 会话；Ctrl+N 新建后 F3 高亮新建入口）；输入历史分范围实测（会话一 /context+第一条输入 → Alt+↑ 仅第一条；Ctrl+N 新会话后 Alt+↑ 提示暂无历史输入记录，输入第二条后仅显示第二条；F3 切回旧会话后 Alt+↑ 恢复第一条、Alt+↓ 恢复 /context；input_history_scopes.json 按模型+会话保存多个范围）。
+- **实时联调（开发时已执行）**：使用 `src/bin/rmat-demo.rs` 与 `strata serve --engine mock` 验证本地对话、分栏、参数自动/手动、用量、历史、系统监控、保存/重命名、排队与 `Alt` 快捷键；使用本机 `dsh web`（模型指向 Mock 及可控工具调用 Mock）验证 DSH 登录、对话、权限目录与 `/permission` 预设切换、审批弹窗（确认/拒绝/补充要求）、工具类别自动拒绝、自动批准策略、队列与审批叠加、`$events` 事件流与 `$events/result` 回传、DSH 重命名/导出、token 与账号钱包余额、历史缓存与离线查看；使用自定义 online/local 提供方验证 F2/F5/F8 与 `rmat ask --backend provider:…`；用 tmux 抓屏核对所有弹层与 120×30 小窗口布局；多模型并发切换实测（两个在线提供方同时流式运行、切换后会话/项目/记录独立、后台完成写回、模型状态右侧模型列表运行状态）；凭据加密迁移实测（明文配置启动后自动变为 rmat-enc:v1 密文，旧明文不残留）；Alt+4 开关系统命令行与 F8 底栏网格对齐实测；终端查询响应实测（rtop 正常显示、q/Ctrl+C 退出、echo/ls 正常）；宽屏自适应实测（175→235 列模型列表/头部标题/弹层宽度随窗口放大，F2/F3/F8 弹层全宽显示）；完成提示音实测（mock 模型完成触发自定义声音命令一次；Alt+N 关闭后不触发并写入 notification_sound=false；再次开启后恢复触发）；跑马灯实测（空闲约 1.2s 后头部模型/标题与模型列表文本向左滚动，按 Down 等任意键立即恢复静态截断）；F3 删除实测（F3 选中会话 x 弹出确认面板、Enter 后项目会话文件与对话明细目录删除、列表与当前会话重置；F3→P 项目选择器 x 删除项目后 .rmat 目录删除、项目源码保留、projects.json 清空）；自动/手动压缩实测（mock 本地提供方低阈值下第二轮请求前与完成后自动生成【上下文压缩摘要】+【自动压缩】提示与 toast；/autocompact status/threshold/keep/off 持久化到 [context]；关闭自动后 /compact 2 手动压缩成功）；联网实测（默认关闭时请求工具列表不含 web_fetch/web_search，模型调用 web_fetch 被拒绝且本地网页零访问；/network on 弹窗错误密码显示 sudo 失败并保持关闭，正确密码后开启且请求工具列表包含 web_search/web_fetch，web_fetch 成功抓取本地网页并返回模型；/network off 后工具列表移除；F9 按 n 再次弹出密码确认；密码仅经 stdin 传入 sudo -S -k -v，未保存）；暂存附件面板实测（/attach 暂存 2 个附件后输入框标题显示附件 2 · Alt+U 列表；Alt+U 面板列出名称/类型/MIME/字节数/token/路径；Down+x 删除选中后剩 1 个、c 清空后显示空列表提示且磁盘文件仍保留；Alt+U/Esc 开关正常）；F9 按模型权限实测（MockA 权限面板切换写入禁止后仅写入 [model_permissions."provider:mock::mock-chat"]，全局 [permissions] 保持允许；F2 切换到 MockB 后 F9 标题为当前模型专用并显示该模型默认允许，MockA 的覆盖仍独立保留）；命令菜单宽度实测（200 列窗口输入 / 后菜单向右扩展至主区右边缘附近，130 列窗口自动收缩；/pe 过滤后 /permissions 完整显示且描述不截断）；历史跟随实测（P1/MockA 与 P2/MockB 各有一条历史：默认 P1 打开 F3 仅显示 P1 会话与模型范围标题；Alt+. 切到 P2 后 F3 仅显示 P2 会话；打开 P2 会话后 F3 当前高亮在 P2 会话；Ctrl+N 新建后 F3 高亮新建入口）；输入历史分范围实测（会话一 /context+第一条输入 → Alt+↑ 仅第一条；Ctrl+N 新会话后 Alt+↑ 提示暂无历史输入记录，输入第二条后仅显示第二条；F3 切回旧会话后 Alt+↑ 恢复第一条、Alt+↓ 恢复 /context；input_history_scopes.json 按模型+会话保存多个范围）；DeepSeek 账号授权检测状态测试（模拟 DeepSeekAccountChecked：验证通过时仅在 F2 快捷项显示「已登录」并切换 DSH/账号模型；检测失败不显示已登录且保留授权弹层错误；NotSignedIn 保持未登录；模型目录选择测试覆盖可路由/失败/缺失账号提供方）。
 
 ## 隐私与安全
 
@@ -1144,7 +1144,7 @@ cargo clippy --all-targets -- -D warnings
 - **导出与重命名**：`/save` 导出的聊天文件默认权限 0600，可能包含思考过程、工具调用与代码，请自行妥善保管；`/rename` 只修改当前会话标题。
 - 在线 DSH 仅支持 DeepSeek Harness Web（dsh web）的 /connect + /api/session/* 协议；DeepSeek 开放平台/官方 API（platform.deepseek.com、api.deepseek.com）不是 DSH，会被拒绝；DeepSeek API 必须配置为 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。
 - 本机 DSH 一键连接依赖本机 dsh 与 dst/dsh 的 ~/.dsh 登录配置；RMAT 自动启动的 dsh web 默认保持后台运行（日志含临时 Token，0600；/logout 停止），若使用自定义 web profile/端口或远程反代请改用手动填写地址+Token。
-- F2 快速连接：DeepSeek API Key 方式依赖 `https://api.deepseek.com/v1`（或 `RMAT_DEEPSEEK_BASE_URL`）联网探测；账号网页登录依赖本机 `dsh`（无 dsh 时会提示并可用 API Key 方式），始终打开浏览器授权页（优先 `xdg-open`，可用 `RMAT_BROWSER` 覆盖），浏览器需可访问 `platform.deepseek.com`；无桌面环境时请手动复制弹层显示的授权链接到浏览器；登录回调由本机 DSH Web 处理。DSH 已登录想直接连接请用 `Ctrl+L` 或 `F2 → 在线 DSH`。
+- F2 快速连接：DeepSeek API Key 方式依赖 `https://api.deepseek.com/v1`（或 `RMAT_DEEPSEEK_BASE_URL`）联网探测；账号网页登录依赖本机 `dsh`（无 dsh 时会提示并可用 API Key 方式），始终打开浏览器授权页（优先 `xdg-open`，可用 `RMAT_BROWSER` 覆盖），浏览器需可访问 `platform.deepseek.com`；无桌面环境时请手动复制弹层显示的授权链接到浏览器；登录回调由本机 DSH Web 处理；授权完成后还会通过 account/getState、account/getProfile 与 session/modelCatalog 检测账号访问和可用模型路由，只有通过才显示已登录并切换。DSH 已登录想直接连接请用 `Ctrl+L` 或 `F2 → 在线 DSH`。
 - **权限边界**：RMAT 的权限面板既约束 DSH 主机返回的审批请求（预设/策略/类别/工作区），也约束本地模型工具的审批与类别开关；本地模型联网另需系统密码开启（默认关闭、仅本次会话、每次开启重新验证），开启后 web 工具/HTTP MCP 仍需通过网络类别与审批策略；关闭时的联网命令阻止为命令名/URL 启发式而非内核网络沙箱，不能阻止未识别的联网方式或系统命令行窗口中的用户操作。DSH 主机沙箱是 DSH 执行的最终边界，本地文件工具由 RMAT 限制在当前项目真实目录内，`run_command` 在项目目录通过系统 shell 执行（审批通过后 shell 仍具有当前用户权限）。
 - **前端边界**：RMAT 不内置推理引擎、不提供对外模型服务；推理请求只发送到用户配置的本地/在线模型端点；`rmat-demo` 仅用于本地演示/测试。
 

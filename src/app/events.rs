@@ -15,6 +15,9 @@ impl App {
             AppEvent::DshAccountAuthFinished { seq, result } => {
                 self.handle_account_auth_finished(seq, result);
             }
+            AppEvent::DeepSeekAccountChecked { seq, switch_after, result } => {
+                self.handle_deepseek_account_checked(seq, switch_after, result);
+            }
             AppEvent::StrataInit { discovery, status } => {
                 self.strata = discovery;
                 self.apply_strata_status(status);
@@ -182,7 +185,7 @@ impl App {
                 self.login_in_progress = false;
                 self.login_form.submitting = false;
                 self.login_form.error = None;
-                self.dsh_client = Some(client);
+                self.dsh_client = Some(client.clone());
                 self.dsh_account = Some(account.clone());
                 self.dsh_status = DshConnStatus::Connected;
                 self.dsh_sessions = sessions;
@@ -199,22 +202,15 @@ impl App {
                     _ => catalog.first_valid_selection(),
                 };
                 self.dsh_selected_model = chosen;
-                if self.dsh_switch_after_connect {
-                    self.dsh_switch_after_connect = false;
-                    self.backend = BackendKind::Dsh;
-                    self.scroll = 0;
-                    self.think_scroll = 0;
-                    if let Some(group) =
-                        catalog.groups.iter().find(|g| g.id.to_ascii_lowercase().contains("deepseek-account"))
-                        && let Some(model) = group.models.first()
-                    {
-                        self.dsh_selected_model = Some(DshModelSelection {
-                            provider: group.id.clone(),
-                            model: model.id.clone(),
-                            reasoning_effort: model.default_effort.clone(),
-                        });
-                    }
-                    self.toast(ToastLevel::Success, "DeepSeek 账号已登录并切换到在线 DSH");
+                let account_switch = self.dsh_switch_after_connect;
+                self.deepseek_account_check = DeepSeekAccountCheckState::Checking;
+                if account_switch {
+                    // 网页授权后先检测账号访问与模型可用性；通过后才显示已登录并切换。
+                    self.overlay = Some(OverlayKind::AccountAuth);
+                    self.account_auth_url.clear();
+                    self.account_auth_status =
+                        "DSH 已连接，正在检测 DeepSeek 账号访问与模型运行能力…".to_string();
+                    self.account_auth_error = None;
                 }
                 if was_login {
                     self.overlay = None;
@@ -253,19 +249,22 @@ impl App {
                 // 启动 $events 转发事件流，用于接收审批请求并弹出确认菜单。
                 self.clear_pending_approvals();
                 self.spawn_dsh_event_stream();
-                self.spawn_dsh_account_refresh();
-                let source = if account.local_managed {
-                    format!("本机 DSH · PID {}", account.local_pid.unwrap_or(0))
-                } else {
-                    format!("在线 DSH · {}", display_authority(&account.url))
-                };
-                self.toast(
-                    ToastLevel::Success,
-                    format!(
-                        "已连接{source}（复用 dst/dsh 登录凭据）：{} 个会话，{} 个模型",
-                        verify.session_count, verify.model_count
-                    ),
-                );
+                if !account_switch {
+                    self.spawn_dsh_account_refresh();
+                    let source = if account.local_managed {
+                        format!("本机 DSH · PID {}", account.local_pid.unwrap_or(0))
+                    } else {
+                        format!("在线 DSH · {}", display_authority(&account.url))
+                    };
+                    self.toast(
+                        ToastLevel::Success,
+                        format!(
+                            "已连接{source}（复用 dst/dsh 登录凭据）：{} 个会话，{} 个模型",
+                            verify.session_count, verify.model_count
+                        ),
+                    );
+                }
+                self.spawn_deepseek_account_check(account_switch);
             }
             AppEvent::DshConnectFailed { seq, error } => {
                 if seq != self.dsh_connect_seq {
@@ -516,7 +515,14 @@ impl App {
                     return;
                 }
                 self.dsh_account_loading = false;
+                let signed_in = info.signed_in;
                 self.dsh_account_info = info;
+                if !signed_in && !matches!(self.deepseek_account_check, DeepSeekAccountCheckState::Checking) {
+                    self.deepseek_account_check = DeepSeekAccountCheckState::Unknown;
+                    if self.overlay == Some(OverlayKind::Backends) {
+                        self.rebuild_backend_entries();
+                    }
+                }
                 if self.balance_refresh_requested {
                     self.balance_refresh_requested = false;
                     let (text, ok) = dsh_balance_summary(&self.dsh_account_info, false);
