@@ -187,6 +187,7 @@ impl App {
             "dsh" => Some(OverlayShortcut::Dsh),
             "params" => Some(OverlayShortcut::Params),
             "service_settings" => Some(OverlayShortcut::Services),
+            "model_sessions" => Some(OverlayShortcut::ModelSessions),
             _ => None,
         }
     }
@@ -206,6 +207,7 @@ impl App {
             "dsh" => self.open_dsh_overlay_or_login(),
             "params" => self.open_params_overlay(),
             "service_settings" => self.open_services_overlay(),
+            "model_sessions" => self.open_model_sessions_overlay(),
             _ => {}
         }
     }

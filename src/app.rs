@@ -286,6 +286,7 @@ pub enum OverlayShortcut {
     Console,
     SystemSettings,
     Services,
+    ModelSessions,
 }
 
 /// DeepSeek 账号网页登录授权后的访问/运行能力检测状态。
@@ -552,6 +553,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "history",
         usage: "/history",
         desc: "旧历史面板（同 /sessions；F2 模型设置内也可打开）",
+    },
+    CommandSpec {
+        name: "model_sessions",
+        usage: "/model_sessions",
+        desc: "当前模型全部项目会话列表（F3；↑↓ 选择、Enter 切换）",
     },
     CommandSpec { name: "clear", usage: "/clear", desc: "清空当前会话内容" },
     CommandSpec { name: "reasoning", usage: "/reasoning", desc: "显示/隐藏右侧思考过程窗格" },
@@ -1297,6 +1303,8 @@ pub struct App {
     // 会话项目地址与项目会话选择
     pub dsh_project_path: String,
     pub history_project_filter: Option<String>,
+    /// 历史弹层范围：false=当前模型+当前项目（F2 服务设置历史）；true=当前模型全部项目会话（F3 模型会话）。
+    pub history_all_projects: bool,
     pub project_entries: Vec<ProjectEntry>,
     pub projects_selected: usize,
     pub projects_scroll: usize,
@@ -1680,6 +1688,7 @@ impl App {
             save_state: None,
             dsh_project_path: initial_dsh_project,
             history_project_filter: None,
+            history_all_projects: false,
             project_entries: Vec::new(),
             projects_selected: 0,
             projects_scroll: 0,
@@ -3258,7 +3267,7 @@ impl App {
                 if session.backend != self.backend.key() {
                     self.toast(
                         ToastLevel::Warn,
-                        "该历史会话属于其它后端，请切换到对应模型后从 F2 服务设置 → 模型 → 历史会话打开",
+                        "该历史会话属于其它后端，请切换到对应模型后用 F3 模型会话或 F2 服务设置 → 模型 → 历史会话打开",
                     );
                     return;
                 }
@@ -3827,7 +3836,19 @@ impl App {
 
     // ───────────────────────────── 历史聊天记录 ─────────────────────────────
 
+    /// 当前模型 + 当前项目历史（F2 服务设置 / 模型历史 / 旧 /history）。
     pub(crate) fn open_history_overlay(&mut self) {
+        self.history_all_projects = false;
+        self.open_history_overlay_with_scope();
+    }
+
+    /// F3 模型会话：当前激活模型在全部项目中的所有会话列表，可切换。
+    pub(crate) fn open_model_sessions_overlay(&mut self) {
+        self.history_all_projects = true;
+        self.open_history_overlay_with_scope();
+    }
+
+    fn open_history_overlay_with_scope(&mut self) {
         self.history_project_filter = None;
         if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
             self.spawn_refresh_dsh_sessions();
@@ -3917,7 +3938,11 @@ impl App {
             detail: if self.active_generating() {
                 "当前有回复在生成，完成或取消后可新建".to_string()
             } else {
-                "在当前模型与当前项目开始一段新的对话（历史仅显示当前激活模型和当前项目）".to_string()
+                if self.history_all_projects {
+                    "在当前模型与当前项目开始一段新的对话（列表显示当前模型全部项目的所有会话）".to_string()
+                } else {
+                    "在当前模型与当前项目开始一段新的对话（历史仅显示当前激活模型和当前项目）".to_string()
+                }
             },
             preview: String::new(),
             messages: Vec::new(),
@@ -4101,7 +4126,11 @@ impl App {
             }
         };
         let mut visible: Vec<HistoryEntry> = vec![new_entry_visible];
-        visible.extend(all.into_iter().filter(|e| !e.is_new && project_matches(&e.project_path)));
+        if self.history_all_projects {
+            visible.extend(all.into_iter().filter(|e| !e.is_new));
+        } else {
+            visible.extend(all.into_iter().filter(|e| !e.is_new && project_matches(&e.project_path)));
+        }
         self.history_project_filter = None;
         self.history_entries = visible;
         if self.history_selected >= self.history_entries.len() {
@@ -4623,6 +4652,7 @@ impl App {
         match name {
             "help" => self.open_help(),
             "services" | "service" => self.open_services_overlay(),
+            "model_sessions" => self.open_model_sessions_overlay(),
             "login" => self.open_login(),
             "logout" => self.logout_dsh(),
             "dsh" => self.open_dsh_overlay_or_login(),
@@ -6025,10 +6055,12 @@ mod tests {
         let press = |app: &mut App, code: KeyCode, mods: KeyModifiers| {
             app.handle_key(KeyEvent::new(code, mods));
         };
-        // 新默认 F1..F12：F1 帮助 / F2 服务设置（整合原 F2–F6）/ F3–F11 为空 / F12 系统设置。
+        // 新默认 F1..F12：F1 帮助 / F2 服务设置（整合原 F2–F6）/ F3 模型会话（当前模型全部项目会话）/
+        // F4–F11 为空 / F12 系统设置。
         let panels = [
             (KeyCode::F(1), OverlayKind::Help),
             (KeyCode::F(2), OverlayKind::Services),
+            (KeyCode::F(3), OverlayKind::Sessions),
             (KeyCode::F(12), OverlayKind::SystemSettings),
         ];
         for (code, expected) in panels {
@@ -6041,10 +6073,16 @@ mod tests {
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert_eq!(app.overlay, None, "esc close {expected:?}");
         }
-        for n in 3..=11 {
+        for n in 4..=11 {
             press(&mut app, KeyCode::F(n), KeyModifiers::NONE);
             assert_eq!(app.overlay, None, "F{n} 默认为空");
         }
+        // F3 打开的是当前模型全部项目会话模式（非当前项目过滤模式）
+        press(&mut app, KeyCode::F(3), KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert!(app.history_all_projects, "F3 应显示当前模型全部项目会话");
+        press(&mut app, KeyCode::F(3), KeyModifiers::NONE);
+        assert_eq!(app.overlay, None);
         // 空绑定在弹层打开时也不落给弹层处理
         press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
         assert_eq!(app.overlay, Some(OverlayKind::Help));
@@ -6352,7 +6390,7 @@ mod tests {
         app.adjust_param_row(5, 1, false);
         assert_eq!(app.config.params.reasoning_effort, "off");
 
-        // 新 F1-F12 映射：F2 服务设置（整合原 F2–F6）/ F3-F11 为空 / F12 系统设置
+        // 新 F1-F12 映射：F2 服务设置（整合原 F2–F6）/ F3 模型会话 / F4-F11 为空 / F12 系统设置
         app.overlay = None;
         app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
         assert_eq!(app.overlay, None, "旧 F4 默认空（融入 F2）");
@@ -6364,10 +6402,13 @@ mod tests {
         assert_eq!(app.overlay, Some(OverlayKind::SystemSettings));
         app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
         assert_eq!(app.overlay, Some(OverlayKind::SystemSettings), "默认空的 F7 不应切换面板");
-        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::SystemSettings), "默认空的 F3 不应切换面板");
+        app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::SystemSettings), "默认空的 F4 不应切换面板");
         app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
         assert_eq!(app.overlay, Some(OverlayKind::Services));
+        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert!(app.history_all_projects, "F3 打开当前模型全部项目会话");
         // 旧 DSH 面板 U 已移除（用量统一由 F3 打开；旧 DSH 面板仍可通过命令/自定义快捷键打开）
         app.overlay = Some(OverlayKind::Dsh);
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
@@ -6687,7 +6728,8 @@ mod tests {
         let (mut app, root) = test_app();
         assert_eq!(app.config.ui.shortcuts.f1, "help");
         assert_eq!(app.config.ui.shortcuts.f2, "service_settings");
-        for idx in 2..11 {
+        assert_eq!(app.config.ui.shortcuts.f3, "model_sessions");
+        for idx in 3..11 {
             assert!(app.config.ui.shortcuts.key_action(idx).is_empty(), "F{} 默认为空", idx + 1);
         }
         assert_eq!(app.config.ui.shortcuts.f12, "system_settings");
@@ -6721,11 +6763,11 @@ mod tests {
         app.adjust_system_setting(1);
         assert!(!app.config.mcp_servers[0].enabled);
         assert_eq!(app.mcp_servers[0].status, McpStatus::Disabled);
-        // 快捷键修改与去重：空 F3 -> 下一个动作 help，自动清除旧 F1 绑定
+        // 快捷键修改与去重：空 F4 -> 下一个动作 help，自动清除旧 F1 绑定
         let shortcut_start = app.settings_shortcut_start();
-        app.settings_selected = shortcut_start + 2;
+        app.settings_selected = shortcut_start + 3;
         app.adjust_system_setting(1);
-        assert_eq!(app.config.ui.shortcuts.f3, "help");
+        assert_eq!(app.config.ui.shortcuts.f4, "help");
         assert!(app.config.ui.shortcuts.f1.is_empty(), "重复动作应自动从旧按键清除");
         let mut seen = std::collections::HashSet::new();
         for idx in 0..12 {
@@ -6734,11 +6776,11 @@ mod tests {
                 assert!(seen.insert(action.to_string()), "快捷键动作不得重复：{action}");
             }
         }
-        // 空按键 F7 绑定动作（空 -> help，但 help 已被 F3 占用则自动清除旧 F3）
+        // 空按键 F7 绑定动作（空 -> help，但 help 已被 F4 占用则自动清除旧 F4）
         app.settings_selected = shortcut_start + 6;
         app.adjust_system_setting(1);
         assert_eq!(app.config.ui.shortcuts.f7, "help");
-        assert!(app.config.ui.shortcuts.f3.is_empty());
+        assert!(app.config.ui.shortcuts.f4.is_empty());
         assert!(app.config.ui.shortcuts.f1.is_empty());
         app.persist_config();
         let path = app.paths.config_file();
@@ -6748,7 +6790,8 @@ mod tests {
         assert_eq!(saved.ui.theme, app.theme.config_name());
         assert!(!saved.ui.marquee_enabled);
         assert!(!saved.mcp_servers[0].enabled);
-        assert_eq!(saved.ui.shortcuts.f3, "");
+        assert_eq!(saved.ui.shortcuts.f3, "model_sessions");
+        assert_eq!(saved.ui.shortcuts.f4, "");
         assert!(saved.ui.shortcuts.f1.is_empty());
         assert_eq!(saved.ui.shortcuts.f7, "help");
         // 快捷键修改后即时按新映射生效：F7 -> 帮助，F2 -> 服务设置
@@ -7502,6 +7545,7 @@ mod tests {
     #[test]
     fn f2_shortcut_migration_and_sidebar_label() {
         let mut shortcuts = crate::config::SystemShortcutsConfig {
+            version: 0,
             f1: "help".into(),
             f2: "history".into(),
             f3: "usage".into(),
@@ -7517,12 +7561,24 @@ mod tests {
         };
         shortcuts.normalize();
         assert_eq!(shortcuts.f2, "service_settings");
-        assert!(shortcuts.f3.is_empty());
+        assert_eq!(shortcuts.f3, "model_sessions");
         assert!(shortcuts.f4.is_empty());
         assert!(shortcuts.f5.is_empty());
         assert!(shortcuts.f6.is_empty());
+        assert_eq!(shortcuts.version, crate::config::SHORTCUTS_VERSION);
         assert_eq!(crate::config::shortcut_action_label("service_settings", false), "服务设置");
         assert_eq!(crate::config::shortcut_action_label("service_settings", true), "Services");
+        assert_eq!(crate::config::shortcut_action_label("model_sessions", false), "模型会话");
+        // version=2 后显式清空 F3 不再被迁移覆盖（F12 可自由取消绑定）
+        let mut explicit_empty =
+            crate::config::SystemShortcutsConfig { f3: String::new(), ..Default::default() };
+        explicit_empty.normalize();
+        assert!(explicit_empty.f3.is_empty());
+        // 老配置（无 version）F3 为空 → 迁移为模型会话
+        let mut old_empty =
+            crate::config::SystemShortcutsConfig { version: 0, f3: String::new(), ..Default::default() };
+        old_empty.normalize();
+        assert_eq!(old_empty.f3, "model_sessions");
     }
     #[tokio::test]
     async fn f2_local_service_panel_start_stop_and_disk_rescan() {
@@ -7905,6 +7961,88 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(!app.input_scroll_manual);
         app.input_fullscreen = false;
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn f3_model_sessions_lists_all_projects_for_current_model_and_switches() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let proj_a = root.join("projA");
+        let proj_b = root.join("projB");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let active = app.active_model_id_for_history();
+        app.set_current_project_path(&proj_a.to_string_lossy());
+        let mut a = Session::new("strata", active.clone());
+        a.title = "A 项目会话".into();
+        a.project_path = proj_a.to_string_lossy().to_string();
+        a.messages.push(Message::user("在 A 项目"));
+        a.updated_at = 1_000;
+        app.store.save(&a).unwrap();
+        let mut b = Session::new("strata", active.clone());
+        b.title = "B 项目会话".into();
+        b.project_path = proj_b.to_string_lossy().to_string();
+        b.messages.push(Message::user("在 B 项目"));
+        b.updated_at = 2_000;
+        app.store.save(&b).unwrap();
+        let mut other = Session::new("strata", "other-model");
+        other.title = "其他模型会话".into();
+        other.project_path = proj_a.to_string_lossy().to_string();
+        other.messages.push(Message::user("other"));
+        other.updated_at = 3_000;
+        app.store.save(&other).unwrap();
+        app.refresh_local_sessions();
+        app.set_current_project_path(&proj_a.to_string_lossy());
+        app.rebuild_history_entries();
+        let visible: Vec<&HistoryEntry> = app.history_entries.iter().filter(|e| !e.is_new).collect();
+        assert_eq!(visible.len(), 1, "默认历史（F2 模式）仍只显示当前模型+当前项目");
+        assert_eq!(visible[0].title, "A 项目会话");
+        // F3 → 当前模型全部项目会话
+        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert!(app.history_all_projects);
+        let visible: Vec<&HistoryEntry> = app.history_entries.iter().filter(|e| !e.is_new).collect();
+        let titles: Vec<&str> = visible.iter().map(|e| e.title.as_str()).collect();
+        assert!(titles.contains(&"A 项目会话"), "F3 应包含 A 项目会话: {titles:?}");
+        assert!(titles.contains(&"B 项目会话"), "F3 应包含 B 项目会话: {titles:?}");
+        assert!(!titles.contains(&"其他模型会话"), "F3 只显示当前模型会话: {titles:?}");
+        assert_eq!(visible.len(), 2);
+        // 选择 B 项目会话并 Enter 切换（载入会话并跟随其项目工作区）
+        let b_idx = app
+            .history_entries
+            .iter()
+            .position(|e| !e.is_new && e.title == "B 项目会话")
+            .expect("B session row");
+        app.history_selected = b_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        assert_eq!(app.local_session.title, "B 项目会话");
+        assert_eq!(app.current_project_path(), proj_b.to_string_lossy());
+        assert_eq!(app.local_session.project_path, proj_b.to_string_lossy());
+        assert!(app.local_session.messages.iter().any(|m| m.content == "在 B 项目"));
+        // 再按 F3 打开：当前会话 B 高亮，且全部项目列表仍包含 A
+        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert!(app.history_all_projects);
+        assert!(app.history_entries[app.history_selected].current);
+        assert_eq!(app.history_entries[app.history_selected].title, "B 项目会话");
+        assert!(app.history_entries.iter().any(|e| !e.is_new && e.title == "A 项目会话"));
+        // F3 再次按下关闭（开关式）
+        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert_eq!(app.overlay, None);
+        // F2 模型历史（当前项目）仅显示 B；在 F2 历史弹层按 F3 切换到当前模型全部项目模式
+        app.open_history_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert!(!app.history_all_projects);
+        let visible: Vec<&HistoryEntry> = app.history_entries.iter().filter(|e| !e.is_new).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].title, "B 项目会话");
+        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        assert!(app.history_all_projects);
+        assert!(app.history_entries.iter().any(|e| !e.is_new && e.title == "A 项目会话"));
+        assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 2);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -148,7 +148,8 @@ impl App {
         match target {
             OverlayShortcut::Help => overlay == OverlayKind::Help,
             OverlayShortcut::Backends => overlay == OverlayKind::Backends,
-            OverlayShortcut::Sessions => overlay == OverlayKind::Sessions,
+            OverlayShortcut::Sessions => overlay == OverlayKind::Sessions && !self.history_all_projects,
+            OverlayShortcut::ModelSessions => overlay == OverlayKind::Sessions && self.history_all_projects,
             OverlayShortcut::Strata => overlay == OverlayKind::Strata,
             OverlayShortcut::Models => overlay == OverlayKind::Models,
             OverlayShortcut::Dsh => matches!(overlay, OverlayKind::Dsh | OverlayKind::Login),

@@ -292,7 +292,7 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
 
     help_section(
         &mut lines,
-        "功能键（F1–F12，可在 F12 系统设置中重新绑定；F2 服务设置统一原 F2–F6；默认 F3–F11 为空）",
+        "功能键（F1–F12，可在 F12 系统设置中重新绑定；F2 服务设置统一原 F2–F6；默认 F3 模型会话、F4–F11 为空）",
         p,
     );
     help_pair(&mut lines, &format!("{} 或 ?", app.shortcut_key_label("help")), "打开本帮助（F1 帮助）", p);
@@ -302,10 +302,18 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
         "服务设置（F2，统一整合原 F2 历史 / F3 用量 / F4 模型 / F5 权限 / F6 控制台）：面板列出全部本地/在线服务，Tab 切换本地与在线；已配置且成功运行/可用的服务绿色高亮；Enter 打开服务设置（本地服务配置/启停/重启/检测/查找下载在线模型；在线服务连接设置：服务地址/用户名/密码/API 令牌/API Key/网页登录自动获取权限/一键连接）；服务启动/运行成功后自动列出可用模型，Enter 打开模型设置（参数/推理强度/启停/重启/工作区范围/审批方式/权限读写/工具/网络/命令/历史会话/用量余额）；模型详情实时显示 token 输入输出/缓存读写/参与会话/推理强度/权限/工作区/模型路径等。旧面板仍可通过 /history /usage /model /permissions /console /params 等命令访问（旧面板已不再作为 F12 可绑定动作；F12 可绑定队列/后端/Strata/DSH/参数等动作）",
         p,
     );
+    let ms_key = app.shortcut_key_label("model_sessions");
+    let ms_label = if ms_key == "—" { "/model_sessions".to_string() } else { ms_key };
     help_pair(
         &mut lines,
-        "F3–F11（默认为空）",
-        "未分配功能；原 F3 用量 / F4 模型 / F5 权限 / F6 控制台已全部融入 F2 服务设置；可在 F12 系统设置中将空键绑定为队列/后端/Strata/DSH/参数等动作；同一动作自动去重",
+        &ms_label,
+        "模型会话（F3）：显示当前对应激活模型在全部项目中的所有会话列表（跨项目，不限于当前项目）；↑↓ 选择，PgUp/PgDn 预览滚动，Enter 切换（载入所选会话并同步其项目工作区），N 新建，x/X 删除会话/项目，P 项目选择器，R 刷新；与 F2 服务设置 → 模型 → 历史会话（仅当前项目）区分",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "F4–F11（默认为空）",
+        "未分配功能；原 F3 用量 / F4 模型 / F5 权限 / F6 控制台已全部融入 F2 服务设置；可在 F12 系统设置中将空键绑定为模型会话/队列/后端/Strata/DSH/参数等动作；同一动作自动去重",
         p,
     );
     help_pair(
@@ -1531,10 +1539,17 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     } else {
         project_path.clone()
     };
-    let title = format!(
-        "历史会话记录 · F2 · 当前模型 {model_scope} · 当前项目 {} · 共 {count} 条 · Enter 打开",
-        display_fit(&project_label, 34)
-    );
+    let all_projects = app.history_all_projects;
+    let own_key = app.shortcut_key_label("model_sessions");
+    let own_key_label = if own_key == "—" { "/model_sessions".to_string() } else { own_key };
+    let title = if all_projects {
+        format!("模型会话 · {own_key_label} · 当前模型 {model_scope} · 全部项目 · 共 {count} 条 · Enter 切换")
+    } else {
+        format!(
+            "历史会话 · 当前模型 {model_scope} · 当前项目 {} · 共 {count} 条 · Enter 打开",
+            display_fit(&project_label, 34)
+        )
+    };
     let modal = draw_modal(frame, p, 124, 34, &title, p.accent);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 40 {
@@ -1550,7 +1565,11 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
 
     if app.history_entries.is_empty() {
-        let empty_msg = "当前激活模型在当前项目下暂无历史会话；按 N 新建、P 切换项目或 R 刷新。";
+        let empty_msg = if all_projects {
+            "当前激活模型暂无任何项目的历史会话；按 N 新建、P 选择项目或 R 刷新。"
+        } else {
+            "当前激活模型在当前项目下暂无历史会话；按 N 新建、P 切换项目或 R 刷新。"
+        };
         frame.render_widget(
             Paragraph::new(Span::styled(empty_msg, Style::default().fg(p.muted).bg(p.panel))),
             list_rect,
@@ -1607,11 +1626,21 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
             }
             fill_row_bg(&mut first, list_w, base_bg);
             left_lines.push(Line::from(first));
-            // 第二行：详情
+            // 第二行：详情（F3 全部项目模式追加项目地址，便于区分同名会话）
+            let row_detail = if all_projects && !entry.is_new {
+                let project_label = if entry.project_path.trim().is_empty() {
+                    "（未设置项目）"
+                } else {
+                    entry.project_path.trim()
+                };
+                format!("{} · 项目 {}", entry.detail, project_label)
+            } else {
+                entry.detail.clone()
+            };
             let mut second = vec![
                 Span::styled("   ", Style::default().bg(base_bg)),
                 Span::styled(
-                    display_fit(&entry.detail, list_w.saturating_sub(4)),
+                    display_fit(&row_detail, list_w.saturating_sub(4)),
                     Style::default().fg(p.muted).bg(base_bg),
                 ),
             ];
@@ -1714,9 +1743,9 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
         &[
             ("↑↓", "选择"),
             ("PgUp/PgDn", "预览"),
-            ("Enter", "打开/新建"),
+            ("Enter", if all_projects { "切换/新建" } else { "打开/新建" }),
             ("N", "新建"),
-            ("P", "切换当前项目"),
+            ("P", "选择项目"),
             ("x", "删除会话"),
             ("X", "删除项目"),
             ("R", "刷新"),

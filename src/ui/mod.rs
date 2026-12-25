@@ -881,6 +881,13 @@ fn sidebar_shortcut_label(action: &str, en: bool) -> &'static str {
                 "服务设置"
             }
         }
+        "model_sessions" => {
+            if en {
+                "Sessions"
+            } else {
+                "模型会话"
+            }
+        }
         "history" => {
             if en {
                 "History"
@@ -2875,7 +2882,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         ),
     ]));
     lines.push(Line::from(Span::styled(
-        "   F2 服务设置（本地/在线服务 → 服务配置 → 模型设置/参数/权限/用量）· F3–F11 空 · F12 系统设置 · ? 全部快捷键",
+        "   F2 服务设置（本地/在线服务 → 服务配置 → 模型设置/参数/权限/用量）· F3 模型会话（当前模型全部项目会话，可切换）· F4–F11 空 · F12 系统设置 · ? 全部快捷键",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
@@ -3570,7 +3577,7 @@ mod footer_tests {
         let p = ThemeKind::Aurora.palette();
         let rows = [
             sidebar_footer_row("F1", "帮助", "F2", "服务设置", &p),
-            sidebar_footer_row("F3", "空", "F4", "空", &p),
+            sidebar_footer_row("F3", "模型会话", "F4", "空", &p),
             sidebar_footer_row("F5", "空", "F6", "空", &p),
             sidebar_footer_row("F7", "空", "F8", "空", &p),
             sidebar_footer_row("F9", "空", "F10", "空", &p),

@@ -683,6 +683,7 @@ pub const SYSTEM_SHORTCUT_ACTIONS: &[(&str, &str, &str)] = &[
     ("", "（空）", "(empty)"),
     ("help", "帮助", "Help"),
     ("service_settings", "服务设置", "Services"),
+    ("model_sessions", "模型会话", "Model Sessions"),
     ("system_settings", "系统设置", "System Settings"),
     ("queue", "队列管理", "Queue"),
     ("backends", "后端与提供方", "Backends"),
@@ -700,10 +701,14 @@ pub fn shortcut_action_label(action: &str, english: bool) -> &'static str {
 }
 
 /// F1–F12 功能键绑定（值来自 SYSTEM_SHORTCUT_ACTIONS；空字符串表示未分配）。
-/// 默认：F1 帮助、F2 服务设置（整合原 F2–F6 全部功能）、F3–F11 为空、F12 系统设置。
+/// 默认：F1 帮助、F2 服务设置（整合原 F2–F6 全部功能）、F3 模型会话（当前模型全部项目会话）、
+/// F4–F11 为空、F12 系统设置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SystemShortcutsConfig {
+    /// 快捷键配置迁移版本：0/1 = 旧版本（缺省），2 = F3 默认模型会话（可显式清空）。
+    #[serde(default)]
+    pub version: u32,
     pub f1: String,
     pub f2: String,
     pub f3: String,
@@ -718,12 +723,15 @@ pub struct SystemShortcutsConfig {
     pub f12: String,
 }
 
+pub const SHORTCUTS_VERSION: u32 = 2;
+
 impl Default for SystemShortcutsConfig {
     fn default() -> Self {
         Self {
+            version: SHORTCUTS_VERSION,
             f1: "help".to_string(),
             f2: "service_settings".to_string(),
-            f3: String::new(),
+            f3: "model_sessions".to_string(),
             f4: String::new(),
             f5: String::new(),
             f6: String::new(),
@@ -791,6 +799,15 @@ impl SystemShortcutsConfig {
             } else {
                 *slot = action;
             }
+        }
+        // v0.33 迁移：旧配置未记录 version 时，若 F3 为空则默认绑定「模型会话」；
+        // 迁移后写入 version=2，用户在 F12 主动清空 F3 后不会再次被覆盖。
+        if self.version < SHORTCUTS_VERSION {
+            let has_model_sessions = (0..12).any(|i| self.key_action(i) == "model_sessions");
+            if self.f3.trim().is_empty() && !has_model_sessions {
+                self.f3 = "model_sessions".to_string();
+            }
+            self.version = SHORTCUTS_VERSION;
         }
     }
 }
