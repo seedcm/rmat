@@ -186,6 +186,7 @@ impl App {
             "strata" => Some(OverlayShortcut::Strata),
             "dsh" => Some(OverlayShortcut::Dsh),
             "params" => Some(OverlayShortcut::Params),
+            "service_settings" => Some(OverlayShortcut::Services),
             _ => None,
         }
     }
@@ -204,6 +205,7 @@ impl App {
             "strata" => self.open_strata_overlay(),
             "dsh" => self.open_dsh_overlay_or_login(),
             "params" => self.open_params_overlay(),
+            "service_settings" => self.open_services_overlay(),
             _ => {}
         }
     }
