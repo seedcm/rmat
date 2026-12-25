@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::span_width;
 use crate::app::{
     App, BackendAction, BackendEntry, COMMANDS, ConfirmMode, DeepSeekAccountCheckState, DshConnStatus,
-    HistoryDeleteTarget, LoginField, PickerEntry,
+    HistoryDeleteTarget, LoginField, PickerEntry, format_bytes,
 };
 use crate::config::{
     BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
@@ -300,7 +300,7 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         &app.shortcut_key_label("models"),
-        "模型选择（F4）：列出全部检测到的本地/在线模型（激活与未激活，激活绿色高亮）；Enter 直接切换模型及对应后端/工作区，DSH 支持 ←→/Tab 切换思考档位",
+        "模型与本地服务（F4）：默认聚焦系统已配置/检测到的本地模型服务（Strata、配置/自动发现的本地提供方、Ollama/LM Studio/vLLM/llama.cpp 系统预置），列出运行状态/地址/模型/命令；S 启动、X 停止、T 重启、V 检测、E 配置（启动/停止/重启命令与模型目录保存到 config.toml）、Enter 启停；Tab 切到全部本地/在线模型（激活绿色高亮，Enter 切换模型/后端/工作区，DSH 用 ←→ 切换思考档位）",
         p,
     );
     help_pair(
@@ -312,7 +312,7 @@ fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         &app.shortcut_key_label("console"),
-        "控制台（F6）：列出全部本地/在线模型并设置每个模型的独立参数（实时生效）、查看状态/权限；支持后端操作（Strata S/X/T/V/P、DSH L/O/N/P/R、提供方 R/P、A API Key、W 账号登录）；激活模型绿色高亮",
+        "控制台（F6）：列出全部本地/在线模型并设置每个模型的独立参数（实时生效）、查看状态/权限；打开即实时监测计算机硬盘的所有有效可用本地模型（每 5s 自动扫描，显示数量/名称/格式/大小/路径）；选中任意本地模型按 M 可从硬盘与本地服务模型更换当前模型（写入 config.toml 并生效）；支持后端操作（Strata S/X/T/V/P、DSH L/O/N/P/R、提供方 R/P、A API Key、W 账号登录）；激活模型绿色高亮",
         p,
     );
     help_pair(
@@ -1882,133 +1882,403 @@ fn build_preview_lines(messages: &[Message], width: usize, p: &Palette) -> Vec<L
     out
 }
 
-fn picker_total_rows(entries: &[PickerEntry]) -> usize {
-    let mut total = 0usize;
-    for (idx, e) in entries.iter().enumerate() {
-        if e.header {
-            if idx > 0 {
-                total += 1;
-            }
-            total += 1;
-        } else {
-            total += 2;
-        }
-    }
-    total
-}
-
 pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let title = "模型选择（全部检测到的本地 / 在线模型 · 激活高亮）· F4".to_string();
-    let rows_total = picker_total_rows(&app.picker_entries);
-    let wanted_h = if rows_total == 0 { 8 } else { (rows_total as u16 + 3).clamp(8, 52) };
-    let modal = draw_modal(frame, p, 98, wanted_h, &title, p.accent);
+    let title = "模型选择与本地模型服务（检测/配置/启动/停止/重启）· F4".to_string();
+    let modal = draw_modal(frame, p, 118, 52, &title, p.accent);
     let inner = modal.inner;
-    if inner.height < 3 || inner.width < 24 {
+    if inner.height < 5 || inner.width < 30 {
         return;
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
-    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let focus_services = app.picker_focus_services;
+    let services: Vec<crate::app::LocalServiceEntry> = app.local_services.clone();
+    let service_rows = if focus_services { 6usize } else { 3usize }.min(services.len().max(1));
+    let service_block_h = 1 + service_rows + 1 + 1;
+    let picker_h = content_h.saturating_sub(service_block_h).max(3);
+    let mut lines: Vec<Line<'static>> = Vec::new();
 
-    if app.picker_entries.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled("没有可用模型。", Style::default().fg(p.muted).bg(p.panel))),
-            content_rect,
-        );
-        frame.render_widget(Paragraph::new(footer_keys(&[("Esc", "关闭")], p)), footer_rect);
-        return;
+    let mut service_header = vec![
+        Span::styled(
+            if focus_services { "▸ 本地模型服务 " } else { "  本地模型服务 " },
+            Style::default()
+                .fg(if focus_services { p.accent } else { p.muted })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("（检查系统已配置/检测到的本地服务 · Tab 切换服务/模型 · 共 {} 个）", services.len()),
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
+    ];
+    if let Some((msg, err)) = &app.local_service_op_msg {
+        service_header.push(Span::styled(
+            format!(" · {msg}"),
+            Style::default().fg(if *err { p.red } else { p.green }).bg(p.panel),
+        ));
     }
+    lines.push(Line::from(service_header));
+    if services.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  尚未检测到本地模型服务：按 R 重新检查；Strata / Ollama / LM Studio / vLLM / llama.cpp 等会列在这里。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+        for _ in 1..service_rows {
+            lines.push(Line::from(""));
+        }
+    } else {
+        let sel = app.local_service_selected.min(services.len() - 1);
+        let start = if sel >= service_rows { sel + 1 - service_rows } else { 0 };
+        for (idx, svc) in services.iter().enumerate().skip(start).take(service_rows) {
+            let selected = idx == sel;
+            let bg = if selected { p.panel_alt } else { p.panel };
+            let name_color = if svc.active_backend { p.green } else { p.text };
+            let status = if svc.running { "● 运行中" } else { "○ 未运行" };
+            let cli = if svc.cli_name.trim().is_empty() {
+                String::new()
+            } else if svc.cli_available {
+                format!(" · 命令 {} 可用", svc.cli_name)
+            } else {
+                format!(" · 命令 {} 未找到", svc.cli_name)
+            };
+            let pid = svc.pid.map(|p| format!(" · PID {p}")).unwrap_or_default();
+            let current = if svc.current_model.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" · 当前 {}", svc.current_model)
+            };
+            let row_text = format!(
+                "{}  [{}] {} · {} · {} 个模型{} · {} · {}{}{}",
+                status,
+                svc.source_label,
+                svc.name,
+                svc.base_url,
+                svc.models.len(),
+                current,
+                svc.state,
+                if svc.configured { "已配置" } else { "预置/未配置" },
+                cli,
+                pid
+            );
+            let mut spans = vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default()
+                        .fg(if selected { p.accent } else { p.border })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_display(&row_text, width.saturating_sub(2)),
+                    Style::default().fg(if svc.running { p.green } else { p.muted }).bg(bg),
+                ),
+                Span::styled("", Style::default().fg(name_color).bg(bg)),
+            ];
+            fill_row_bg(&mut spans, width, bg);
+            lines.push(Line::from(spans));
+        }
+        for _ in services.len().min(service_rows)..service_rows {
+            lines.push(Line::from(""));
+        }
+    }
+    lines.push(Line::from(Span::styled("─".repeat(width), Style::default().fg(p.border).bg(p.panel))));
+    lines.push(Line::from(vec![
+        Span::styled(
+            if focus_services { "  模型选择 " } else { "▸ 模型选择 " },
+            Style::default()
+                .fg(if focus_services { p.muted } else { p.accent })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "（全部检测到的本地 / 在线模型 · 激活绿色高亮 · Tab 切换焦点）",
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
+    ]));
 
     let entries: Vec<PickerEntry> = app.picker_entries.clone();
-    let row_off: Vec<usize> = entries.iter().map(|e| if e.header { 1 } else { 2 }).collect();
-    let mut start = app.picker_scroll.min(entries.len().saturating_sub(1));
-    for _ in 0..entries.len() {
-        let sel = app.picker_selected.min(entries.len() - 1);
-        if sel < start {
-            start = sel;
-            continue;
-        }
-        let rows: usize = row_off[start..=sel].iter().sum();
-        if rows > content_h {
-            start += 1;
-            continue;
-        }
-        break;
-    }
-    app.picker_scroll = start;
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for (idx, entry) in entries.iter().enumerate().skip(start) {
-        if entry.header {
-            if !lines.is_empty() {
-                lines.push(Line::from(""));
+    if entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  没有可用模型；请按 R 刷新本地服务与提供方探测。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        let mut start = app.picker_scroll.min(entries.len().saturating_sub(1));
+        for _ in 0..entries.len() {
+            let sel = app.picker_selected.min(entries.len() - 1);
+            if sel < start {
+                start = sel;
+                continue;
             }
-            lines.push(Line::from(vec![
-                Span::styled("─ ", Style::default().fg(p.border).bg(p.panel)),
+            let rows: usize = (start..=sel).count() * 2;
+            if rows > picker_h && start < sel {
+                start += 1;
+                continue;
+            }
+            break;
+        }
+        app.picker_scroll = start;
+        let mut picker_lines: Vec<Line<'static>> = Vec::new();
+        for (idx, entry) in entries.iter().enumerate().skip(start) {
+            if entry.header {
+                if !picker_lines.is_empty() {
+                    picker_lines.push(Line::from(""));
+                }
+                picker_lines.push(Line::from(vec![
+                    Span::styled("─ ", Style::default().fg(p.border).bg(p.panel)),
+                    Span::styled(
+                        display_fit(&entry.title, width.saturating_sub(4)),
+                        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                continue;
+            }
+            let selected = !focus_services && idx == app.picker_selected.min(entries.len() - 1);
+            let base_bg = if selected { p.panel_alt } else { p.panel };
+            let marker_style = Style::default()
+                .fg(if selected { p.accent } else { p.border })
+                .bg(base_bg)
+                .add_modifier(Modifier::BOLD);
+            let title_style = if entry.current {
+                Style::default().fg(p.green).bg(base_bg).add_modifier(Modifier::BOLD)
+            } else if selected {
+                Style::default().fg(p.text).bg(base_bg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.text).bg(base_bg)
+            };
+            let mut first = vec![
+                Span::styled(if selected { "▸ " } else { "  " }, marker_style),
+                Span::styled(display_fit(&entry.title, width.saturating_sub(12)), title_style),
+            ];
+            if entry.current {
+                first.push(Span::styled(
+                    "  ● 当前激活",
+                    Style::default().fg(p.green).bg(base_bg).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                first.push(Span::styled("  ○ 未激活", Style::default().fg(p.muted).bg(base_bg)));
+            }
+            fill_row_bg(&mut first, width, base_bg);
+            picker_lines.push(Line::from(first));
+            let mut second = vec![
+                Span::styled("    ", Style::default().bg(base_bg)),
                 Span::styled(
-                    display_fit(&entry.title, width.saturating_sub(4)),
-                    Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+                    display_fit(&entry.detail, width.saturating_sub(5)),
+                    Style::default().fg(p.muted).bg(base_bg),
                 ),
-            ]));
-            continue;
+            ];
+            fill_row_bg(&mut second, width, base_bg);
+            picker_lines.push(Line::from(second));
         }
-        let selected = idx == app.picker_selected.min(entries.len() - 1);
-        let base_bg = if selected { p.panel_alt } else { p.panel };
-        let marker = if selected { "▸ " } else { "  " };
-        let marker_style = Style::default()
-            .fg(if selected { p.accent } else { p.border })
-            .bg(base_bg)
-            .add_modifier(Modifier::BOLD);
-        let title_style = if entry.current {
-            Style::default().fg(p.green).bg(base_bg).add_modifier(Modifier::BOLD)
-        } else if selected {
-            Style::default().fg(p.text).bg(base_bg).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.text).bg(base_bg)
-        };
-        let mut first = vec![
-            Span::styled(marker, marker_style),
-            Span::styled(display_fit(&entry.title, width.saturating_sub(12)), title_style),
-        ];
-        if entry.current {
-            first.push(Span::styled(
-                "  ● 当前激活",
-                Style::default().fg(p.green).bg(base_bg).add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            first.push(Span::styled("  ○ 未激活", Style::default().fg(p.muted).bg(base_bg)));
-        }
-        let used1: usize = first.iter().map(span_width).sum();
-        if used1 < width {
-            first.push(Span::styled(" ".repeat(width - used1), Style::default().bg(base_bg)));
-        }
-        lines.push(Line::from(first));
-        let mut second = vec![
-            Span::styled("    ", Style::default().bg(base_bg)),
+        lines.extend(picker_lines.into_iter().take(picker_h));
+    }
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    render_window(frame, content_rect, lines, p);
+    let footer = if focus_services {
+        footer_keys(
+            &[
+                ("↑↓", "选择服务"),
+                ("Tab", "模型选择"),
+                ("S", "启动"),
+                ("X", "停止"),
+                ("T", "重启"),
+                ("V", "检测"),
+                ("E", "配置"),
+                ("Enter", "启停"),
+                ("R", "刷新"),
+                ("Esc", "关闭"),
+            ],
+            p,
+        )
+    } else {
+        footer_keys(
+            &[
+                ("↑↓", "选择模型"),
+                ("←→", "DSH档位"),
+                ("Tab", "本地服务"),
+                ("Enter", "切换模型/后端"),
+                ("R", "刷新"),
+                ("Esc", "关闭"),
+            ],
+            p,
+        )
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── F4 本地服务配置编辑 ─────────────────────────────
+
+pub(super) fn draw_local_service_config(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let Some(form) = app.local_service_editor.as_ref() else {
+        return;
+    };
+    let title = format!("本地模型服务配置 · {}（Enter 保存 · Esc 取消）", form.name);
+    let modal = draw_modal(frame, p, 104, 30, &title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 32 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        " 配置实时保存到默认配置目录 config.toml；启动/停止/重启命令由 F4 服务列表 S/X/T 执行。",
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    lines.push(Line::from(""));
+    let label_w = 14usize;
+    for (idx, field) in form.fields.iter().enumerate() {
+        let selected = idx == form.focus;
+        let bg = if selected { p.panel_alt } else { p.panel };
+        let label_shown = display_fit(field.label, label_w);
+        let pad = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
+        let byte = crate::util::byte_index(&field.editor.text, field.editor.cursor);
+        let mut text = String::with_capacity(field.editor.text.len() + 4);
+        text.push_str(&field.editor.text[..byte]);
+        text.push('▌');
+        text.push_str(&field.editor.text[byte..]);
+        let mut spans = vec![
             Span::styled(
-                display_fit(&entry.detail, width.saturating_sub(5)),
-                Style::default().fg(p.muted).bg(base_bg),
+                if selected { "▸ " } else { "  " },
+                Style::default()
+                    .fg(if selected { p.accent } else { p.border })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{label_shown}{}", " ".repeat(pad)),
+                Style::default()
+                    .fg(if selected { p.accent } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                display_fit(&text, width.saturating_sub(label_w + 3)),
+                Style::default().fg(p.text).bg(bg),
             ),
         ];
-        let used2: usize = second.iter().map(span_width).sum();
-        if used2 < width {
-            second.push(Span::styled(" ".repeat(width - used2), Style::default().bg(base_bg)));
-        }
-        lines.push(Line::from(second));
+        fill_row_bg(&mut spans, width, bg);
+        lines.push(Line::from(spans));
+        lines.push(Line::from(Span::styled(
+            format!("    {}", field.hint),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
     }
-    render_window(frame, content_rect, lines, p);
-    let footer = footer_keys(
-        &[
-            ("↑↓", "选择"),
-            ("←→/Tab", "DSH 思考档位"),
-            ("Enter", "切换模型/后端"),
-            ("F6", "控制台"),
-            ("Esc", "取消"),
-        ],
-        p,
+    if let Some(err) = &form.error {
+        lines.push(Line::from(""));
+        for line in wrap_line(&format!("✖ {err}"), width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(p.red).bg(p.panel))));
+        }
+    }
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    render_window(frame, content_rect, wrap_fit_lines(lines, width), p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(footer_keys(&[("Tab/↑↓", "切换字段"), ("Enter", "保存"), ("Esc", "取消")], p)),
+        footer_rect,
     );
-    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── F6 本地模型更换选择器 ─────────────────────────────
+
+pub(super) fn draw_local_model_picker(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let target = app.local_model_picker_target.as_ref();
+    let target_label = target
+        .map(|m| format!("{} · {}", m.backend_label(), m.name))
+        .unwrap_or_else(|| "本地模型".to_string());
+    let title = format!("更换本地模型 · 目标 {target_label}");
+    let modal = draw_modal(frame, p, 114, 44, &title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 6 || inner.width < 32 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let scan_msg = if app.local_disk_models_scanning {
+        "正在扫描硬盘本地模型…".to_string()
+    } else if let Some(err) = &app.local_disk_models_error {
+        format!("硬盘扫描失败：{err}")
+    } else if let Some(last) = app.local_disk_models_last_scan {
+        format!(
+            "硬盘模型 {} 个有效可用 · 每 5 秒自动监测 · {} 秒前扫描",
+            app.local_disk_models.len(),
+            last.elapsed().as_secs()
+        )
+    } else {
+        "等待硬盘本地模型扫描…".to_string()
+    };
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {scan_msg} · 候选共 {} 个（硬盘 + 本地服务模型）· Enter 更换当前模型",
+            app.local_model_candidates.len()
+        ),
+        Style::default().fg(p.muted).bg(p.panel),
+    )));
+    lines.push(Line::from(""));
+    let list_h = content_h.saturating_sub(lines.len() + 1).max(3);
+    let list = app.local_model_candidates.clone();
+    if list.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " 尚未发现可用本地模型：按 R 重新扫描（会在 ~/.ollama/models、~/.lmstudio/models、~/.cache/huggingface/hub、llama.cpp/strata 目录及服务 model_dir 查找 .gguf/.safetensors 等模型文件）。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        let sel = app.local_model_picker_selected.min(list.len() - 1);
+        let mut start = app.local_model_picker_scroll.min(list.len() - 1);
+        if sel < start {
+            start = sel;
+        } else if sel >= start + list_h {
+            start = sel + 1 - list_h;
+        }
+        app.local_model_picker_scroll = start;
+        for (idx, cand) in list.iter().enumerate().skip(start).take(list_h) {
+            let selected = idx == sel;
+            let bg = if selected { p.panel_alt } else { p.panel };
+            let text = format!(
+                "{} {} [{}] · {}",
+                if cand.available { "●" } else { "○" },
+                cand.name,
+                cand.source,
+                cand.detail
+            );
+            let mut spans = vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default()
+                        .fg(if selected { p.accent } else { p.border })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_display(&text, width.saturating_sub(2)),
+                    Style::default()
+                        .fg(if cand.available { p.text } else { p.muted })
+                        .bg(bg)
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+            ];
+            fill_row_bg(&mut spans, width, bg);
+            lines.push(Line::from(spans));
+        }
+    }
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    render_window(frame, content_rect, wrap_fit_lines(lines, width), p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(footer_keys(
+            &[
+                ("↑↓", "选择"),
+                ("PgUp/PgDn", "翻页"),
+                ("Enter", "更换模型"),
+                ("R", "重新扫描"),
+                ("Esc", "返回控制台"),
+            ],
+            p,
+        )),
+        footer_rect,
+    );
 }
 
 // ───────────────────────────── 在线 DSH 面板 ─────────────────────────────
@@ -5502,8 +5772,41 @@ pub(super) fn draw_console(frame: &mut Frame, app: &mut App, p: &Palette) {
             };
             lines.push(Line::from(Span::styled(action_hint, Style::default().fg(p.muted).bg(p.panel))));
         }
+        lines.push(Line::from(""));
+        let disk_head = if app.local_disk_models_scanning {
+            format!("▸ 硬盘本地模型实时监测（扫描中… · 候选 {} 个）", app.local_model_candidates.len())
+        } else if let Some(err) = &app.local_disk_models_error {
+            format!("▸ 硬盘本地模型实时监测（扫描失败：{err}）")
+        } else {
+            format!(
+                "▸ 硬盘本地模型实时监测 · {} 个有效可用（每 5s 自动扫描 · 共 {} 个候选）",
+                app.local_disk_models.len(),
+                app.local_model_candidates.len()
+            )
+        };
         lines.push(Line::from(Span::styled(
-            " 支持所有本地/在线模型：未激活模型也可预先保存独立参数，切换/激活后立即生效；修改自动写入 config.toml。",
+            disk_head,
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        if !app.local_disk_models.is_empty() {
+            let names: Vec<String> = app
+                .local_disk_models
+                .iter()
+                .map(|d| format!("{} [{} · {} · {}]", d.name, d.format, format_bytes(d.size_bytes), d.source))
+                .collect();
+            let joined = names.join(" · ");
+            for part in wrap_line(&format!("   {joined}"), width).into_iter().take(3) {
+                lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+            }
+            if app.local_disk_models.len() > 3 {
+                lines.push(Line::from(Span::styled(
+                    "   （完整硬盘模型列表与更换：按 M 打开本地模型选择器）",
+                    Style::default().fg(p.muted).bg(p.panel),
+                )));
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            " 支持所有本地/在线模型：未激活模型也可预先保存独立参数，切换/激活后立即生效；修改自动写入 config.toml。本地模型按 M 可从硬盘/本地服务模型更换。",
             Style::default().fg(p.muted).bg(p.panel),
         )));
     }
@@ -5516,6 +5819,7 @@ pub(super) fn draw_console(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("Tab", "切换列表/设置"),
             ("↑↓", "选择"),
             ("←→", "调整"),
+            ("M", "更换模型"),
             ("D", "恢复全局"),
             ("A", "API Key"),
             ("W", "账号登录"),

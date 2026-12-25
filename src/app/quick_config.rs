@@ -71,6 +71,7 @@ impl App {
             default_model: "deepseek-chat".to_string(),
             balance_url: String::new(),
             enabled: true,
+            ..Default::default()
         };
         if let Some(err) = cfg.validate() {
             self.deepseek_key_error = Some(err);

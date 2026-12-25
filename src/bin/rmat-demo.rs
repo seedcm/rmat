@@ -21,7 +21,7 @@ RMAT 把两种后端放进同一个终端界面：\n\n\
 ```bash\n\
 strata runtime start --profile launch-compact-128k --wait 90\n\
 ```\n\n\
-在 RMAT 中也可以按 F6 打开控制台选择 Strata，再按 S 启动；需要停止时按 X。\n";
+在 RMAT 中也可以按 F4 查看/配置/启动/停止/重启本地模型服务（S/X/T），按 F6 控制台启动 Strata，并实时监测硬盘本地模型（M 更换模型）。\n";
 
 const DEMO_REASONING: &str = "用户想要一个简短介绍和启动示例。先给出三点能力，再附上一段可执行的命令。";
 

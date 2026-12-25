@@ -141,6 +141,14 @@ pub struct ProviderConfig {
     /// 可选余额查询地址。DeepSeek 官方地址会自动使用 `/user/balance`。
     pub balance_url: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub start_command: String,
+    #[serde(default)]
+    pub stop_command: String,
+    #[serde(default)]
+    pub restart_command: String,
+    #[serde(default)]
+    pub model_dir: String,
 }
 
 impl Default for ProviderConfig {
@@ -156,6 +164,10 @@ impl Default for ProviderConfig {
             default_model: String::new(),
             balance_url: String::new(),
             enabled: true,
+            start_command: String::new(),
+            stop_command: String::new(),
+            restart_command: String::new(),
+            model_dir: String::new(),
         }
     }
 }
@@ -575,6 +587,14 @@ pub struct StrataConfig {
     pub request_timeout_secs: u64,
     /// 选用的模型；留空使用服务端报告的第一个模型。
     pub model: String,
+    #[serde(default)]
+    pub start_command: String,
+    #[serde(default)]
+    pub stop_command: String,
+    #[serde(default)]
+    pub restart_command: String,
+    #[serde(default)]
+    pub model_dir: String,
 }
 
 impl Default for StrataConfig {
@@ -588,6 +608,10 @@ impl Default for StrataConfig {
             start_timeout_secs: 90,
             request_timeout_secs: 600,
             model: String::new(),
+            start_command: String::new(),
+            stop_command: String::new(),
+            restart_command: String::new(),
+            model_dir: String::new(),
         }
     }
 }
@@ -893,6 +917,16 @@ impl Config {
                 config.ui.normalize();
                 for params in config.model_params.values_mut() {
                     params.clamp();
+                }
+                config.strata.start_command = config.strata.start_command.trim().to_string();
+                config.strata.stop_command = config.strata.stop_command.trim().to_string();
+                config.strata.restart_command = config.strata.restart_command.trim().to_string();
+                config.strata.model_dir = config.strata.model_dir.trim().to_string();
+                for p in &mut config.providers {
+                    p.start_command = p.start_command.trim().to_string();
+                    p.stop_command = p.stop_command.trim().to_string();
+                    p.restart_command = p.restart_command.trim().to_string();
+                    p.model_dir = p.model_dir.trim().to_string();
                 }
                 for server in &mut config.mcp_servers {
                     server.normalize();

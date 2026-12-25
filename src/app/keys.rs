@@ -100,6 +100,8 @@ impl App {
                 OverlayKind::AttachPath => self.handle_attach_path_key(key),
                 OverlayKind::Console => self.handle_console_key(key),
                 OverlayKind::SystemSettings => self.handle_system_settings_key(key),
+                OverlayKind::LocalServiceConfig => self.handle_local_service_editor_key(key),
+                OverlayKind::LocalModelPicker => self.handle_local_model_picker_key(key),
             }
             return;
         }
@@ -1354,6 +1356,61 @@ impl App {
     }
 
     pub(crate) fn handle_models_key(&mut self, key: KeyEvent) {
+        if self.picker_focus_services {
+            let len = self.local_services.len().max(1);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.picker_focus_services = false;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.local_service_selected = self.local_service_selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.local_service_selected = (self.local_service_selected + 1).min(len - 1);
+                }
+                KeyCode::PageUp => {
+                    self.local_service_selected = self.local_service_selected.saturating_sub(5);
+                }
+                KeyCode::PageDown => {
+                    self.local_service_selected = (self.local_service_selected + 5).min(len - 1);
+                }
+                KeyCode::Home => self.local_service_selected = 0,
+                KeyCode::End => self.local_service_selected = len - 1,
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.open_local_service_action(LocalServiceAction::Start);
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') => {
+                    self.open_local_service_action(LocalServiceAction::Stop);
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    self.open_local_service_action(LocalServiceAction::Restart);
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    self.open_local_service_action(LocalServiceAction::Verify);
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => self.open_local_service_editor(),
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.refresh_local_services();
+                    self.spawn_providers_discover();
+                    if !self.strata_probing && !self.strata_busy {
+                        self.spawn_strata_probe();
+                    }
+                    self.refresh_picker_after_services_change();
+                    self.toast(ToastLevel::Info, "正在检查系统已配置/检测到的本地模型服务…");
+                }
+                KeyCode::Enter => {
+                    let running = self.selected_local_service().is_some_and(|s| s.running);
+                    if running {
+                        self.open_local_service_action(LocalServiceAction::Stop);
+                    } else {
+                        self.open_local_service_action(LocalServiceAction::Start);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
             KeyCode::Up | KeyCode::Char('k') => self.picker_move(-1),
@@ -1362,8 +1419,14 @@ impl App {
             KeyCode::PageDown => self.picker_move(8),
             KeyCode::Left | KeyCode::Char('h') => self.picker_cycle_effort(-1),
             KeyCode::Right | KeyCode::Char('l') => self.picker_cycle_effort(1),
-            KeyCode::Tab => self.picker_cycle_effort(1),
+            KeyCode::Tab | KeyCode::BackTab => self.picker_focus_services = true,
             KeyCode::Enter => self.apply_picker_selection(),
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.refresh_local_services();
+                self.spawn_providers_discover();
+                self.refresh_picker_after_services_change();
+                self.toast(ToastLevel::Info, "正在刷新本地服务与全部模型…");
+            }
             _ => {}
         }
     }

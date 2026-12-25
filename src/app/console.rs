@@ -5,6 +5,11 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 impl App {
     pub(crate) fn open_console_overlay(&mut self) {
+        self.refresh_local_services();
+        self.spawn_local_disk_scan();
+        if !self.providers_probing {
+            self.spawn_providers_discover();
+        }
         self.console_models = self.detected_models();
         self.console_selected = self
             .console_models
@@ -15,6 +20,7 @@ impl App {
         self.console_scroll = 0;
         self.console_focus_list = true;
         self.console_setting_selected = 0;
+        self.rebuild_local_model_candidates();
         self.overlay = Some(OverlayKind::Console);
     }
 
@@ -34,6 +40,7 @@ impl App {
         if self.console_selected >= self.console_models.len() {
             self.console_selected = self.console_models.len().saturating_sub(1);
         }
+        self.rebuild_local_model_candidates();
     }
 
     pub(crate) fn console_selected_model(&self) -> Option<DetectedModel> {
@@ -106,6 +113,9 @@ impl App {
             }
             KeyCode::Char(' ') if !self.console_focus_list => {
                 self.adjust_console_setting(1, false);
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                self.open_local_model_picker();
             }
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 let Some(model) = self.console_selected_model() else { return };

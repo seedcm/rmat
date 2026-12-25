@@ -5,6 +5,12 @@ use super::*;
 impl App {
     pub fn handle_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::LocalServiceOpDone { service_id, action, result } => {
+                self.handle_local_service_op_done(service_id, action, result);
+            }
+            AppEvent::LocalDiskModelsScanned { seq, result } => {
+                self.handle_local_disk_models_scanned(seq, result);
+            }
             AppEvent::ProviderQuickChecked(state) => self.handle_provider_quick_checked(*state),
             AppEvent::NetworkAuthChecked { seq, result } => {
                 self.handle_network_auth_checked(seq, result);
@@ -37,11 +43,20 @@ impl App {
                 if self.overlay == Some(OverlayKind::Backends) {
                     self.rebuild_backend_entries();
                 }
+                if matches!(self.overlay, Some(OverlayKind::Models) | Some(OverlayKind::Console)) {
+                    self.refresh_local_services();
+                }
             }
             AppEvent::StrataProbed(status) => {
                 self.apply_strata_status(status);
                 if self.overlay == Some(OverlayKind::Backends) {
                     self.rebuild_backend_entries();
+                }
+                if matches!(self.overlay, Some(OverlayKind::Models) | Some(OverlayKind::Console)) {
+                    self.refresh_local_services();
+                    if self.overlay == Some(OverlayKind::Console) {
+                        self.refresh_console_models();
+                    }
                 }
             }
             AppEvent::StrataOpDone { op: _, result } => {
@@ -60,6 +75,9 @@ impl App {
                     }
                 }
                 self.spawn_strata_probe();
+                if matches!(self.overlay, Some(OverlayKind::Models) | Some(OverlayKind::Console)) {
+                    self.refresh_local_services();
+                }
             }
             AppEvent::HardwareDetected(info) => {
                 self.apply_hardware_info(info);
@@ -69,6 +87,14 @@ impl App {
             }
             AppEvent::ProvidersDiscovered(discovery) => {
                 self.handle_providers_discovered(discovery);
+                if matches!(self.overlay, Some(OverlayKind::Models) | Some(OverlayKind::Console)) {
+                    self.refresh_local_services();
+                    if self.overlay == Some(OverlayKind::Models) {
+                        self.refresh_picker_after_services_change();
+                    } else if self.overlay == Some(OverlayKind::Console) {
+                        self.refresh_console_models();
+                    }
+                }
                 if self.overlay == Some(OverlayKind::Backends) {
                     let current_key = self.backend_entries.get(self.backend_selected).map(|e| e.kind.clone());
                     self.rebuild_backend_entries();

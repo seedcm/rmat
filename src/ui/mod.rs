@@ -99,6 +99,8 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::StagedAttachments) => overlays::draw_staged_attachments(frame, app, p),
         Some(OverlayKind::Console) => overlays::draw_console(frame, app, p),
         Some(OverlayKind::SystemSettings) => overlays::draw_system_settings(frame, app, p),
+        Some(OverlayKind::LocalServiceConfig) => overlays::draw_local_service_config(frame, app, p),
+        Some(OverlayKind::LocalModelPicker) => overlays::draw_local_model_picker(frame, app, p),
         None => {}
     }
 }

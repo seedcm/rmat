@@ -24,6 +24,7 @@ mod progress;
 pub use self::progress::ProgressInfo;
 mod history_delete;
 mod input_history;
+mod local_services;
 mod network;
 mod quick_config;
 mod terminal;
@@ -61,6 +62,10 @@ use crate::sysmon::{self, SystemMetrics};
 use crate::theme::ThemeKind;
 use crate::util::{byte_index, format_amount, human_tokens, plain_title, relative_time, truncate_display};
 
+pub(crate) use self::local_services::{
+    LocalDiskModel, LocalModelCandidate, LocalServiceEditorForm, LocalServiceEntry,
+};
+pub(crate) use self::local_services::{LocalServiceAction, format_bytes};
 use self::tools::local_tool_system_prompt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +251,8 @@ pub enum OverlayKind {
     StagedAttachments,
     Console,
     SystemSettings,
+    LocalServiceConfig,
+    LocalModelPicker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -918,6 +925,15 @@ pub enum AppEvent {
         switch_after: bool,
         result: DeepSeekAccountCheckResult,
     },
+    LocalServiceOpDone {
+        service_id: String,
+        action: String,
+        result: Result<Option<u32>, String>,
+    },
+    LocalDiskModelsScanned {
+        seq: u64,
+        result: Result<Vec<LocalDiskModel>, String>,
+    },
     DshConnected {
         seq: u64,
         client: Arc<DshClient>,
@@ -1151,6 +1167,23 @@ pub struct App {
     // F12 系统设置弹层
     pub settings_selected: usize,
     pub settings_scroll: usize,
+
+    // F4 本地模型服务与 F6 实时硬盘本地模型监测
+    pub local_services: Vec<LocalServiceEntry>,
+    pub local_service_selected: usize,
+    pub picker_focus_services: bool,
+    pub local_service_editor: Option<LocalServiceEditorForm>,
+    pub local_service_pids: HashMap<String, u32>,
+    pub local_service_op_msg: Option<(String, bool)>,
+    pub local_disk_models: Vec<LocalDiskModel>,
+    pub local_disk_models_scanning: bool,
+    pub local_disk_models_scan_seq: u64,
+    pub local_disk_models_last_scan: Option<Instant>,
+    pub local_disk_models_error: Option<String>,
+    pub local_model_candidates: Vec<LocalModelCandidate>,
+    pub local_model_picker_selected: usize,
+    pub local_model_picker_scroll: usize,
+    pub local_model_picker_target: Option<DetectedModel>,
 
     // 历史聊天记录弹层
     pub history_entries: Vec<HistoryEntry>,
@@ -1402,6 +1435,7 @@ impl App {
             local_session.project_path.clone()
         };
 
+        let local_service_pids = local_services::load_local_service_pids(&paths);
         let mut app = Self {
             http,
             paths,
@@ -1515,6 +1549,21 @@ impl App {
             console_setting_selected: 0,
             settings_selected: 0,
             settings_scroll: 0,
+            local_services: Vec::new(),
+            local_service_selected: 0,
+            picker_focus_services: false,
+            local_service_editor: None,
+            local_service_pids,
+            local_service_op_msg: None,
+            local_disk_models: Vec::new(),
+            local_disk_models_scanning: false,
+            local_disk_models_scan_seq: 0,
+            local_disk_models_last_scan: None,
+            local_disk_models_error: None,
+            local_model_candidates: Vec::new(),
+            local_model_picker_selected: 0,
+            local_model_picker_scroll: 0,
+            local_model_picker_target: None,
             history_entries: Vec::new(),
             history_delete: None,
             deleted_remote_sessions,
@@ -1724,6 +1773,37 @@ impl App {
         self.idle_ticks = self.idle_ticks.saturating_add(1);
         self.refresh_input_history_from_disk();
         self.voice_tick();
+        // F4：本地模型服务实时检测；F6：硬盘本地模型实时监测与模型清单刷新。
+        match self.overlay {
+            Some(OverlayKind::Models) => {
+                if self.tick.is_multiple_of(30) {
+                    self.refresh_local_services();
+                    if !self.providers_probing {
+                        self.spawn_providers_discover();
+                    }
+                    if !self.strata_probing && !self.strata_busy {
+                        self.spawn_strata_probe();
+                    }
+                }
+            }
+            Some(OverlayKind::Console) | Some(OverlayKind::LocalModelPicker) => {
+                if self.tick.is_multiple_of(24) {
+                    self.refresh_local_services();
+                    if self.overlay == Some(OverlayKind::Console) {
+                        self.refresh_console_models();
+                    }
+                }
+                if self.tick.is_multiple_of(72) && !self.providers_probing {
+                    self.spawn_providers_discover();
+                }
+                if !self.local_disk_models_scanning
+                    && self.local_disk_models_last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    self.spawn_local_disk_scan();
+                }
+            }
+            _ => {}
+        }
         if let Some(t) = &self.toast
             && Instant::now() >= t.expires_at
         {
@@ -2223,7 +2303,11 @@ impl App {
         {
             exclude.push(b);
         }
-        tokio::spawn(async move {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.providers_probing = false;
+            return;
+        };
+        handle.spawn(async move {
             let discovery = providers::discover_all(&configured, &http, &exclude).await;
             let _ = tx.send(AppEvent::ProvidersDiscovered(discovery));
         });
@@ -2595,7 +2679,11 @@ impl App {
         let key = self.config.strata_api_key();
         let http = self.http.clone();
         let tx = self.tx.clone();
-        tokio::spawn(async move {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.strata_probing = false;
+            return;
+        };
+        handle.spawn(async move {
             let discovery = discover(&cfg, &http).await;
             let status = probe(&http, &discovery.effective_base_url, &key).await;
             let _ = tx.send(AppEvent::StrataInit { discovery, status });
@@ -2613,8 +2701,11 @@ impl App {
         let key = self.config.strata_api_key();
         let http = self.http.clone();
         let tx = self.tx.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         self.strata_probing = true;
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let status = probe(&http, &base, &key).await;
             let _ = tx.send(AppEvent::StrataProbed(status));
         });
@@ -3992,14 +4083,12 @@ impl App {
     // ───────────────────────────── 模型选择器 ─────────────────────────────
 
     pub(crate) fn open_model_picker(&mut self) {
+        self.refresh_local_services();
+        self.picker_focus_services = true;
+        let active_service = self.backend.service_id().map(ToString::to_string);
+        self.local_service_selected =
+            active_service.and_then(|id| self.local_services.iter().position(|s| s.id == id)).unwrap_or(0);
         self.picker_entries = self.build_picker_entries();
-        if !self.picker_entries.iter().any(|e| !e.header) {
-            self.toast(
-                ToastLevel::Warn,
-                "没有可用的本地或在线模型：请检查后端连接/配置（F4 模型选择 · F6 控制台）",
-            );
-            return;
-        }
         let index = self
             .picker_entries
             .iter()
@@ -4008,6 +4097,10 @@ impl App {
             .unwrap_or(0);
         self.picker_selected = index;
         self.picker_scroll = 0;
+        self.spawn_providers_discover();
+        if !self.strata_probing && !self.strata_busy {
+            self.spawn_strata_probe();
+        }
         self.overlay = Some(OverlayKind::Models);
     }
 
@@ -6602,6 +6695,291 @@ mod tests {
         app.handle_usage_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         let (tt, _) = app.usage_for_detected_model(&model, &app.usage_totals_snapshot);
         assert_eq!(tt.total_tokens, 45);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn f4_local_services_list_config_and_start_stop_restart() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let root = std::env::temp_dir().join(format!("rmat-local-services-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        let model_dir = root.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        app.config.providers.push(ProviderConfig {
+            id: "customlocal".into(),
+            name: "Custom Local".into(),
+            kind: ProviderKind::Local,
+            base_url: "http://127.0.0.1:19999/v1".into(),
+            models: vec!["m1".into()],
+            default_model: "m1".into(),
+            enabled: true,
+            start_command: "sleep 30".into(),
+            stop_command: String::new(),
+            restart_command: String::new(),
+            model_dir: model_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        app.refresh_local_services();
+        for expected in ["strata", "ollama", "lmstudio", "vllm", "llamacpp", "customlocal"] {
+            assert!(
+                app.local_services.iter().any(|s| s.id == expected),
+                "missing local service {expected}: {:?}",
+                app.local_services.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+            );
+        }
+        let custom_idx = app.local_services.iter().position(|s| s.id == "customlocal").unwrap();
+        assert!(app.local_services[custom_idx].configured);
+        assert_eq!(app.local_services[custom_idx].start_command, "sleep 30");
+        // F4 打开：默认聚焦本地服务列表，Tab 在服务/模型之间切换
+        app.open_model_picker();
+        assert_eq!(app.overlay, Some(OverlayKind::Models));
+        assert!(app.picker_focus_services);
+        app.local_service_selected = custom_idx;
+        app.handle_models_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!app.picker_focus_services);
+        app.handle_models_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.picker_focus_services);
+        // 编辑本地服务配置并保存到默认 config.toml
+        app.local_service_selected = custom_idx;
+        app.open_local_service_editor();
+        assert_eq!(app.overlay, Some(OverlayKind::LocalServiceConfig));
+        {
+            let form = app.local_service_editor.as_mut().unwrap();
+            assert_eq!(form.fields.len(), 7);
+            form.fields[1].editor.set_text("http://127.0.0.1:19998/v1".to_string());
+            form.fields[2].editor.set_text("m2, m3".to_string());
+            form.fields[3].editor.set_text("sleep 45".to_string());
+        }
+        app.save_local_service_editor();
+        assert_eq!(app.overlay, Some(OverlayKind::Models));
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        let saved_local = saved.providers.iter().find(|p| p.id == "customlocal").unwrap();
+        assert_eq!(saved_local.base_url, "http://127.0.0.1:19998/v1");
+        assert_eq!(saved_local.models, vec!["m2", "m3"]);
+        assert_eq!(saved_local.default_model, "m2");
+        assert_eq!(saved_local.start_command, "sleep 45");
+        assert_eq!(saved_local.model_dir, model_dir.to_string_lossy());
+        // 系统预置 Ollama 编辑后写入 config
+        app.refresh_local_services();
+        let ollama_idx = app.local_services.iter().position(|s| s.id == "ollama").unwrap();
+        app.local_service_selected = ollama_idx;
+        app.open_local_service_editor();
+        app.save_local_service_editor();
+        assert!(app.config.providers.iter().any(|p| p.id == "ollama" && p.kind == ProviderKind::Local));
+        // 启动 → 记录 PID；停止 → 清理 PID；重启 → 重新启动
+        let custom_idx = app.local_services.iter().position(|s| s.id == "customlocal").unwrap();
+        app.local_service_selected = custom_idx;
+        app.open_local_service_action(LocalServiceAction::Start);
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceOpDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("start event");
+        app.handle_event(event);
+        let pid = *app.local_service_pids.get("customlocal").expect("started pid");
+        assert!(pid > 0);
+        assert!(app.local_service_op_msg.as_ref().is_some_and(|(_, err)| !*err));
+        app.open_local_service_action(LocalServiceAction::Stop);
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceOpDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("stop event");
+        app.handle_event(event);
+        assert!(!app.local_service_pids.contains_key("customlocal"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let alive = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "停止后进程应已退出");
+        app.open_local_service_action(LocalServiceAction::Start);
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceOpDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("restart start event");
+        app.handle_event(event);
+        let pid1 = *app.local_service_pids.get("customlocal").unwrap();
+        app.open_local_service_action(LocalServiceAction::Restart);
+        let event = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceOpDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("restart event");
+        app.handle_event(event);
+        let pid2 = *app.local_service_pids.get("customlocal").unwrap();
+        assert_ne!(pid1, pid2);
+        // 清理测试启动的进程
+        app.open_local_service_action(LocalServiceAction::Stop);
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalServiceOpDone { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("cleanup stop event");
+        app.handle_event(event);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f6_monitors_disk_local_models_and_changes_local_model() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let root = std::env::temp_dir().join(format!("rmat-disk-models-test-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::for_test(&root);
+        paths.ensure().unwrap();
+        let model_dir = root.join("models");
+        std::fs::create_dir_all(model_dir.join("sub")).unwrap();
+        std::fs::write(model_dir.join("foo.gguf"), b"fake gguf data").unwrap();
+        std::fs::write(model_dir.join("sub").join("bar.safetensors"), b"fake safetensors").unwrap();
+        std::fs::write(model_dir.join("empty.gguf"), b"").unwrap();
+        std::fs::write(model_dir.join("note.txt"), b"not a model").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(paths, Config::default(), tx);
+        let cfg = ProviderConfig {
+            id: "loc1".into(),
+            name: "Local One".into(),
+            kind: ProviderKind::Local,
+            base_url: "http://127.0.0.1:19997/v1".into(),
+            models: vec!["m1".into()],
+            default_model: "m1".into(),
+            enabled: true,
+            model_dir: model_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        app.config.providers = vec![cfg.clone()];
+        app.providers = vec![ProviderState {
+            config: cfg,
+            source: crate::providers::ProviderSource::Configured,
+            reachable: true,
+            models: vec![OpenAiModel { id: "m1".into(), context_length: Some(4096) }],
+            error: None,
+            api_key_configured: false,
+            latency_ms: Some(1),
+        }];
+        app.provider_choices.insert("loc1".into(), "m1".into());
+        app.backend = BackendKind::Provider("loc1".into());
+        app.local_session.backend = "provider:loc1".into();
+        app.local_session.model = "m1".into();
+        app.open_console_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Console));
+        let scanned = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let ev = rx.recv().await.expect("event");
+                if matches!(ev, AppEvent::LocalDiskModelsScanned { .. }) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("scan event");
+        app.handle_event(scanned);
+        let names: Vec<&str> = app.local_disk_models.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"foo"), "disk models: {:?}", names);
+        assert!(names.contains(&"sub/bar"), "disk models: {:?}", names);
+        assert!(!names.contains(&"empty"));
+        assert!(!names.iter().any(|n| n.contains("note")));
+        let foo = app.local_disk_models.iter().find(|d| d.name == "foo").unwrap();
+        assert_eq!(foo.format, "GGUF");
+        assert_eq!(foo.size_bytes, 14);
+        assert!(foo.available);
+        // 候选包含硬盘模型 + 本地服务模型
+        app.rebuild_local_model_candidates();
+        let cand_names: Vec<&str> = app.local_model_candidates.iter().map(|c| c.name.as_str()).collect();
+        assert!(cand_names.contains(&"foo"));
+        assert!(cand_names.contains(&"m1"));
+        // F6 控制台选中本地模型后按 M 打开更换模型选择器
+        app.console_models = app.detected_models();
+        let active_idx = app
+            .console_models
+            .iter()
+            .position(|m| m.key == "provider:loc1::m1")
+            .expect("active local model in console");
+        app.console_selected = active_idx;
+        app.handle_console_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::LocalModelPicker));
+        let target = app.local_model_picker_target.clone().unwrap();
+        assert_eq!(target.key, "provider:loc1::m1");
+        let foo_idx = app.local_model_candidates.iter().position(|c| c.name == "foo").expect("foo candidate");
+        app.local_model_picker_selected = foo_idx;
+        app.handle_local_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Console));
+        assert_eq!(app.provider_choices.get("loc1").map(String::as_str), Some("foo"));
+        assert_eq!(app.active_model_key(), "provider:loc1::foo");
+        assert_eq!(app.local_session.model, "foo");
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        let saved_local = saved.providers.iter().find(|p| p.id == "loc1").unwrap();
+        assert_eq!(saved_local.default_model, "foo");
+        assert!(saved_local.models.contains(&"foo".to_string()));
+        // 实时监测：控制台打开期间新增硬盘模型文件 → 重新扫描可发现
+        std::fs::write(model_dir.join("later.gguf"), b"new model").unwrap();
+        for _ in 0..3 {
+            if app.local_disk_models.iter().any(|d| d.name == "later") {
+                break;
+            }
+            app.spawn_local_disk_scan();
+            let scanned = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let ev = rx.recv().await.expect("event");
+                    if matches!(ev, AppEvent::LocalDiskModelsScanned { .. }) {
+                        return ev;
+                    }
+                }
+            })
+            .await
+            .expect("rescan event");
+            app.handle_event(scanned);
+        }
+
+        // 也为本地 Strata 模型更换磁盘模型
+        app.console_models = app.detected_models();
+        let strata_idx = app
+            .console_models
+            .iter()
+            .position(|m| m.backend == BackendKind::Strata)
+            .expect("strata local model in console");
+        app.console_selected = strata_idx;
+        app.console_focus_list = true;
+        app.open_local_model_picker();
+        let later_idx =
+            app.local_model_candidates.iter().position(|c| c.name == "later").expect("later candidate");
+        app.local_model_picker_selected = later_idx;
+        app.handle_local_model_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.config.strata.model, "later");
+        assert_eq!(app.selected_local_model.as_deref(), Some("later"));
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert_eq!(saved.strata.model, "later");
+        assert!(app.local_disk_models.iter().any(|d| d.name == "later"));
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
