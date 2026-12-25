@@ -1139,6 +1139,9 @@ pub struct App {
     pub usage_models: Vec<DetectedModel>,
     pub usage_selected: usize,
     pub usage_scroll: usize,
+    /// F3 冻结快照：打开/按 R 时才更新，避免后台流式/余额变化导致面板数字来回跳动。
+    pub usage_totals_snapshot: HashMap<String, (TokenTotals, usize)>,
+    pub usage_balance_snapshot: HashMap<String, String>,
     pub console_models: Vec<DetectedModel>,
     pub console_selected: usize,
     pub console_scroll: usize,
@@ -1503,6 +1506,8 @@ impl App {
             usage_models: Vec::new(),
             usage_selected: 0,
             usage_scroll: 0,
+            usage_totals_snapshot: HashMap::new(),
+            usage_balance_snapshot: HashMap::new(),
             console_models: Vec::new(),
             console_selected: 0,
             console_scroll: 0,
@@ -2309,6 +2314,7 @@ impl App {
         self.usage_scroll = 0;
         self.overlay = Some(OverlayKind::Usage);
         self.refresh_usage_data();
+        self.refresh_usage_snapshot();
     }
 
     pub(crate) fn refresh_usage_models(&mut self) {
@@ -6555,6 +6561,47 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(app.overlay, Some(OverlayKind::Help));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn f3_usage_snapshot_stays_stable_until_explicit_refresh() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        app.local_session.messages.push(Message::user("q"));
+        let mut answer = Message::assistant("a");
+        answer.stats = Some(MessageStats {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            ..Default::default()
+        });
+        app.local_session.messages.push(answer);
+        app.open_usage_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Usage));
+        let active_key = app.active_model_key();
+        let model = app.usage_models.iter().find(|m| m.key == active_key).unwrap().clone();
+        let (tt, _) = app.usage_for_detected_model(&model, &app.usage_totals_snapshot);
+        assert_eq!(tt.total_tokens, 15);
+        // 模拟本地模型继续流式输出/新增用量：面板快照不得自动变化
+        let mut extra = Message::assistant("more");
+        extra.stats = Some(MessageStats {
+            prompt_tokens: Some(20),
+            completion_tokens: Some(10),
+            total_tokens: Some(30),
+            ..Default::default()
+        });
+        app.local_session.messages.push(extra);
+        let (tt, _) = app.usage_for_detected_model(&model, &app.usage_totals_snapshot);
+        assert_eq!(tt.total_tokens, 15, "F3 打开期间数字必须保持冻结快照");
+        assert_eq!(
+            app.usage_balance_snapshot.get(&active_key).map(String::as_str),
+            Some("本地 · 无在线余额")
+        );
+        // 按 R 才重新采集快照并更新数值
+        app.handle_usage_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let (tt, _) = app.usage_for_detected_model(&model, &app.usage_totals_snapshot);
+        assert_eq!(tt.total_tokens, 45);
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

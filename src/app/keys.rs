@@ -1489,7 +1489,8 @@ impl App {
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.refresh_usage_models();
                 self.refresh_usage_data();
-                self.toast(ToastLevel::Info, "正在刷新全部本地/在线模型用量与余额…");
+                self.refresh_usage_snapshot();
+                self.toast(ToastLevel::Info, "已刷新全部本地/在线模型用量与余额快照…");
             }
             _ => {}
         }

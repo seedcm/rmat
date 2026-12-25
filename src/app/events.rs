@@ -102,6 +102,9 @@ impl App {
                     None
                 };
                 self.provider_balances.insert(provider_id, status);
+                if self.overlay == Some(OverlayKind::Usage) {
+                    self.refresh_usage_balance_snapshot();
+                }
                 if requested {
                     self.balance_refresh_requested = false;
                 }
@@ -517,6 +520,9 @@ impl App {
                 self.dsh_account_loading = false;
                 let signed_in = info.signed_in;
                 self.dsh_account_info = info;
+                if self.overlay == Some(OverlayKind::Usage) {
+                    self.refresh_usage_balance_snapshot();
+                }
                 if !signed_in && !matches!(self.deepseek_account_check, DeepSeekAccountCheckState::Checking) {
                     self.deepseek_account_check = DeepSeekAccountCheckState::Unknown;
                     if self.overlay == Some(OverlayKind::Backends) {

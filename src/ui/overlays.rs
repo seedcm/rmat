@@ -2464,6 +2464,8 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
+    let totals_map = app.usage_totals_snapshot.clone();
+    let balances_map = app.usage_balance_snapshot.clone();
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(vec![
         Span::styled(
@@ -2472,7 +2474,7 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
         ),
         Span::styled(
             format!(
-                " 共 {} 个（本地/在线，含激活与未激活）· ● 激活绿色高亮 · ↑↓ 选择查看详情 · R 刷新用量与余额",
+                " 共 {} 个（本地/在线，含激活与未激活）· ● 激活绿色高亮 · 数字为冻结快照（按 R 刷新）· ↑↓ 选择查看详情",
                 app.usage_models.len()
             ),
             Style::default().fg(p.muted).bg(p.panel),
@@ -2485,7 +2487,6 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
             Style::default().fg(p.muted).bg(p.panel),
         )));
     } else {
-        let totals_map = app.model_usage_totals();
         let len = app.usage_models.len();
         let sel = app.usage_selected.min(len - 1);
         let detail_h = 7usize.min(content_h / 3).max(3);
@@ -2536,7 +2537,8 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
             ];
             fill_row_bg(&mut first, width, bg);
             lines.push(Line::from(first));
-            let balance = model_balance_label(app, model);
+            let balance =
+                balances_map.get(&model.key).cloned().unwrap_or_else(|| app.model_balance_label(model));
             let usage_line = if totals.total_tokens == 0 && session_count == 0 {
                 "用量 暂无记录".to_string()
             } else {
@@ -2566,8 +2568,9 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
     if let Some(model) =
         app.usage_models.get(app.usage_selected.min(app.usage_models.len().saturating_sub(1))).cloned()
     {
-        let totals_map = app.model_usage_totals();
         let (totals, session_count) = app.usage_for_detected_model(&model, &totals_map);
+        let detail_balance =
+            balances_map.get(&model.key).cloned().unwrap_or_else(|| app.model_balance_label(&model));
         lines.push(Line::from(vec![
             Span::styled(
                 if model.active { " 详情 · ● 当前激活 · " } else { " 详情 · ○ 未激活 · " },
@@ -2599,7 +2602,7 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
         lines.push(Line::from(Span::styled(
             format!(
                 " 余额与费用：{} · 状态：{} · {}",
-                model_balance_label(app, &model),
+                detail_balance,
                 model.status,
                 if model.available { "可用" } else { "未连接/不可用" }
             ),
@@ -2611,9 +2614,7 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
                 Style::default().fg(p.muted).bg(p.panel),
             )));
         } else if model.backend == BackendKind::Dsh {
-            let (summary, _) =
-                crate::app::dsh_balance_summary(&app.dsh_account_info, app.dsh_account_loading);
-            let mut note = format!(" 在线 DSH 余额来自账号钱包：{summary}（F6 可登录/刷新）");
+            let mut note = format!(" 在线 DSH 余额：{detail_balance}（F6 可登录/刷新）");
             if let Some(n) = &app.dsh_account_info.note {
                 note.push_str(&format!(" · {n}"));
             }
@@ -2644,51 +2645,11 @@ pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
     frame.render_widget(
         Paragraph::new(footer_keys(
-            &[("↑↓", "选择模型"), ("PgUp/PgDn", "翻页"), ("R", "刷新全部用量与余额"), ("Esc", "关闭")],
+            &[("↑↓", "选择模型"), ("PgUp/PgDn", "翻页"), ("R", "刷新快照"), ("Esc", "关闭")],
             p,
         )),
         footer_rect,
     );
-}
-
-fn model_balance_label(app: &App, model: &crate::app::DetectedModel) -> String {
-    match &model.backend {
-        BackendKind::Strata => "本地 · 无在线余额".to_string(),
-        BackendKind::Provider(id) => {
-            let Some(provider) = app.find_provider(id) else {
-                return "提供方不可用".to_string();
-            };
-            if provider.config.kind == ProviderKind::Local {
-                "本地 · 无在线余额".to_string()
-            } else {
-                let status = app.provider_balances.get(id).cloned().unwrap_or(BalanceStatus::Idle);
-                match status {
-                    BalanceStatus::Idle => "未查询（R 刷新）".to_string(),
-                    BalanceStatus::Loading => "查询中…".to_string(),
-                    BalanceStatus::Ready(list) => {
-                        if list.is_empty() {
-                            "余额 --".to_string()
-                        } else {
-                            let parts: Vec<String> = list
-                                .iter()
-                                .map(|b| format!("{} {}", format_amount(&b.total), b.currency))
-                                .collect();
-                            format!("余额 {}", parts.join(" / "))
-                        }
-                    }
-                    BalanceStatus::Unsupported(_) => "余额接口不支持".to_string(),
-                    BalanceStatus::Error(_) => "余额查询失败".to_string(),
-                }
-            }
-        }
-        BackendKind::Dsh => {
-            if app.dsh_client.is_none() || !matches!(app.dsh_status, DshConnStatus::Connected) {
-                return "未连接 DSH".to_string();
-            }
-            let (text, _) = crate::app::dsh_balance_summary(&app.dsh_account_info, app.dsh_account_loading);
-            text
-        }
-    }
 }
 
 // ───────────────────────────── 后端与模型提供方选择 ─────────────────────────────

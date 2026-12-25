@@ -404,4 +404,58 @@ impl App {
         }
         (TokenTotals::default(), 0)
     }
+
+    /// F3 用量/余额面板中显示的余额摘要（本地无在线余额；在线提供方/DSH 显示实时余额）。
+    pub(crate) fn model_balance_label(&self, model: &DetectedModel) -> String {
+        match &model.backend {
+            BackendKind::Strata => "本地 · 无在线余额".to_string(),
+            BackendKind::Provider(id) => {
+                let Some(provider) = self.find_provider(id) else {
+                    return "提供方不可用".to_string();
+                };
+                if provider.config.kind == ProviderKind::Local {
+                    "本地 · 无在线余额".to_string()
+                } else {
+                    let status = self.provider_balances.get(id).cloned().unwrap_or(BalanceStatus::Idle);
+                    match status {
+                        BalanceStatus::Idle => "未查询（R 刷新）".to_string(),
+                        BalanceStatus::Loading => "查询中…".to_string(),
+                        BalanceStatus::Ready(list) => {
+                            if list.is_empty() {
+                                "余额 --".to_string()
+                            } else {
+                                let parts: Vec<String> = list
+                                    .iter()
+                                    .map(|b| format!("{} {}", format_amount(&b.total), b.currency))
+                                    .collect();
+                                format!("余额 {}", parts.join(" / "))
+                            }
+                        }
+                        BalanceStatus::Unsupported(_) => "余额接口不支持".to_string(),
+                        BalanceStatus::Error(_) => "余额查询失败".to_string(),
+                    }
+                }
+            }
+            BackendKind::Dsh => {
+                if self.dsh_client.is_none() || !matches!(self.dsh_status, DshConnStatus::Connected) {
+                    return "未连接 DSH".to_string();
+                }
+                let (text, _) = dsh_balance_summary(&self.dsh_account_info, self.dsh_account_loading);
+                text
+            }
+        }
+    }
+
+    /// 刷新 F3 用量与余额快照：打开/按 R 时冻结当前数值，面板打开期间数字不再跳动。
+    pub(crate) fn refresh_usage_snapshot(&mut self) {
+        self.usage_totals_snapshot = self.model_usage_totals();
+        self.usage_balance_snapshot =
+            self.usage_models.iter().map(|m| (m.key.clone(), self.model_balance_label(m))).collect();
+    }
+
+    /// 仅更新 F3 余额快照（异步余额查询完成时，从“查询中”更新为最终余额；不影响用量数字稳定）。
+    pub(crate) fn refresh_usage_balance_snapshot(&mut self) {
+        self.usage_balance_snapshot =
+            self.usage_models.iter().map(|m| (m.key.clone(), self.model_balance_label(m))).collect();
+    }
 }
