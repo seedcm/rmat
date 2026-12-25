@@ -279,7 +279,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "F3",
-        "历史聊天记录：左侧列表 + 右侧内容预览，Enter 打开；x 删除选中会话本地所有历史与文件（弹出确认，Enter 确认 / Esc 取消），X 删除筛选/选中项目本地所有历史与文件",
+        "历史聊天记录：仅显示当前模型（当前后端 + 模型）的会话，随模型/后端/会话切换自动更新范围与当前高亮；左侧列表 + 右侧内容预览，Enter 打开；x 删除选中会话本地所有历史与文件（弹出确认，Enter 确认 / Esc 取消），X 删除筛选/选中项目本地所有历史与文件",
         p,
     );
     help_pair(&mut lines, "F4", "Strata 本地控制台（S 启动 / X 停止 / R 重启 / V 校验 / P 刷新）", p);
@@ -534,8 +534,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "项目地址与项目会话", p);
     for text in [
         "• /project [项目路径]：不带参数打开项目选择器；带路径设置当前会话项目地址（展开 ~/相对路径、折叠 ./..、解析软链接，立即创建并保存/显示系统真实绝对路径），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中；本地模型工具、系统命令行与会话存储都使用同一真实路径。",
-        "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，显示会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；x 删除选中项目对应的本地所有历史记录和文件（弹出确认面板，Enter 确认 / Esc 取消，删除项目 .rmat/ 整个目录、全局缓存/工作区引用/项目登记，保留项目源码与 .rmat 之外文件；正在生成时禁止删除）；R 刷新；Esc 关闭。",
-        "• 历史记录（F3）：每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除筛选显示全部会话与新建入口。选中具体会话按 x 弹出删除确认面板，Enter 后删除该对话对应的本地所有历史记录和文件（项目 .rmat/sessions/<id>.json 或全局 sessions、对话明细目录、DSH 本地缓存、工作区/模型引用；若为当前会话则重置；DSH 远端服务器历史不删除但本地历史列表隐藏）；选中「新建会话」入口不可删除；按 X 删除当前筛选项目或选中会话关联项目的本地所有历史文件；正在生成的会话/项目会阻止删除。",
+        "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，仅统计当前模型的会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；x 删除选中项目对应的本地所有历史记录和文件（弹出确认面板，Enter 确认 / Esc 取消，删除项目 .rmat/ 整个目录、全局缓存/工作区引用/项目登记，保留项目源码与 .rmat 之外文件；正在生成时禁止删除）；R 刷新；Esc 关闭。",
+        "• 历史记录（F3）：只列出当前模型（当前后端 + 模型）的会话；切换模型（模型列表/模型选择器/后端切换）后自动切换到该模型的历史，会话切换（新建/打开/清空/载入 DSH 会话）后自动更新列表并高亮当前会话（项目选择器统计与筛选同样仅针对当前模型）；每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除项目筛选显示当前模型全部会话与新建入口。选中具体会话按 x 弹出删除确认面板，Enter 后删除该对话对应的本地所有历史记录和文件（项目 .rmat/sessions/<id>.json 或全局 sessions、对话明细目录、DSH 本地缓存、工作区/模型引用；若为当前会话则重置；DSH 远端服务器历史不删除但本地历史列表隐藏）；选中「新建会话」入口不可删除；按 X 删除当前筛选项目或选中会话关联项目的本地所有历史文件；正在生成的会话/项目会阻止删除。",
         "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.rmat/sessions 与 <项目>/.rmat/exports）；切换项目会把会话文件迁移到新项目目录。",
         "• 在线 DSH：新会话项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话工作目录固定，切换项目地址会保留旧项目缓存并重置活动会话，下一次发送在新项目创建 DSH 会话；连接后远端 cwd 会自动同步到项目列表。",
     ] {
@@ -1482,11 +1482,12 @@ fn wrap_fit_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>>
 
 pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let count = app.history_entries.iter().filter(|e| !e.is_new).count();
+    let model_scope = format!("{} · {}", app.backend_display_name(), app.active_model_label());
     let title = if let Some(filter) = &app.history_project_filter {
         let label = if filter.is_empty() { "（未设置项目）".to_string() } else { filter.clone() };
-        format!("历史聊天记录 · 项目 {label} · 共 {count} 条 · P 切换项目")
+        format!("历史聊天记录 · 模型 {model_scope} · 项目 {label} · 共 {count} 条 · P 切换项目")
     } else {
-        format!("历史聊天记录 · 共 {count} 条 · Enter 打开")
+        format!("历史聊天记录 · 模型 {model_scope} · 共 {count} 条 · Enter 打开")
     };
     let modal = draw_modal(frame, p, 124, 32, &title, p.accent);
     let inner = modal.inner;
@@ -1504,9 +1505,9 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     if app.history_entries.is_empty() {
         let empty_msg = if app.history_project_filter.is_some() {
-            "该项目下暂无历史会话；按 P 切换项目或 R 刷新。"
+            "当前模型在该项目下暂无历史会话；按 P 切换项目或 R 刷新。"
         } else {
-            "暂无历史记录。"
+            "当前模型暂无历史会话；按 N 新建或 R 刷新。"
         };
         frame.render_widget(
             Paragraph::new(Span::styled(empty_msg, Style::default().fg(p.muted).bg(p.panel))),
@@ -3550,7 +3551,7 @@ pub(super) fn draw_quit(frame: &mut Frame, app: &mut App, p: &Palette) {
 // ───────────────────────────── 项目会话选择 ─────────────────────────────
 
 pub(super) fn draw_projects(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 108, 30, "项目会话 · 按项目地址查看与选择", p.accent2);
+    let modal = draw_modal(frame, p, 108, 30, "项目会话 · 当前模型 · 按项目地址查看与选择", p.accent2);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 30 {
         return;

@@ -1,4 +1,4 @@
-# RMAT (RUST-MY-AI-TUI) 架构说明（v0.24.0）
+# RMAT (RUST-MY-AI-TUI) 架构说明（v0.25.0）
 
 ## 1. 设计目标
 
@@ -156,7 +156,9 @@ src/
 
 ### 5.9 历史聊天记录与 DSH 缓存
 
-- 同 v0.2：`Session.backend` 区分后端；DSH 缓存以远端 session id 为本地 id；`F3` 合并本地与远端列表（在线），支持预览、打开、新建、刷新；离线可打开缓存；DSH 载入 40 条/导出 200 条消息。
+- 同 v0.2：`Session.backend` 区分后端；DSH 缓存以远端 session id 为本地 id；`F3` 支持预览、打开、新建、刷新；离线可打开缓存；DSH 载入 40 条/导出 200 条消息。
+- **按当前模型隔离**：`rebuild_history_entries` 通过 `history_session_matches_active_model(backend, model)` 仅保留当前活动模型（`active_model_key()`）的会话：本地会话要求 backend 相同且 `session.model == active_model_id_for_history()`；DSH 缓存/远端按当前 DSH 模型匹配（忽略 `@effort`，旧会话 model 为空或无模型时归入当前 DSH 后端）；远端 DSH 列表仅当前后端为 DSH 时合并；未记录模型的旧会话归入同后端。新建项标题与详情带当前后端/模型；项目统计与项目筛选都基于当前模型的条目。
+- **跟随模型/会话切换**：`refresh_history_entries_following_current()` 重建历史列表，并在 F3 弹层打开时优先选中当前会话（无 current 时保留原选中或新建项）。`switch_to_model`、`switch_backend_internal`、`apply_picker_selection`（本地/提供方/DSH 模型）、`load_local_session`、`new_local_session`、`clear_local`、`new_dsh_session`、离线/在线 DSH 会话切换、`DshLoaded`、`DshSessionCreated`、`DshSelectModelDone` 均调用刷新；模型选择器切换本地/提供方模型时会把当前有内容会话按新模型保存后刷新范围，DSH 切换保存缓存并按新模型刷新；切换模型时清空项目筛选。
 
 ### 5.10 用量与余额
 
@@ -179,7 +181,7 @@ src/
 
 - 数据：`Session.project_path`（本地会话与 DSH 缓存持久化，旧数据缺省为空）；App 维护 `dsh_project_path`（当前/待创建 DSH 会话项目）、`history_project_filter: Option<String>`（None=全部；Some(path) 精确筛选，Some("") 表示未设置项目）、`project_entries`（全部项目 + 各项目分组）、`projects_selected/scroll` 与 `projects_editor`。
 - 设置：`/project <路径>` 调用 `set_current_project_path`（规整空白、非根路径去末尾 /）；本地会话更新 `local_session.project_path` 并在有内容时保存；DSH 更新 `dsh_project_path`，有活动会话时保存本地缓存；新 DSH 会话发送首条消息时若 `dsh_project_path` 非空则作为 `session/create` 的 `cwd`（否则回退 permissions.workspace/dsh.default_cwd）；已有 DSH 会话加载时从缓存或 summary.cwd 恢复项目；`DshSessionsRefreshed` 在项目为空时补入远端 cwd，不覆盖非空本地标记。
-- 分组与筛选：`rebuild_history_entries` 为每条 HistoryEntry 写入 `project_path`（本地缓存、DSH 缓存/远端 cwd、新建行），同时按非 new 条目统计 `project_entries`（All 行 + 各项目 count/latest/current，当前项目若无会话也保留 count=0）；若 `history_project_filter` 为 Some，则 `history_entries` 仅保留精确匹配的非 new 条目。`open_history_overlay`（F3）清空筛选；项目选择器 Enter 调用 `open_history_overlay_for_project` 设置筛选；历史界面 P 调用 `open_project_overlay` 切换项目。
+- 分组与筛选：`rebuild_history_entries` 先按当前模型隔离历史，再为每条 HistoryEntry 写入 `project_path`（本地缓存、DSH 缓存/远端 cwd、新建行），同时按当前模型的非 new 条目统计 `project_entries`（All 行 + 各项目 count/latest/current，当前项目若无会话也保留 count=0）；若 `history_project_filter` 为 Some，则 `history_entries` 仅保留精确匹配的非 new 条目。项目选择器标题显示「当前模型」。`open_history_overlay`（F3）清空筛选；项目选择器 Enter 调用 `open_history_overlay_for_project` 设置筛选；历史界面 P 调用 `open_project_overlay` 切换项目。
 - 项目选择器（`OverlayKind::Projects`）：`draw_projects` 显示当前会话项目 + 编辑态 + 项目列表（truncate_path 保留路径末尾）；按键 ↑↓/PgUp/PgDn/Home/End 选择、Enter 查看筛选历史、E 编辑当前项目、S 设为当前项目、R 刷新（本地会话 + DSH 会话列表重建）、Esc 关闭。项目编辑态使用单行 InputEditor（禁止换行，支持粘贴）。
 - 继承：`new_local_session` 继承当前 `local_session.project_path`；`new_dsh_session` 保留 `dsh_project_path`；`clear_local` 只清对话保留项目；`Session::dsh_cache` 空项目参数时保留已有缓存项目路径。
 - UI：侧栏高度 ≥34 时显示「项目 · <当前项目或未设置>」（`truncate_path` 保留末尾）；历史预览显示 `项目：<路径>`；项目选择器列表显示会话数/最近时间/当前会话/筛选中；`/status` 输出当前项目。
@@ -270,13 +272,13 @@ src/
 - 工具暴露与系统提示：`local_tool_schemas()` 保持 6 个基础工具；新增 `local_network_tool_schemas()`（`web_search {query,max_results 1-10}`、`web_fetch {url,max_chars 500-40000}`）；`local_tools_with_mcp()` 仅当 `network_enabled` 时追加；`send_openai_like` 与 `context_usage()` 都追加 `local_network_prompt(network_enabled)` 以保持上下文估算与真实系统提示一致。
 - 联网门控（`network_tool_block_reason`）：关闭时不暴露 web 工具；即使模型历史/幻觉调用 web_search/web_fetch 也在审批前拒绝；拒绝网络类 MCP 与 HTTP/SSE MCP 服务器工具；`run_command` 通过 `command_requires_network` 启发式阻止常见联网命令（curl/wget/http/ssh/scp/git clone/fetch/pull/push/pip/npm/cargo install/apt/pacman/docker pull 等及含 http(s)/ftp/ws URL 的命令）；`process_next_local_tool` 与 `resolve_local_approval` 均复查，审批等待期间关闭联网后确认也会拒绝；网页工具仍为 Network 类别并走 F9 权限/审批。
 - 工具实现：`spawn_local_network_tool` 用 `tokio::spawn` + 共享 `reqwest::Client` 异步执行，结果经 `AppEvent::LocalToolDone` 走既有工具完成流程并写入工具面板；`web_fetch` 限制 http/https、20s 超时、最多 2 MiB 响应与最大字符数，HTML 去除 script/style/noscript/标签并解码实体转文本；`web_search` 依次尝试 DuckDuckGo HTML 与 Lite，解析 result__a/result-link 与 result__snippet/result-snippet、解码 uddg 跳转链接，最多 10 条，失败回退提示用 web_fetch；输出标注外部不可信数据。
-- 测试：`net::tests`（HTML 转文本/实体解码、DuckDuckGo 解析、URL scheme 校验、本地 HTTP web_fetch）、`network::tests`（stdin 密码验证成功/失败/空密码、联网命令识别、默认关闭+密码事件才开启+F9/命令开关+工具列表条件）；共 147 个单元测试；live 实测见 README。
+- 测试：`net::tests`（HTML 转文本/实体解码、DuckDuckGo 解析、URL scheme 校验、本地 HTTP web_fetch）、`network::tests`（stdin 密码验证成功/失败/空密码、联网命令识别、默认关闭+密码事件才开启+F9/命令开关+工具列表条件）；共 148 个单元测试；live 实测见 README。
 
 ### 5.22c 暂存附件列表面板（Alt+U）与按模型权限隔离（F9）
 
 - 暂存附件面板：新增 `OverlayKind::StagedAttachments`、`OverlayShortcut::StagedAttachments` 与 `App.staged_selected`；输入框焦点按 `Alt+U`（经 `overlay_shortcut_target` 也可再按关闭为开关）打开面板；`handle_staged_attachments_key` 支持 ↑↓/jk/Tab/Home/End 选择、`x/X/Delete/Backspace/d/D` 删除选中（`remove_selected_staged_attachment`）、`c/C` 清空全部（`clear_staged_attachments`）、Esc/Enter/q 关闭；仅操作 `pending_attachments` 暂存项，不删除磁盘文件；输入框标题在有待发送附件时显示 `· 附件 N · Alt+U 列表`；`draw_staged_attachments` 显示类型/名称/MIME/字节数/估算 token/路径，自动滚动并支持空列表提示；`/attach` 添加提示附带 Alt+U 指引。
 - F9 按模型隔离：Config 新增 `model_permissions`（BTreeMap；TOML 表 `[model_permissions."<active_model_key>"]`），F9/perm.rs 的预设、审批策略、类别开关、工作区编辑全部改为 `current_permissions_mut()`（首次修改复制全局 `[permissions]` 默认值）；`current_permissions()` 供 F9 渲染、`/status`、主界面摘要、`send_dsh`、并行 DSH 目标、多模型工作区构建、本地工具权限/审批与 DSH 审批事件使用；F9 弹层标题显示 `权限控制 · 当前模型专用 · 后端 · 模型` 及「仅当前模型生效」说明。切换模型/提供方后自动读取该模型独立权限；其他模型与全局默认保持不变；模型权限随 `persist_config` 保存并在 `Config::load` 规整。
-- 测试：`staged_attachments_panel_alt_u_lists_deletes_and_clears`、`f9_permissions_are_scoped_per_model_and_persisted`、更新后的 `permissions_overlay_cycles_presets_and_persists`；共 147 个单元测试；live 实测 Alt+U 面板列表/删除/清空且磁盘文件保留；F9 在 MockA 禁用写入只写入其 `model_permissions` 条目，切换 MockB 后显示并保留各自独立设置。
+- 测试：`staged_attachments_panel_alt_u_lists_deletes_and_clears`、`f9_permissions_are_scoped_per_model_and_persisted`、更新后的 `permissions_overlay_cycles_presets_and_persists`；共 148 个单元测试；live 实测 Alt+U 面板列表/删除/清空且磁盘文件保留；F9 在 MockA 禁用写入只写入其 `model_permissions` 条目，切换 MockB 后显示并保留各自独立设置。
 
 ### 5.23 多模型并行运行与模型状态面板
 
@@ -356,7 +358,7 @@ src/
 - 确认状态：`HistoryDeleteTarget::{Conversation{id,title,backend,project_path,remote_only}, Project{path,count}}` 与 `App.history_delete`；新增 `OverlayKind::HistoryDelete`，确认面板（`draw_history_delete`）显示目标、将删除文件范围与不可恢复提示，`Enter` 确认、`Esc/q/n` 取消返回来源弹层。F3 选中具体会话 `x`，F3 `X` 删除当前筛选/选中会话关联项目，项目选择器 `x/X` 删除选中项目；「新建会话」「全部项目」不可删除，正在生成/后台运行的会话或项目阻止删除。
 - 会话删除（`delete_conversation_local`）：`SessionStore::delete` 清理会话 JSON；`conversation_detail_path` 清理 `<项目>/.rmat/conversations/<id>/` 或全局 `conversations/<id>/`；移除 `model_workspace_links/model_spaces` 中相关引用；当前本地会话重置为同后端/模型/项目的空会话，当前 DSH 会话清除；DSH 会话加入持久化 tombstone（`deleted_remote_sessions.json`，`rebuild_history_entries` 过滤远端 DSH 会话），不删除 DSH 服务器历史。
 - 项目删除（`delete_project_local`）：枚举该项目所有本地会话并删除 JSON/全局明细、递归删除项目 `.rmat/` 整个目录（sessions/conversations/exports）、`SessionStore::unregister_project` 清除 `projects.json` 登记；清理工作区/模型引用、DSH 本地缓存并 tombstone 同 cwd/会话；清除当前项目地址与筛选、重置当前会话；保留项目源码和 `.rmat` 之外文件。所有文件错误汇总到 toast。
-- 测试：`f3_x_deletes_selected_conversation_local_files_after_confirm`、`project_x_deletes_project_rmat_and_keeps_source`；共 147 个单元测试；live 实测 F3 x 确认删除及项目选择器 x 删除 .rmat 且保留源码与清空 projects.json。
+- 测试：`f3_x_deletes_selected_conversation_local_files_after_confirm`、`project_x_deletes_project_rmat_and_keeps_source`；共 148 个单元测试；live 实测 F3 x 确认删除及项目选择器 x 删除 .rmat 且保留源码与清空 projects.json。
 
 ### 5.28 语音输入（Alt+←）与上传面板（Alt+→）
 
@@ -393,7 +395,7 @@ src/
 - 本地/后台/并行模型生成：`active_local_progress` / `active_dsh_progress` / `model_run_progress_value` 计算：目标 token 取本会话已完成助手消息历史平均 completion（最多最近 8 条，≥32），否则 `max_tokens.clamp(96,512)`；当前 completion 优先 stats.completion_tokens，否则 `estimate_tokens(content+reasoning)`；tok/s 取 stats 或按已用时间估算；`token_progress` 计算百分比（0.02–0.95，接近/超过目标标「接近完成」并给安全 ETA）与剩余 token/tok/s 的 ETA（最小约 0.8s）。
 - DSH 回合：`active_dsh_progress` 依据 `approval_queue` / `run_state.pending_input` / 工具 WaitingApproval 显示「等待审批/输入」（无 ETA）；运行中工具显示「调用工具 i/n」与完成比例，ETA 用本会话已完成工具平均耗时（最多 8 个）减去当前工具已用；否则用本会话已完成助手平均 elapsed_ms 估算回合进度与剩余（超过平均标「接近完成」并给 ~1.2s 安全 ETA）；无历史则仅显示已用与阶段。
 - UI 集成：主界面待输出助手消息插入 `[████░░░░] 进度条 + summary`（`message_progress`）；思考窗格标题附 `active_progress().compact()`；顶部模型状态面板（`models.rs`）与模型状态右侧模型列表（`model_progress_for_key`）为运行中模型附 `compact()`；工具面板 `build_tool_lines` 用已完成工具平均耗时计算运行中工具的进度与「预计 ~ / 即将完成」；输入框标题显示录音/转写计时 `VoiceState.started_at` / `processing_started_at`；`active_progress_entries` 汇总活动/后台工作区/并行任务/语音转写进度。
-- 测试：`local_progress_uses_history_average_and_streaming_tokens`、`dsh_progress_handles_average_and_tool_stages`、`model_run_progress_reports_tokens_and_eta`、`releasing_alt_or_left_stops_recording` 及历史过滤断言；共 147 个单元测试。
+- 测试：`local_progress_uses_history_average_and_streaming_tokens`、`dsh_progress_handles_average_and_tool_stages`、`model_run_progress_reports_tokens_and_eta`、`releasing_alt_or_left_stops_recording` 及历史过滤断言；共 148 个单元测试。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
@@ -417,6 +419,6 @@ src/
 
 ## 8. 测试策略
 
-- **147 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点与快捷键开关（含 Alt+4 开关系统命令行）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障/本地联网密码验证与默认关闭校验/web_search/web_fetch 解析抓取与网络命令识别/Alt+U 暂存附件面板列表/删除/清空/F9 按模型隔离权限与持久化/命令菜单铺满与窗口缩放几何、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **148 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点与快捷键开关（含 Alt+4 开关系统命令行）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障/本地联网密码验证与默认关闭校验/web_search/web_fetch 解析抓取与网络命令识别/Alt+U 暂存附件面板列表/删除/清空/F9 按模型隔离权限与持久化/命令菜单铺满与窗口缩放几何/历史按当前模型隔离并随模型/会话切换跟随、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；多模型并发实测（两个在线提供方同时流式运行、Ctrl+Tab/Alt+./Alt+, 切换后项目/会话/记录独立、后台完成写回、模型状态右侧模型列表运行状态、F8 侧栏底栏网格对齐、Alt+4 系统命令行开关）；凭据加密迁移实测（旧明文配置启动后自动变为 rmat-enc:v1 密文且无明文残留）；进度/ETA 实测（慢速流式模型运行中显示进度条、已用、预计 ~Xs 与 tok/s；松开 Alt 结束录音由单元测试与终端按键释放协议接入验证）；历史面板仅展示过滤后的输入记录/有效命令。`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

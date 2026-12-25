@@ -2457,6 +2457,8 @@ impl App {
                     self.reset_thinking_view();
                     self.spawn_refresh_dsh_sessions();
                     self.spawn_dsh_account_refresh();
+                    self.history_project_filter = None;
+                    self.refresh_history_entries_following_current();
                     self.toast(ToastLevel::Info, "已切换到在线 DSH");
                     self.save_workspace_state();
                     true
@@ -2465,6 +2467,8 @@ impl App {
                     self.scroll = 0;
                     self.think_scroll = 0;
                     self.reset_thinking_view();
+                    self.history_project_filter = None;
+                    self.refresh_history_entries_following_current();
                     self.toast(ToastLevel::Info, "正在连接在线 DSH…");
                     self.spawn_dsh_connect(account, false);
                     self.save_workspace_state();
@@ -2537,6 +2541,8 @@ impl App {
                             .insert(id, BalanceStatus::Unsupported("本地模型不产生在线余额".to_string()));
                     }
                 }
+                self.history_project_filter = None;
+                self.refresh_history_entries_following_current();
                 self.toast(ToastLevel::Info, format!("已切换到{}", self.backend_display_name()));
                 self.save_workspace_state();
                 true
@@ -2719,6 +2725,7 @@ impl App {
         self.reset_thinking_view();
         self.refresh_local_sessions();
         self.save_workspace_state();
+        self.refresh_history_entries_following_current();
         true
     }
 
@@ -2740,6 +2747,7 @@ impl App {
         self.reset_thinking_view();
         self.refresh_local_sessions();
         self.save_workspace_state();
+        self.refresh_history_entries_following_current();
         self.toast(ToastLevel::Success, "已清空当前会话");
     }
 
@@ -2769,6 +2777,7 @@ impl App {
                 self.overlay = None;
                 self.refresh_local_sessions();
                 self.save_workspace_state();
+                self.refresh_history_entries_following_current();
                 self.toast(ToastLevel::Info, format!("已载入历史会话：{}", self.local_session.title));
             }
             Ok(None) => self.toast(ToastLevel::Warn, "会话不存在或已被删除"),
@@ -3264,6 +3273,7 @@ impl App {
         self.think_scroll = 0;
         self.reset_thinking_view();
         self.save_workspace_state();
+        self.refresh_history_entries_following_current();
         true
     }
 
@@ -3317,18 +3327,79 @@ impl App {
         self.overlay = Some(OverlayKind::Sessions);
     }
 
+    pub(crate) fn active_model_id_for_history(&self) -> String {
+        match &self.backend {
+            BackendKind::Strata => self.effective_local_model(),
+            BackendKind::Dsh => self.canonical_dsh_model_key(),
+            BackendKind::Provider(id) => self
+                .find_provider(id)
+                .and_then(|p| self.effective_provider_model(p))
+                .or_else(|| self.provider_choices.get(id).cloned().filter(|m| !m.trim().is_empty()))
+                .or_else(|| {
+                    let m = self.local_session.model.trim();
+                    (!m.is_empty() && self.local_session.backend == self.backend.key()).then(|| m.to_string())
+                })
+                .unwrap_or_else(|| "未选择模型".to_string()),
+        }
+    }
+
+    /// 历史记录只显示当前活动模型（后端 + 模型）的会话；旧会话未记录模型时归入当前后端。
+    fn history_session_matches_active_model(&self, backend: &BackendKind, model: &str) -> bool {
+        if backend != &self.backend {
+            return false;
+        }
+        let model = model.trim();
+        if model.is_empty() {
+            return true;
+        }
+        let active = self.active_model_id_for_history();
+        let active = active.trim();
+        if active.is_empty() || active == "未选择模型" {
+            return true;
+        }
+        if matches!(backend, BackendKind::Dsh) {
+            let active_base = active.split('@').next().unwrap_or(active);
+            let model_base = model.split('@').next().unwrap_or(model);
+            return active_base == model_base || active_base == "default" || model_base == "default";
+        }
+        model == active
+    }
+
+    /// 历史记录跟随模型/会话切换：重建列表并在历史弹层打开时高亮当前会话。
+    pub(crate) fn refresh_history_entries_following_current(&mut self) {
+        let selected_key =
+            self.history_entries.get(self.history_selected).filter(|e| !e.is_new).map(|e| e.key.clone());
+        self.rebuild_history_entries();
+        if self.overlay == Some(OverlayKind::Sessions) {
+            if let Some(pos) = self.history_entries.iter().position(|e| e.current) {
+                self.history_selected = pos;
+                self.history_scroll = 0;
+                self.history_preview_scroll = 0;
+            } else if let Some(pos) = selected_key
+                .as_deref()
+                .and_then(|key| self.history_entries.iter().position(|e| !e.is_new && e.key == key))
+            {
+                self.history_selected = pos;
+            } else {
+                self.history_selected =
+                    self.history_selected.min(self.history_entries.len().saturating_sub(1));
+            }
+        }
+    }
+
     pub(crate) fn rebuild_history_entries(&mut self) {
         let current_project = self.current_project_path();
+        let active_model = self.active_model_label();
         let mut entries: Vec<HistoryEntry> = Vec::new();
         let new_entry = HistoryEntry {
             is_new: true,
             backend: self.backend.clone(),
             key: String::new(),
-            title: format!("＋ 新建会话 · {}", self.backend_display_name()),
+            title: format!("＋ 新建会话 · {} · {}", self.backend_display_name(), active_model),
             detail: if self.active_generating() {
                 "当前有回复在生成，完成或取消后可新建".to_string()
             } else {
-                "在当前后端开始一段新的对话".to_string()
+                "在当前模型开始一段新的对话（历史仅显示当前模型）".to_string()
             },
             preview: String::new(),
             messages: Vec::new(),
@@ -3340,6 +3411,9 @@ impl App {
         let cached = self.store.list_sessions();
         for session in cached {
             let backend = BackendKind::parse(&session.backend).unwrap_or(BackendKind::Strata);
+            if !self.history_session_matches_active_model(&backend, &session.model) {
+                continue;
+            }
             let is_current = match &backend {
                 BackendKind::Dsh => self.dsh_active_session.as_deref() == Some(session.id.as_str()),
                 _ => {
@@ -3376,9 +3450,13 @@ impl App {
             });
         }
         let connected = self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected);
-        if connected {
+        if connected && self.backend == BackendKind::Dsh {
             for remote in self.dsh_sessions.clone() {
                 if self.deleted_remote_sessions.contains(&remote.id) {
+                    continue;
+                }
+                let remote_model = remote.model.as_ref().map(|m| m.to_config_string()).unwrap_or_default();
+                if !self.history_session_matches_active_model(&BackendKind::Dsh, &remote_model) {
                     continue;
                 }
                 if let Some(existing) = entries
@@ -3574,6 +3652,7 @@ impl App {
                     self.focus_first_thinking_on_open();
                     self.overlay = None;
                     self.save_workspace_state();
+                    self.refresh_history_entries_following_current();
                     self.toast(ToastLevel::Info, "已打开本地缓存的 DSH 会话（离线只读；登录后可继续）");
                 }
             }
@@ -3794,14 +3873,25 @@ impl App {
                 self.config.strata.model = model.clone();
                 if self.backend == BackendKind::Strata {
                     self.local_session.model = model.clone();
+                    if self.local_session.has_conversation() {
+                        self.local_session.touch();
+                        self.save_local_session();
+                    }
                 }
                 self.persist_config();
+                self.refresh_history_entries_following_current();
+                self.save_workspace_state();
                 self.toast(ToastLevel::Success, format!("本地模型已切换：{model}"));
             }
             PickerSelection::Dsh { selection } => {
                 self.dsh_selected_model = Some(selection.clone());
                 self.config.dsh.model = selection.to_config_string();
                 self.persist_config();
+                if self.dsh_active_session.is_some() {
+                    self.save_dsh_cache();
+                }
+                self.refresh_history_entries_following_current();
+                self.save_workspace_state();
                 if self.dsh_client.is_some()
                     && self.dsh_active_session.is_some()
                     && matches!(self.dsh_status, DshConnStatus::Connected)
@@ -3822,8 +3912,14 @@ impl App {
                 }
                 if self.backend == BackendKind::Provider(provider_id.clone()) {
                     self.local_session.model = model.clone();
+                    if self.local_session.has_conversation() {
+                        self.local_session.touch();
+                        self.save_local_session();
+                    }
                 }
                 self.persist_config();
+                self.refresh_history_entries_following_current();
+                self.save_workspace_state();
                 self.toast(ToastLevel::Success, format!("模型提供方 {provider_id} 已切换模型：{model}"));
             }
         }
@@ -4197,13 +4293,19 @@ mod tests {
     }
 
     #[test]
-    fn history_entries_include_cached_local_and_dsh_sessions() {
+    fn history_entries_scope_to_active_model_and_backend() {
         let (mut app, root) = test_app();
-        let mut local = Session::new("strata", "demo-model");
-        local.title = "本地对话".into();
+        let active = app.active_model_id_for_history();
+        let mut local = Session::new("strata", active.clone());
+        local.title = "当前模型对话".into();
         local.messages.push(Message::user("本地问题"));
         local.messages.push(Message::assistant("本地回答"));
         app.store.save(&local).unwrap();
+        let mut other = Session::new("strata", "other-model");
+        other.title = "其他模型对话".into();
+        other.messages.push(Message::user("其他问题"));
+        other.messages.push(Message::assistant("其他回答"));
+        app.store.save(&other).unwrap();
 
         let mut dsh_msgs = vec![Message::user("DSH 问题")];
         let mut answer = Message::assistant("DSH 回答");
@@ -4216,13 +4318,39 @@ mod tests {
         app.dsh_active_session = Some("session-test-1".into());
         app.refresh_local_sessions();
         app.rebuild_history_entries();
-        assert_eq!(app.history_entries.len(), 3);
+        assert_eq!(app.history_entries.len(), 2, "只显示当前 Strata 模型会话 + 新建入口");
         assert!(app.history_entries[0].is_new);
+        assert!(app.history_entries[0].title.contains(&active));
+        assert!(app.history_entries.iter().any(|e| e.title == "当前模型对话"));
+        assert!(!app.history_entries.iter().any(|e| e.title == "其他模型对话"));
+        assert!(!app.history_entries.iter().any(|e| e.key == "session-test-1"));
+
+        // 切换到在线 DSH 对应模型：历史跟随 DSH 模型，当前 DSH 会话高亮
+        app.backend = BackendKind::Dsh;
+        app.dsh_selected_model =
+            Some(DshModelSelection { provider: "demo".into(), model: "m1".into(), reasoning_effort: None });
+        app.rebuild_history_entries();
+        assert_eq!(app.history_entries.len(), 2);
         let dsh_entry = app.history_entries.iter().find(|e| e.key == "session-test-1").unwrap();
         assert_eq!(dsh_entry.backend, BackendKind::Dsh);
         assert!(dsh_entry.current);
         assert_eq!(dsh_entry.messages.len(), 2);
-        assert!(app.history_entries.iter().any(|e| e.title == "本地对话"));
+        assert!(!app.history_entries.iter().any(|e| e.title == "当前模型对话"));
+
+        // 切到另一 DSH 模型：不匹配的 DSH 会话隐藏
+        app.dsh_selected_model =
+            Some(DshModelSelection { provider: "demo".into(), model: "m2".into(), reasoning_effort: None });
+        app.rebuild_history_entries();
+        assert_eq!(app.history_entries.len(), 1);
+        assert!(app.history_entries[0].is_new);
+
+        // 切回本地其他模型：只显示该模型会话
+        app.backend = BackendKind::Strata;
+        app.apply_session_model(&BackendKind::Strata, "other-model");
+        app.rebuild_history_entries();
+        assert_eq!(app.history_entries.len(), 2);
+        assert!(app.history_entries.iter().any(|e| e.title == "其他模型对话"));
+        assert!(!app.history_entries.iter().any(|e| e.title == "当前模型对话"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4578,6 +4706,90 @@ mod tests {
     }
 
     #[test]
+    fn history_follows_model_and_session_switching() {
+        let (mut app, root) = test_app();
+        let active = app.active_model_id_for_history();
+        let mut s1 = Session::new("strata", active.clone());
+        s1.title = "会话一".into();
+        s1.messages.push(Message::user("一的问题"));
+        s1.messages.push(Message::assistant("一的回答"));
+        app.store.save(&s1).unwrap();
+        let mut s2 = Session::new("strata", active.clone());
+        s2.title = "会话二".into();
+        s2.messages.push(Message::user("二的问题"));
+        s2.messages.push(Message::assistant("二的回答"));
+        app.store.save(&s2).unwrap();
+        let mut other = Session::new("strata", "other-model");
+        other.title = "其他模型会话".into();
+        other.messages.push(Message::user("其他问题"));
+        other.messages.push(Message::assistant("其他回答"));
+        app.store.save(&other).unwrap();
+
+        app.local_session = s1.clone();
+        app.refresh_local_sessions();
+        app.open_history_overlay();
+        assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 2);
+        assert_eq!(app.history_entries[app.history_selected].key, s1.id);
+        assert!(app.history_entries[app.history_selected].current);
+
+        // 切换会话：历史当前高亮跟随新会话
+        app.load_local_session(&s2.id);
+        assert_eq!(app.local_session.id, s2.id);
+        app.open_history_overlay();
+        assert_eq!(app.history_entries[app.history_selected].key, s2.id);
+        assert!(app.history_entries[app.history_selected].current);
+
+        // 从历史记录打开会话：当前会话与高亮跟随
+        let idx = app.history_entries.iter().position(|e| !e.is_new && e.key == s1.id).unwrap();
+        app.history_selected = idx;
+        app.apply_history_selection();
+        assert_eq!(app.local_session.id, s1.id);
+        app.open_history_overlay();
+        assert_eq!(app.history_entries[app.history_selected].key, s1.id);
+        assert!(app.history_entries[app.history_selected].current);
+
+        // 新建会话：历史高亮新建入口，没有当前旧会话
+        app.new_local_session();
+        app.open_history_overlay();
+        assert!(app.history_entries[app.history_selected].is_new);
+        assert!(app.history_entries.iter().all(|e| !e.current));
+
+        // 通过模型选择器切换模型：历史范围切换到新模型，当前会话跟随
+        app.strata_status.models = vec![
+            crate::strata::StrataModelInfo { id: active.clone(), ..Default::default() },
+            crate::strata::StrataModelInfo { id: "other-model".into(), ..Default::default() },
+        ];
+        app.open_model_picker();
+        let pos = app
+            .picker_entries
+            .iter()
+            .position(
+                |e| matches!(&e.selection, Some(PickerSelection::Local { model }) if model == "other-model"),
+            )
+            .expect("other-model option");
+        app.picker_selected = pos;
+        app.apply_picker_selection();
+        assert_eq!(app.active_model_id_for_history(), "other-model");
+        app.open_history_overlay();
+        assert!(app.history_entries.iter().any(|e| e.title == "其他模型会话"));
+        assert!(!app.history_entries.iter().any(|e| e.title == "会话一" || e.title == "会话二"));
+        // 切回原模型：原模型会话重新出现
+        app.open_model_picker();
+        let pos = app
+            .picker_entries
+            .iter()
+            .position(|e| matches!(&e.selection, Some(PickerSelection::Local { model }) if model == &active))
+            .expect("active model option");
+        app.picker_selected = pos;
+        app.apply_picker_selection();
+        assert_eq!(app.active_model_id_for_history(), active);
+        app.open_history_overlay();
+        assert!(app.history_entries.iter().any(|e| e.title == "会话一" || e.title == "会话二"));
+        assert!(!app.history_entries.iter().any(|e| e.title == "其他模型会话"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn project_path_settings_group_and_filter_sessions() {
         let (mut app, root) = test_app();
         let proj_a = root.join("projA").to_string_lossy().to_string();
@@ -4636,12 +4848,13 @@ mod tests {
 
         assert_eq!(app.project_entries.len(), 3);
         assert!(app.project_entries[0].all);
-        assert_eq!(app.project_entries[0].count, 3);
+        // 项目统计同样只包含当前模型（Strata）的会话，DSH 缓存不计入当前模型
+        assert_eq!(app.project_entries[0].count, 2);
         let a = app.project_entries.iter().find(|e| !e.all && e.path == proj_a).unwrap();
         assert_eq!(a.count, 1);
         assert!(!a.current);
         let b = app.project_entries.iter().find(|e| !e.all && e.path == proj_b).unwrap();
-        assert_eq!(b.count, 2);
+        assert_eq!(b.count, 1);
         assert!(b.current);
 
         // 项目选择器 → 按项目筛选历史（排除新建行）
@@ -4658,7 +4871,7 @@ mod tests {
         app.open_history_overlay();
         assert_eq!(app.history_project_filter, None);
         assert!(app.history_entries.iter().any(|e| e.is_new));
-        assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 3);
+        assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 2);
 
         // 在项目选择器中按 S 将项目设为当前会话项目
         app.open_project_overlay();
@@ -5062,6 +5275,13 @@ mod tests {
         app.local_session.messages.push(Message::user("p2 问题"));
         app.local_session.messages.push(Message::assistant("p2 回答"));
         app.save_local_session();
+        // 切换模型后 F3 历史只显示该模型的会话并高亮当前会话
+        app.open_history_overlay();
+        assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 1);
+        assert_eq!(app.history_entries[app.history_selected].key, app.local_session.id);
+        assert!(app.history_entries[app.history_selected].current);
+        assert!(app.history_entries[app.history_selected].detail.contains("mock-b"));
+        app.overlay = None;
 
         // Alt+, 回到 p1：项目/会话/消息保持独立
         app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));

@@ -547,6 +547,8 @@ impl App {
         self.sync_terminal_cwd();
         self.refresh_local_sessions();
         self.refresh_model_workspace_links();
+        self.history_project_filter = None;
+        self.refresh_history_entries_following_current();
         self.save_workspace_state();
         self.toast(ToastLevel::Info, format!("已切换模型：{}", target.display_name()));
     }

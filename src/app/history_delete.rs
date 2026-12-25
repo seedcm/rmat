@@ -453,7 +453,8 @@ mod tests {
         let mut app = test_app(&root);
         let proj = root.join("proj");
         std::fs::create_dir_all(proj.join(".rmat/sessions")).unwrap();
-        let mut session = Session::new("strata", "m");
+        let active_model = app.active_model_id_for_history();
+        let mut session = Session::new("strata", active_model);
         session.project_path = proj.to_string_lossy().to_string();
         session.messages.push(Message::user("hello"));
         app.store.save(&session).unwrap();
@@ -500,7 +501,8 @@ mod tests {
         std::fs::write(&source, "source").unwrap();
         let proj_str = proj.to_string_lossy().to_string();
         app.store.ensure_project(&proj_str).unwrap();
-        let mut session = Session::new("strata", "m");
+        let active_model = app.active_model_id_for_history();
+        let mut session = Session::new("strata", active_model);
         session.project_path = proj_str.clone();
         session.messages.push(Message::user("hello"));
         app.store.save(&session).unwrap();

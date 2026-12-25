@@ -352,6 +352,7 @@ impl App {
                     self.focus_first_thinking_on_open();
                 }
                 self.save_workspace_state();
+                self.refresh_history_entries_following_current();
             }
             AppEvent::DshLoadFailed(error) => {
                 self.dsh_loading_session = false;
@@ -367,6 +368,7 @@ impl App {
                     self.dsh_run_state = DshRunState::default();
                     self.dsh_loading_session = false;
                     self.save_workspace_state();
+                    self.refresh_history_entries_following_current();
                 } else {
                     self.handle_background_dsh_session_created(turn_seq, session_id);
                 }
@@ -460,7 +462,13 @@ impl App {
                 self.on_request_finished();
             }
             AppEvent::DshSelectModelDone { result } => match result {
-                Ok(sel) => self.toast(ToastLevel::Success, format!("DSH 会话模型已切换：{}", sel.display())),
+                Ok(sel) => {
+                    if self.dsh_active_session.is_some() {
+                        self.save_dsh_cache();
+                    }
+                    self.refresh_history_entries_following_current();
+                    self.toast(ToastLevel::Success, format!("DSH 会话模型已切换：{}", sel.display()));
+                }
                 Err(e) => self.toast(ToastLevel::Error, format!("切换 DSH 模型失败：{e}")),
             },
             AppEvent::DshCancelDone { session_id, result } => {
