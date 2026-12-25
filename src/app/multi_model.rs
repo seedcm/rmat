@@ -128,7 +128,7 @@ impl App {
         }
     }
 
-    fn workspace_project_path(&self, key: &str, backend: &BackendKind) -> String {
+    pub(crate) fn workspace_project_path(&self, key: &str, backend: &BackendKind) -> String {
         let active_key = self.active_model_key();
         if key == active_key {
             return self.active_project_for_model(backend);
@@ -148,7 +148,7 @@ impl App {
         String::new()
     }
 
-    fn model_is_running(&self, key: &str) -> bool {
+    pub(crate) fn model_is_running(&self, key: &str) -> bool {
         if self.model_runs.iter().any(|run| run.model_key == key && run.status == ModelRunStatus::Running) {
             return true;
         }

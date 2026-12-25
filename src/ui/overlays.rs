@@ -9,8 +9,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::span_width;
 use crate::app::{
-    App, BackendAction, COMMANDS, ConfirmMode, DeepSeekAccountCheckState, DshConnStatus, HistoryDeleteTarget,
-    LoginField, PickerEntry,
+    App, BackendAction, BackendEntry, COMMANDS, ConfirmMode, DeepSeekAccountCheckState, DshConnStatus,
+    HistoryDeleteTarget, LoginField, PickerEntry,
 };
 use crate::config::{
     BackendKind, ProviderKind, format_clock_secs, format_duration_ms, format_timestamp_secs, is_loopback_url,
@@ -274,7 +274,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_pair(
         &mut lines,
         "F2 或 /mode",
-        "后端与模型提供方选择（Strata / DSH / 自定义；A 输入 DeepSeek API Key、W 网页登录 DeepSeek 账号）",
+        "后端与模型提供方选择（按 本地/在线 分类：本地 Strata 与本地提供方、在线 DSH 与在线提供方；在线 DeepSeek 快捷连接：A 输入/更新 API Key、W 网页登录 DeepSeek 账号；每个后端只列一次，分类标题不可选）",
         p,
     );
     help_pair(
@@ -283,10 +283,30 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "历史聊天记录：仅显示当前模型（当前后端 + 模型）的会话，随模型/后端/会话切换自动更新范围与当前高亮；左侧列表 + 右侧内容预览，Enter 打开；x 删除选中会话本地所有历史与文件（弹出确认，Enter 确认 / Esc 取消），X 删除筛选/选中项目本地所有历史与文件",
         p,
     );
-    help_pair(&mut lines, "F4", "Strata 本地控制台（S 启动 / X 停止 / R 重启 / V 校验 / P 刷新）", p);
-    help_pair(&mut lines, "F5", "模型选择器；在线 DSH 模型可用 ←→ / Tab 切换思考档位", p);
-    help_pair(&mut lines, "F6", "在线 DSH 连接面板（未登录时打开登录表单）", p);
-    help_pair(&mut lines, "F7", "模型参数设置（自动按硬件推荐 / 手动调整 / A 重新自动检测）", p);
+    help_pair(
+        &mut lines,
+        "F4",
+        "本地后端控制台 · Strata 本地推理（S 启动 / X 停止 / R 重启 / V 校验 / P 刷新）；后端切换请用 F2",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "F5",
+        "全部模型选择（按 本地/在线 分类：本地 Strata、本地提供方、在线 DSH（含 ←→/Tab 思考档位）、在线提供方）；Enter 直接切换模型及对应后端/工作区",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "F6",
+        "在线后端控制台 · DSH（连接面板；未登录时打开登录表单；R 重连 / L 登录切换 / O 退出 / S 刷新会话 / N 新建会话；用量与余额请用 F8）",
+        p,
+    );
+    help_pair(
+        &mut lines,
+        "F7",
+        "模型参数设置（按 本地/在线/功能 分组：通用参数、本地 Strata 专属、本地硬件自动调参、在线参数说明；显示当前模型分类与在线 DSH 只读说明；自动推荐 / 手动调整 / A 重新自动检测）",
+        p,
+    );
     help_pair(&mut lines, "F8", "用量与余额：本会话 token、历史累计与在线模型余额", p);
     help_pair(
         &mut lines,
@@ -1251,7 +1271,7 @@ pub(super) fn draw_staged_attachments(frame: &mut Frame, app: &mut App, p: &Pale
 // ───────────────────────────── Strata 控制台 ─────────────────────────────
 
 pub(super) fn draw_strata(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 96, 28, "Strata 本地控制台", p.accent);
+    let modal = draw_modal(frame, p, 98, 30, "本地后端控制台 · Strata（本地推理）· F4", p.accent);
     let inner = modal.inner;
     if inner.height < 4 || inner.width < 24 {
         return;
@@ -1290,7 +1310,7 @@ pub(super) fn draw_strata(frame: &mut Frame, app: &mut App, p: &Palette) {
     lines.push(Line::from(vec![
         status_span,
         Span::styled(
-            "   本地推理服务：完全在本机运行，模型与数据不离开这台电脑".to_string(),
+            "   本地后端 · 本地内置推理：完全在本机运行，模型与数据不离开这台电脑".to_string(),
             Style::default().fg(p.muted).bg(p.panel),
         ),
     ]));
@@ -1857,16 +1877,10 @@ fn picker_total_rows(entries: &[PickerEntry]) -> usize {
 }
 
 pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let title = match &app.backend {
-        crate::config::BackendKind::Strata => "选择模型 · 本地 Strata".to_string(),
-        crate::config::BackendKind::Dsh => "选择模型 · 在线 DSH".to_string(),
-        crate::config::BackendKind::Provider(id) => {
-            format!("选择模型 · {}", app.find_provider(id).map(|p| p.name()).unwrap_or_else(|| id.clone()))
-        }
-    };
+    let title = "选择模型（全部模型 · 本地 / 在线分类）· F5".to_string();
     let rows_total = picker_total_rows(&app.picker_entries);
-    let wanted_h = if rows_total == 0 { 8 } else { (rows_total as u16 + 3).clamp(8, 46) };
-    let modal = draw_modal(frame, p, 94, wanted_h, &title, p.accent);
+    let wanted_h = if rows_total == 0 { 8 } else { (rows_total as u16 + 3).clamp(8, 52) };
+    let modal = draw_modal(frame, p, 98, wanted_h, &title, p.accent);
     let inner = modal.inner;
     if inner.height < 3 || inner.width < 24 {
         return;
@@ -1959,15 +1973,23 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
         lines.push(Line::from(second));
     }
     render_window(frame, content_rect, lines, p);
-    let footer =
-        footer_keys(&[("↑↓", "选择"), ("←→/Tab", "思考档位(DSH)"), ("Enter", "确认"), ("Esc", "取消")], p);
+    let footer = footer_keys(
+        &[
+            ("↑↓", "选择"),
+            ("←→/Tab", "DSH 思考档位"),
+            ("Enter", "切换模型/后端"),
+            ("F2", "后端分类"),
+            ("Esc", "取消"),
+        ],
+        p,
+    );
     frame.render_widget(Paragraph::new(footer), footer_rect);
 }
 
 // ───────────────────────────── 在线 DSH 面板 ─────────────────────────────
 
 pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 90, 25, "在线 DSH 连接面板", p.purple);
+    let modal = draw_modal(frame, p, 96, 28, "在线后端控制台 · DSH（DeepSeek Harness）· F6", p.purple);
     let inner = modal.inner;
     if inner.height < 4 || inner.width < 24 {
         return;
@@ -1998,7 +2020,10 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
     };
     lines.push(Line::from(vec![
         status_span,
-        Span::styled("   DeepSeek Harness Web · Remote API", Style::default().fg(p.muted).bg(p.panel)),
+        Span::styled(
+            "   在线后端 · DeepSeek Harness Web · Remote API",
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
     ]));
     if let DshConnStatus::Error(e) = &app.dsh_status {
         lines.extend(wrapped_line(
@@ -2115,7 +2140,7 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("O", "退出登录"),
             ("S", "刷新会话"),
             ("N", "新建会话"),
-            ("U", "用量余额"),
+            ("F8", "用量余额"),
             ("Esc", "关闭"),
         ],
         p,
@@ -2126,7 +2151,7 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
 // ───────────────────────────── 模型参数设置 ─────────────────────────────
 
 pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 98, 30, "模型参数设置 · 自动/手动", p.accent);
+    let modal = draw_modal(frame, p, 100, 36, "模型参数设置（本地 / 在线分类）· F7", p.accent);
     let inner = modal.inner;
     if inner.height < 8 || inner.width < 30 {
         return;
@@ -2135,7 +2160,68 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
     let content_h = inner.height.saturating_sub(1) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // 硬件摘要
+    // 当前模型与分类
+    let (class_label, class_color, model_detail) = match &app.backend {
+        BackendKind::Strata => (
+            "本地",
+            p.green,
+            format!(
+                "本地 Strata · {} · 内置推理；以下通用参数和本地 Strata 专属参数均生效",
+                app.effective_local_model()
+            ),
+        ),
+        BackendKind::Dsh => {
+            let model = app
+                .dsh_selected_model
+                .as_ref()
+                .map(|m| m.display())
+                .unwrap_or_else(|| "未选择模型".to_string());
+            (
+                "在线",
+                p.accent2,
+                format!(
+                    "在线 DSH · {model} · 采样/输出上限由 DSH 服务端管理；F5 选择模型与思考档位，F6 在线控制台管理连接"
+                ),
+            )
+        }
+        BackendKind::Provider(id) => {
+            let provider = app.find_provider(id);
+            let kind = provider.map(|pr| pr.config.kind).unwrap_or(ProviderKind::Online);
+            let name = provider.map(|pr| pr.name()).unwrap_or_else(|| id.clone());
+            let model = app.active_model_label();
+            if kind == ProviderKind::Local {
+                (
+                    "本地",
+                    p.green,
+                    format!("本地提供方 {name} · {model} · 通用参数生效；top_k/思考项仅发送给本地 Strata"),
+                )
+            } else {
+                (
+                    "在线",
+                    p.accent2,
+                    format!(
+                        "在线提供方 {name} · {model} · 通用参数生效；top_k/思考项仅发送给本地 Strata，DSH 由服务端管理"
+                    ),
+                )
+            }
+        }
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" 当前模型 ", Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" {class_label} "),
+            Style::default().fg(p.bg).bg(class_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}", app.backend_display_name()),
+            Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    for line in wrap_line(&model_detail, width) {
+        lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+    }
+
+    // 硬件摘要（本地自动调参依据）
     let hw_span = if app.hardware_ready {
         Span::styled(
             format!(" {} ", display_fit(&app.hardware.summary(), width.saturating_sub(10))),
@@ -2148,7 +2234,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
         )
     };
     lines.push(Line::from(vec![
-        Span::styled(" 硬件 ", Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::BOLD)),
+        Span::styled(" 本地硬件 ", Style::default().fg(p.muted).bg(p.panel).add_modifier(Modifier::BOLD)),
         hw_span,
     ]));
     if app.hardware_ready {
@@ -2168,17 +2254,13 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
         mode_span,
         Span::styled(
             if app.config.params.auto {
-                "  启动时按当前硬件推荐；手动修改任意项后自动切换为手动模式"
+                "  本地后端启动时按当前硬件推荐；手动修改任意项后自动切换为手动模式"
             } else {
                 "  当前值由你手动设置；按 A 可按当前硬件重新自动检测"
             },
             Style::default().fg(p.muted).bg(p.panel),
         ),
     ]));
-    lines.push(Line::from(Span::styled(
-        " 生效范围：本地 Strata 与自定义 OpenAI 兼容提供方；top_k、思考强度与思考预算仅发送给 Strata。在线 DSH 的采样由服务端管理（可在 F5 选择档位）。",
-        Style::default().fg(p.muted).bg(p.panel),
-    )));
     lines.push(Line::from(""));
 
     let params = &app.config.params;
@@ -2186,28 +2268,32 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
         (
             "温度 temperature".to_string(),
             format!("{:.2}", params.temperature),
-            "0.00–2.00 · 越高越发散；←→ 0.10，PgUp/PgDn 0.50",
+            "通用 · 本地/在线提供方 · 0.00–2.00 · ←→ 0.10，PgUp/PgDn 0.50",
         ),
-        ("top_p".to_string(), format!("{:.2}", params.top_p), "0.05–1.00 · 核采样；←→ 0.05，PgUp/PgDn 0.20"),
         (
-            "top_k".to_string(),
-            if params.top_k == 0 { "关闭（0）".to_string() } else { params.top_k.to_string() },
-            "0–64 · 0 表示不发送；仅本地 Strata 生效",
+            "top_p".to_string(),
+            format!("{:.2}", params.top_p),
+            "通用 · 本地/在线提供方 · 0.05–1.00 · ←→ 0.05，PgUp/PgDn 0.20",
         ),
         (
             "最大输出 tokens".to_string(),
             params.max_tokens.to_string(),
-            "64–65536 · max_tokens；←→ 128，PgUp/PgDn 1024",
+            "通用 · 本地/在线提供方 max_tokens 64–65536 · ←→ 128，PgUp/PgDn 1024",
         ),
         (
             "上下文预算".to_string(),
             format!("{} tokens", params.context_budget),
-            "1024–524288 · 历史裁剪与 prompt 预算；同时参考服务端上下文上限",
+            "通用 · 本地/在线提供方历史裁剪与 prompt 预算（DSH 由服务端管理）",
+        ),
+        (
+            "top_k".to_string(),
+            if params.top_k == 0 { "关闭（0）".to_string() } else { params.top_k.to_string() },
+            "仅本地 Strata · 0–64 · 0 表示不发送",
         ),
         (
             "思考强度".to_string(),
             params.effort_label().to_string(),
-            "auto / off / low / high / xhigh · ←→ 循环；仅 Strata 发送 reasoning_effort",
+            "仅本地 Strata 参数 · auto/off/low/high/xhigh · ←→ 循环；在线 DSH 档位在 F5 切换",
         ),
         (
             "思考预算".to_string(),
@@ -2216,15 +2302,30 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
             } else {
                 format!("{} tokens", params.reasoning_budget)
             },
-            "0–65536 · 0 不发送；仅 Strata 发送 reasoning_budget_tokens",
+            "仅本地 Strata · 0–65536 · 0 不发送 reasoning_budget_tokens",
         ),
         (
             "自动调参".to_string(),
             if params.auto { "开启".to_string() } else { "关闭（手动）".to_string() },
-            "Enter / Space 切换；按 A 立即按当前硬件推荐覆盖",
+            "仅本地后端 · Enter / Space 切换；按 A 立即按当前硬件推荐覆盖",
         ),
     ];
+    let section = |lines: &mut Vec<Line<'static>>, title: &str| {
+        lines.push(Line::from(Span::styled(
+            format!("▸ {title}"),
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+    };
     for (idx, (label, value, hint)) in rows.iter().enumerate() {
+        match idx {
+            0 => section(
+                &mut lines,
+                "通用参数 · 本地 Strata / 本地与在线自定义提供方（在线 DSH 由服务端管理）",
+            ),
+            4 => section(&mut lines, "本地 Strata 专属 · top_k / 思考强度 / 思考预算（仅发送给本地 Strata）"),
+            7 => section(&mut lines, "本地硬件自动调参 · 仅本地后端（在线模型不自动覆盖）"),
+            _ => {}
+        }
         let selected = idx == app.params_selected;
         let bg = if selected { p.panel_alt } else { p.panel };
         let marker_color = if selected { p.accent } else { p.border };
@@ -2260,8 +2361,43 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
         lines.push(Line::from(spans));
     }
     lines.push(Line::from(""));
+    section(&mut lines, "在线参数说明（只读）");
+    let online_note = match &app.backend {
+        BackendKind::Dsh => {
+            let model = app
+                .dsh_selected_model
+                .as_ref()
+                .map(|m| m.display())
+                .unwrap_or_else(|| "未选择模型".to_string());
+            format!(
+                "当前在线 DSH：{model}。采样参数、输出上限由 DSH 服务端管理；模型与思考档位在 F5 选择，连接/账号/权限在 F6 查看。"
+            )
+        }
+        BackendKind::Provider(id) => {
+            let provider = app.find_provider(id);
+            match provider {
+                Some(pr) if pr.config.kind == ProviderKind::Online => format!(
+                    "当前在线提供方 {}：温度 {:.2} · top_p {:.2} · max_tokens {} · context_budget {} tokens；top_k/思考项仅本地 Strata 生效。",
+                    pr.name(),
+                    params.temperature,
+                    params.top_p,
+                    params.max_tokens,
+                    params.context_budget
+                ),
+                _ => "当前为本地提供方：通用参数与本地 Strata 专属标记见上方；在线 DSH/在线提供方在 F2 切换。".to_string(),
+            }
+        }
+        BackendKind::Strata => {
+            "当前为本地 Strata：通用参数与本地 Strata 专属参数生效。在线 DSH 由服务端管理参数（F5 选择模型/档位，F6 连接）；在线提供方使用通用参数。"
+                .to_string()
+        }
+    };
+    for line in wrap_line(&online_note, width) {
+        lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
+    }
+    lines.push(Line::from(""));
     for line in wrap_line(
-        "提示：上下文预算 = prompt 与历史消息的 token 估算上限；RMAT 会保留最近对话并自动裁剪更早的消息，为 max_tokens 预留输出空间。DSH 会话的 token 用量与余额可在 F8 查看。",
+        "提示：上下文预算 = prompt 与历史消息的 token 估算上限；本地/自定义提供方会保留最近对话并自动裁剪更早消息，为 max_tokens 预留输出空间。DSH 会话的 token 用量与余额可在 F8 查看。",
         width,
     ) {
         lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -2276,7 +2412,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("↑↓", "选择"),
             ("←→", "调整"),
             ("PgUp/PgDn", "大步"),
-            ("A", "自动检测"),
+            ("A", "本地自动检测"),
             ("Space", "自动开关"),
             ("Esc", "关闭"),
         ],
@@ -2619,28 +2755,31 @@ fn provider_balance_lines(app: &App, id: &str, p: &Palette, width: usize) -> Vec
 // ───────────────────────────── 后端与模型提供方选择 ─────────────────────────────
 
 pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let entries_len = app.backend_entries.len().max(1);
-    let wanted_h = (1 + entries_len as u16 * 3 + 3).clamp(12, 54);
-    let modal = draw_modal(frame, p, 104, wanted_h, "后端与模型提供方 · F2", p.accent);
+    let rows_total: usize = app.backend_entries.iter().map(|e| if e.header { 2 } else { 3 }).sum();
+    let wanted_h = (2 + rows_total as u16 + 2).clamp(12, 56);
+    let modal = draw_modal(frame, p, 104, wanted_h, "后端与模型提供方（本地 / 在线分类）· F2", p.accent);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 30 {
         return;
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
-    let header_h = 1usize;
+    let header_h = 2usize.min(content_h.saturating_sub(1));
     let list_h = content_h.saturating_sub(header_h);
     let header_rect = Rect::new(inner.x, inner.y, inner.width, header_h as u16);
     let list_rect = Rect::new(inner.x, inner.y + header_h as u16, inner.width, list_h as u16);
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
 
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "选择后端 / 模型提供方 · 按 A 输入 DeepSeek API Key 快速连接 · 按 W 网页登录 DeepSeek 账号 · 自定义模型见 config.toml [[providers]]",
-            Style::default().fg(p.muted).bg(p.panel),
-        )),
-        header_rect,
+    let header_lines = wrap_line(
+        "按 本地 / 在线 分类显示后端与提供方 · Enter 切换/打开 · A 更新 DeepSeek API Key · W 账号网页登录 · R 重新探测 · 自定义模型见 config.toml [[providers]]",
+        width,
     );
+    for (i, line) in header_lines.into_iter().take(header_h).enumerate() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))),
+            Rect::new(header_rect.x, header_rect.y + i as u16, header_rect.width, 1),
+        );
+    }
 
     if app.backend_entries.is_empty() {
         frame.render_widget(
@@ -2648,18 +2787,58 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
             list_rect,
         );
     } else {
-        let len = app.backend_entries.len();
-        let sel = app.backend_selected.min(len - 1);
-        let visible = (list_h / 3).max(1);
-        let mut start = app.backend_scroll.min(len - 1);
-        if sel < start {
-            start = sel;
-        } else if sel >= start + visible {
-            start = sel + 1 - visible;
+        let entries: Vec<BackendEntry> = app.backend_entries.clone();
+        let len = entries.len();
+        let row_off: Vec<usize> = entries.iter().map(|e| if e.header { 2 } else { 3 }).collect();
+        let mut sel = app.backend_selected.min(len - 1);
+        if entries[sel].header {
+            sel = entries
+                .iter()
+                .enumerate()
+                .skip(sel)
+                .find(|(_, e)| !e.header)
+                .or_else(|| entries.iter().enumerate().rev().find(|(_, e)| !e.header))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
         }
+        let mut start = app.backend_scroll.min(len - 1);
+        for _ in 0..len {
+            if sel < start {
+                start = sel;
+                continue;
+            }
+            let rows: usize = row_off[start..=sel].iter().sum();
+            if rows > list_h && start < sel {
+                start += 1;
+                continue;
+            }
+            break;
+        }
+        app.backend_selected = sel;
         app.backend_scroll = start;
         let mut lines: Vec<Line<'static>> = Vec::new();
-        for (idx, entry) in app.backend_entries.iter().enumerate().skip(start).take(visible) {
+        let mut used_rows = 0usize;
+        for (idx, entry) in entries.iter().enumerate().skip(start) {
+            let need = row_off[idx];
+            if used_rows + need > list_h && !lines.is_empty() {
+                break;
+            }
+            used_rows += need;
+            if entry.header {
+                if !lines.is_empty() {
+                    lines.push(Line::from(""));
+                }
+                let mut row = vec![
+                    Span::styled("─ ", Style::default().fg(p.border).bg(p.panel)),
+                    Span::styled(
+                        display_fit(&entry.title, width.saturating_sub(4)),
+                        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                fill_row_bg(&mut row, width, p.panel);
+                lines.push(Line::from(row));
+                continue;
+            }
             let selected = idx == sel;
             let bg = if selected { p.panel_alt } else { p.panel };
             let accent = match entry.action {
@@ -2668,7 +2847,7 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
                 BackendAction::Switch => match &entry.kind {
                     BackendKind::Strata => p.accent,
                     BackendKind::Dsh => p.purple,
-                    BackendKind::Provider(id) => match app.find_provider(id) {
+                    BackendKind::Provider(id) => match app.find_provider(id.as_str()) {
                         Some(pr) if pr.config.kind == ProviderKind::Online => p.accent2,
                         _ => p.green,
                     },
@@ -2718,10 +2897,10 @@ pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
         Paragraph::new(footer_keys(
             &[
                 ("↑↓", "选择"),
-                ("Enter", "选择/打开"),
-                ("A", "DeepSeek API Key"),
-                ("W", "账号网页登录"),
-                ("R", "重新探测"),
+                ("Enter", "切换/打开"),
+                ("A", "API Key"),
+                ("W", "账号登录"),
+                ("R", "刷新"),
                 ("Esc", "关闭"),
             ],
             p,

@@ -1417,7 +1417,6 @@ impl App {
                 self.overlay = None;
                 self.new_dsh_session();
             }
-            KeyCode::Char('u') | KeyCode::Char('U') => self.open_usage_overlay(),
             _ => {}
         }
     }
@@ -1435,20 +1434,16 @@ impl App {
             KeyCode::Home if self.params_selected <= 6 => self.set_param_boundary(false),
             KeyCode::End if self.params_selected <= 6 => self.set_param_boundary(true),
             KeyCode::Char('a') | KeyCode::Char('A') => self.apply_auto_params(true),
-            KeyCode::Left | KeyCode::Char('h') if self.params_selected <= 5 => {
-                if self.params_selected == 5 {
-                    self.adjust_param_row(5, -1, false);
-                } else {
-                    self.adjust_param_row(self.params_selected, -1, false);
-                }
+            KeyCode::Left | KeyCode::Char('h') if self.params_selected <= 6 => {
+                self.adjust_param_row(self.params_selected, -1, false);
             }
-            KeyCode::Right | KeyCode::Char('l') if self.params_selected <= 5 => {
+            KeyCode::Right | KeyCode::Char('l') if self.params_selected <= 6 => {
                 self.adjust_param_row(self.params_selected, 1, false);
             }
-            KeyCode::PageUp if self.params_selected <= 6 && self.params_selected != 5 => {
+            KeyCode::PageUp if self.params_selected <= 6 => {
                 self.adjust_param_row(self.params_selected, -1, true);
             }
-            KeyCode::PageDown if self.params_selected <= 6 && self.params_selected != 5 => {
+            KeyCode::PageDown if self.params_selected <= 6 => {
                 self.adjust_param_row(self.params_selected, 1, true);
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
@@ -1483,12 +1478,12 @@ impl App {
             (0, true) => p.temperature = 2.0,
             (1, false) => p.top_p = 0.05,
             (1, true) => p.top_p = 1.0,
-            (2, false) => p.top_k = 0,
-            (2, true) => p.top_k = 64,
-            (3, false) => p.max_tokens = 64,
-            (3, true) => p.max_tokens = 65_536,
-            (4, false) => p.context_budget = 1024,
-            (4, true) => p.context_budget = 524_288,
+            (2, false) => p.max_tokens = 64,
+            (2, true) => p.max_tokens = 65_536,
+            (3, false) => p.context_budget = 1024,
+            (3, true) => p.context_budget = 524_288,
+            (4, false) => p.top_k = 0,
+            (4, true) => p.top_k = 64,
             (5, false) => p.reasoning_effort = "auto".to_string(),
             (5, true) => p.reasoning_effort = "xhigh".to_string(),
             (6, false) => p.reasoning_budget = 0,
@@ -1513,24 +1508,60 @@ impl App {
     }
 
     pub(crate) fn handle_backends_key(&mut self, key: KeyEvent) {
+        let selectable = |entries: &[BackendEntry], from: usize, delta: isize| -> usize {
+            if entries.is_empty() {
+                return 0;
+            }
+            let mut idx = from.min(entries.len() - 1) as isize;
+            let step = if delta < 0 { -1 } else { 1 };
+            let mut remaining = delta.abs().max(1);
+            while remaining > 0 {
+                let mut next = idx + step;
+                let mut found = None;
+                while next >= 0 && (next as usize) < entries.len() {
+                    if !entries[next as usize].header {
+                        found = Some(next);
+                        break;
+                    }
+                    next += step;
+                }
+                match found {
+                    Some(n) => {
+                        idx = n;
+                        remaining -= 1;
+                    }
+                    None => break,
+                }
+            }
+            idx.max(0) as usize
+        };
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
             KeyCode::Up | KeyCode::Char('k') => {
-                self.backend_selected = self.backend_selected.saturating_sub(1);
+                self.backend_selected = selectable(&self.backend_entries, self.backend_selected, -1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.backend_selected + 1 < self.backend_entries.len() {
-                    self.backend_selected += 1;
-                }
+                self.backend_selected = selectable(&self.backend_entries, self.backend_selected, 1);
             }
-            KeyCode::PageUp => self.backend_selected = self.backend_selected.saturating_sub(5),
+            KeyCode::PageUp => {
+                self.backend_selected = selectable(&self.backend_entries, self.backend_selected, -5);
+            }
             KeyCode::PageDown => {
-                if !self.backend_entries.is_empty() {
-                    self.backend_selected = (self.backend_selected + 5).min(self.backend_entries.len() - 1);
-                }
+                self.backend_selected = selectable(&self.backend_entries, self.backend_selected, 5);
+            }
+            KeyCode::Home => {
+                self.backend_selected = self.backend_entries.iter().position(|e| !e.header).unwrap_or(0);
+            }
+            KeyCode::End => {
+                self.backend_selected = self.backend_entries.iter().rposition(|e| !e.header).unwrap_or(0);
             }
             KeyCode::Enter => {
-                let Some(entry) = self.backend_entries.get(self.backend_selected).cloned() else { return };
+                let Some(entry) = self.backend_entries.get(self.backend_selected).cloned() else {
+                    return;
+                };
+                if entry.header {
+                    return;
+                }
                 match entry.action {
                     BackendAction::DeepSeekApiKey => {
                         self.overlay = None;
@@ -1556,11 +1587,12 @@ impl App {
                 self.spawn_strata_probe();
                 self.spawn_providers_discover();
                 self.rebuild_backend_entries();
-                self.toast(ToastLevel::Info, "正在重新探测 Strata 与模型提供方…");
+                self.toast(ToastLevel::Info, "正在重新探测本地 Strata 与在线/本地模型提供方…");
             }
             _ => {}
         }
     }
+
     // ───────────────────────────── 权限弹层 ─────────────────────────────
 
     pub(crate) fn handle_permissions_key(&mut self, key: KeyEvent) {

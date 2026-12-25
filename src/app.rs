@@ -715,6 +715,8 @@ pub struct BackendEntry {
     pub title: String,
     pub detail: String,
     pub current: bool,
+    /// 分类标题行（不可选择，仅用于本地/在线/功能分区显示）。
+    pub header: bool,
 }
 
 /// 排队等待执行的用户需求。
@@ -2071,19 +2073,19 @@ impl App {
                 p.auto = false;
             }
             2 => {
-                let step = if big { 8 } else { 1 };
-                p.top_k = (p.top_k as i32 + delta * step).clamp(0, 64) as u32;
-                p.auto = false;
-            }
-            3 => {
                 let step = if big { 1024 } else { 128 };
                 p.max_tokens = (p.max_tokens as i64 + delta as i64 * step).clamp(64, 65_536) as u32;
                 p.auto = false;
             }
-            4 => {
+            3 => {
                 let step = if big { 8192 } else { 1024 };
                 p.context_budget =
                     (p.context_budget as i64 + delta as i64 * step).clamp(1024, 524_288) as u32;
+                p.auto = false;
+            }
+            4 => {
+                let step = if big { 8 } else { 1 };
+                p.top_k = (p.top_k as i32 + delta * step).clamp(0, 64) as u32;
                 p.auto = false;
             }
             5 => {
@@ -2295,20 +2297,122 @@ impl App {
 
     pub(crate) fn open_backend_overlay(&mut self) {
         self.rebuild_backend_entries();
-        self.backend_selected = self.backend_entries.iter().position(|e| e.current).unwrap_or(0);
+        self.backend_selected = self
+            .backend_entries
+            .iter()
+            .position(|e| !e.header && e.current)
+            .or_else(|| self.backend_entries.iter().position(|e| !e.header))
+            .unwrap_or(0);
         self.backend_scroll = 0;
         self.overlay = Some(OverlayKind::Backends);
     }
 
     pub(crate) fn rebuild_backend_entries(&mut self) {
         let mut entries = Vec::new();
+        let header = |title: &str| BackendEntry {
+            kind: BackendKind::Strata,
+            action: BackendAction::Switch,
+            title: title.to_string(),
+            detail: String::new(),
+            current: false,
+            header: true,
+        };
+        let make_provider_entry = |app: &Self, p: &crate::providers::ProviderState| {
+            let key = BackendKind::Provider(p.id().to_string());
+            let model = app.effective_provider_model(p).unwrap_or_else(|| "未选择".to_string());
+            let kind_label = match p.config.kind {
+                ProviderKind::Local => "本地提供方",
+                ProviderKind::Online => "在线提供方",
+            };
+            let mut detail = format!("{kind_label} · {} · 模型 {}", p.status_line(), model);
+            if p.config.kind == ProviderKind::Online {
+                detail.push_str(&format!(" · key {}", p.config.masked_api_key()));
+            }
+            BackendEntry {
+                kind: key.clone(),
+                action: BackendAction::Switch,
+                title: p.name().to_string(),
+                detail: format!("{} · {}", detail, p.config.base_url),
+                current: app.backend == key,
+                header: false,
+            }
+        };
+
+        // 1) 本地后端：Strata 内置推理 + 本地提供方
+        entries.push(header("本地后端 · Local（内置推理 / 本地提供方）"));
+        let strata_status = if self.strata_status.reachable {
+            format!("运行中 · {}", self.effective_local_model())
+        } else {
+            format!("{} · {}", self.strata_lifecycle.label(), self.effective_local_model())
+        };
+        entries.push(BackendEntry {
+            kind: BackendKind::Strata,
+            action: BackendAction::Switch,
+            title: "本地 Strata".to_string(),
+            detail: format!(
+                "本地内置推理 · {strata_status} · 地址 {} · F4 本地控制台",
+                self.strata.effective_base_url
+            ),
+            current: self.backend == BackendKind::Strata,
+            header: false,
+        });
+        for p in self.providers.iter().filter(|p| p.config.kind == ProviderKind::Local) {
+            entries.push(make_provider_entry(self, p));
+        }
+
+        // 2) 在线后端：DSH 在线模型网关 + 在线提供方
+        entries.push(header("在线后端 · Online（在线 DSH / 在线提供方）"));
+        let dsh_detail = match (&self.dsh_account, &self.dsh_status) {
+            (Some(a), DshConnStatus::Connected) => {
+                let login = match &self.deepseek_account_check {
+                    DeepSeekAccountCheckState::LoggedIn { .. } => " · DeepSeek 账号已登录",
+                    DeepSeekAccountCheckState::Checking => " · 检测账号登录中…",
+                    DeepSeekAccountCheckState::Failed(_) => " · 账号检测未通过",
+                    DeepSeekAccountCheckState::Unknown => "",
+                };
+                format!(
+                    "在线 DeepSeek Harness · 已连接{login} · {} · {} 个会话 · F6 在线控制台",
+                    a.display_url(),
+                    self.dsh_sessions.len()
+                )
+            }
+            (Some(a), status) => {
+                format!("在线 DeepSeek Harness · {} · {} · F6 在线控制台", status.label(), a.display_url())
+            }
+            (None, _) => "在线 DeepSeek Harness · 未登录（Enter 后登录）· F6 在线控制台".to_string(),
+        };
+        entries.push(BackendEntry {
+            kind: BackendKind::Dsh,
+            action: BackendAction::Switch,
+            title: "在线 DSH".to_string(),
+            detail: dsh_detail,
+            current: self.backend == BackendKind::Dsh,
+            header: false,
+        });
+        for p in self.providers.iter().filter(|p| p.config.kind == ProviderKind::Online) {
+            entries.push(make_provider_entry(self, p));
+        }
+
+        // 3) 在线 DeepSeek 快捷连接（与后端列表分组显示，避免与在线提供方/DSH 混淆）
+        entries.push(header("在线 DeepSeek · 快捷连接（API Key / 账号网页登录）"));
+        let has_deepseek_api = self.config.providers.iter().any(|p| p.is_deepseek());
         entries.push(BackendEntry {
             kind: BackendKind::Strata,
             action: BackendAction::DeepSeekApiKey,
-            title: "＋ DeepSeek API Key 快速连接".to_string(),
-            detail: "只需输入 API Key · 自动创建 DeepSeek 官方提供方并连接（AES-256-GCM 加密保存）"
-                .to_string(),
+            title: if has_deepseek_api {
+                "更新 DeepSeek API Key".to_string()
+            } else {
+                "＋ DeepSeek API Key 快速连接".to_string()
+            },
+            detail: if has_deepseek_api {
+                "DeepSeek 官方在线 API 提供方已配置 · Enter/A 更新 API Key（AES-256-GCM 加密保存）"
+                    .to_string()
+            } else {
+                "只需输入 API Key · 自动创建 DeepSeek 官方在线提供方并连接（AES-256-GCM 加密保存）"
+                    .to_string()
+            },
             current: false,
+            header: false,
         });
         let (account_title, account_detail) = match &self.deepseek_account_check {
             DeepSeekAccountCheckState::LoggedIn { model, .. } => {
@@ -2336,7 +2440,7 @@ impl App {
             ),
             DeepSeekAccountCheckState::Unknown => (
                 "＋ DeepSeek 账号网页登录".to_string(),
-                "浏览器打开 DeepSeek 平台登录页（用户名/密码/验证码）· 登录后自动检测账号访问与模型运行，通过后显示已登录（复用本机 DSH）"
+                "浏览器打开 DeepSeek 平台登录页（用户名/密码/验证码）· 登录后自动检测访问与模型运行，通过后显示已登录（复用本机 DSH）"
                     .to_string(),
             ),
         };
@@ -2346,62 +2450,18 @@ impl App {
             title: account_title,
             detail: account_detail,
             current: false,
+            header: false,
         });
-        let strata_status = if self.strata_status.reachable {
-            format!("运行中 · {}", self.effective_local_model())
-        } else {
-            format!("{} · {}", self.strata_lifecycle.label(), self.effective_local_model())
-        };
-        entries.push(BackendEntry {
-            kind: BackendKind::Strata,
-            action: BackendAction::Switch,
-            title: "本地 Strata".to_string(),
-            detail: format!("内置本地推理 · {strata_status} · 地址 {}", self.strata.effective_base_url),
-            current: self.backend == BackendKind::Strata,
-        });
-        let dsh_detail = match (&self.dsh_account, &self.dsh_status) {
-            (Some(a), DshConnStatus::Connected) => {
-                let login = match &self.deepseek_account_check {
-                    DeepSeekAccountCheckState::LoggedIn { .. } => " · DeepSeek 账号已登录",
-                    DeepSeekAccountCheckState::Checking => " · 检测账号登录中…",
-                    DeepSeekAccountCheckState::Failed(_) => " · 账号检测未通过",
-                    DeepSeekAccountCheckState::Unknown => "",
-                };
-                format!(
-                    "DeepSeek Harness · 已连接{login} · {} · {} 个会话",
-                    a.display_url(),
-                    self.dsh_sessions.len()
-                )
-            }
-            (Some(a), status) => {
-                format!("DeepSeek Harness · {} · {}", status.label(), a.display_url())
-            }
-            (None, _) => "DeepSeek Harness · 未登录（Enter 后登录）".to_string(),
-        };
-        entries.push(BackendEntry {
-            kind: BackendKind::Dsh,
-            action: BackendAction::Switch,
-            title: "在线 DSH".to_string(),
-            detail: dsh_detail,
-            current: self.backend == BackendKind::Dsh,
-        });
-        for p in &self.providers {
-            let key = BackendKind::Provider(p.id().to_string());
-            let model = self.effective_provider_model(p).unwrap_or_else(|| "未选择".to_string());
-            let mut detail = format!("{} · {} · 模型 {}", p.config.kind.label(), p.status_line(), model);
-            if p.config.kind == ProviderKind::Online {
-                detail.push_str(&format!(" · key {}", p.config.masked_api_key()));
-            }
-            entries.push(BackendEntry {
-                kind: key.clone(),
-                action: BackendAction::Switch,
-                title: p.name(),
-                detail: format!("{} · {}", detail, p.config.base_url),
-                current: self.backend == key,
-            });
-        }
+
         self.backend_entries = entries;
-        if self.backend_selected >= self.backend_entries.len() {
+        if self.backend_entries.iter().any(|e| e.header) {
+            // 选择光标始终停在可选择条目；避免落在分类标题上。
+            if self.backend_selected >= self.backend_entries.len()
+                || self.backend_entries[self.backend_selected].header
+            {
+                self.backend_selected = self.backend_entries.iter().position(|e| !e.header).unwrap_or(0);
+            }
+        } else if self.backend_selected >= self.backend_entries.len() {
             self.backend_selected = self.backend_entries.len().saturating_sub(1);
         }
     }
@@ -3786,11 +3846,7 @@ impl App {
         if !self.picker_entries.iter().any(|e| !e.header) {
             self.toast(
                 ToastLevel::Warn,
-                match &self.backend {
-                    BackendKind::Strata => "没有可用的本地模型：请先启动 Strata 服务（F4），再按 P 刷新",
-                    BackendKind::Dsh => "没有可用的 DSH 模型：请先登录并连接在线 DSH",
-                    BackendKind::Provider(_) => "该提供方没有可用模型：请检查配置、API key 或按 F2 重新探测",
-                },
+                "没有可用的本地或在线模型：请检查后端连接/配置（F2 后端 · F4 本地 Strata · F6 在线 DSH）",
             );
             return;
         }
@@ -3817,117 +3873,172 @@ impl App {
             efforts: Vec::new(),
             effort_index: None,
         };
-        match &self.backend {
-            BackendKind::Strata => {
-                entries.push(header("本地 Strata 模型".to_string()));
-                let current = self.effective_local_model();
-                for id in self.local_model_options() {
-                    let detail = match self.local_model_context(&id) {
-                        Some(ctx) => format!("上下文 {ctx} tokens · 本地推理"),
-                        None => "本地模型（服务未运行时可先选择）".to_string(),
+
+        // 1) 本地模型：Strata 内置推理
+        entries.push(header("本地模型 · Strata 内置推理".to_string()));
+        let local_current = self.effective_local_model();
+        for id in self.local_model_options() {
+            let detail = match self.local_model_context(&id) {
+                Some(ctx) => format!("本地推理 · 上下文 {ctx} tokens"),
+                None => "本地推理 · 服务未运行时可先选择，启动 Strata 后生效".to_string(),
+            };
+            entries.push(PickerEntry {
+                header: false,
+                title: id.clone(),
+                base_detail: detail.clone(),
+                detail,
+                current: self.backend == BackendKind::Strata && id == local_current,
+                selection: Some(PickerSelection::Local { model: id }),
+                efforts: Vec::new(),
+                effort_index: None,
+            });
+        }
+
+        // 2) 本地模型：本地自定义提供方
+        for p in self.providers.iter().filter(|p| p.config.kind == ProviderKind::Local) {
+            if p.models.is_empty() {
+                continue;
+            }
+            entries.push(header(format!("本地模型 · 提供方 {} · {}", p.name(), p.config.base_url)));
+            let current = self.effective_provider_model(p);
+            let kind_key = BackendKind::Provider(p.id().to_string());
+            let mut seen = HashSet::new();
+            for m in &p.models {
+                if !seen.insert(m.id.clone()) {
+                    continue;
+                }
+                let detail = match m.context_length {
+                    Some(ctx) => format!(
+                        "本地提供方 · {} · 上下文 {ctx} tokens · {}",
+                        p.status_line(),
+                        p.config.base_url
+                    ),
+                    None => format!("本地提供方 · {} · {}", p.status_line(), p.config.base_url),
+                };
+                entries.push(PickerEntry {
+                    header: false,
+                    title: m.id.clone(),
+                    base_detail: detail.clone(),
+                    detail,
+                    current: self.backend == kind_key && current.as_deref() == Some(m.id.as_str()),
+                    selection: Some(PickerSelection::Provider {
+                        provider_id: p.id().to_string(),
+                        model: m.id.clone(),
+                    }),
+                    efforts: Vec::new(),
+                    effort_index: None,
+                });
+            }
+        }
+
+        // 3) 在线模型：在线 DSH（DeepSeek Harness）
+        if let Some(catalog) = &self.dsh_catalog {
+            for group in &catalog.groups {
+                if group.models.is_empty() {
+                    continue;
+                }
+                let group_title = if group.name == group.id {
+                    group.id.clone()
+                } else {
+                    format!("{}  ·  {}", group.name, group.id)
+                };
+                entries.push(header(format!("在线模型 · DSH · {group_title}")));
+                let mut seen = HashSet::new();
+                for m in &group.models {
+                    if !seen.insert(m.id.clone()) {
+                        continue;
+                    }
+                    let mut base_detail = format!("在线 DSH · {}", m.id);
+                    if let Some(desc) = &m.description {
+                        base_detail.push_str(" · ");
+                        base_detail.push_str(desc);
+                    }
+                    let active_effort = self
+                        .dsh_selected_model
+                        .as_ref()
+                        .filter(|s| {
+                            self.backend == BackendKind::Dsh && s.provider == group.id && s.model == m.id
+                        })
+                        .and_then(|s| s.reasoning_effort.clone());
+                    let effort_index = if m.efforts.is_empty() {
+                        None
+                    } else {
+                        let wanted = active_effort.as_ref().or(m.default_effort.as_ref());
+                        Some(wanted.and_then(|d| m.efforts.iter().position(|e| e == d)).unwrap_or(0))
                     };
+                    let chosen_effort =
+                        effort_index.map(|i| m.efforts[i].clone()).or_else(|| m.default_effort.clone());
+                    let mut detail = base_detail.clone();
+                    if let Some(idx) = effort_index {
+                        detail.push_str(&format!(
+                            " · 思考档位: {}（当前 {}）",
+                            m.efforts.join("/"),
+                            m.efforts[idx]
+                        ));
+                    }
+                    let selection = DshModelSelection {
+                        provider: group.id.clone(),
+                        model: m.id.clone(),
+                        reasoning_effort: chosen_effort,
+                    };
+                    let is_current = self.backend == BackendKind::Dsh
+                        && self
+                            .dsh_selected_model
+                            .as_ref()
+                            .is_some_and(|s| s.provider == group.id && s.model == m.id);
                     entries.push(PickerEntry {
                         header: false,
-                        title: id.clone(),
-                        base_detail: detail.clone(),
+                        title: format!("{}  [{}]", m.name, m.id),
                         detail,
-                        current: id == current,
-                        selection: Some(PickerSelection::Local { model: id }),
-                        efforts: Vec::new(),
-                        effort_index: None,
+                        base_detail,
+                        selection: Some(PickerSelection::Dsh { selection }),
+                        current: is_current,
+                        efforts: m.efforts.clone(),
+                        effort_index,
                     });
                 }
             }
-            BackendKind::Dsh => {
-                if let Some(catalog) = &self.dsh_catalog {
-                    for group in &catalog.groups {
-                        let header_title = if group.name == group.id {
-                            group.id.clone()
-                        } else {
-                            format!("{}  ·  {}", group.name, group.id)
-                        };
-                        entries.push(header(header_title));
-                        for m in &group.models {
-                            let mut base_detail = m.id.clone();
-                            if let Some(desc) = &m.description {
-                                base_detail.push_str(" · ");
-                                base_detail.push_str(desc);
-                            }
-                            let effort_index = if m.efforts.is_empty() {
-                                None
-                            } else {
-                                Some(
-                                    m.default_effort
-                                        .as_ref()
-                                        .and_then(|d| m.efforts.iter().position(|e| e == d))
-                                        .unwrap_or(0),
-                                )
-                            };
-                            let chosen_effort = effort_index
-                                .map(|i| m.efforts[i].clone())
-                                .or_else(|| m.default_effort.clone());
-                            let mut detail = base_detail.clone();
-                            if let Some(idx) = effort_index {
-                                detail.push_str(&format!(
-                                    " · 思考档位: {}（当前 {}）",
-                                    m.efforts.join("/"),
-                                    m.efforts[idx]
-                                ));
-                            }
-                            let selection = DshModelSelection {
-                                provider: group.id.clone(),
-                                model: m.id.clone(),
-                                reasoning_effort: chosen_effort,
-                            };
-                            let is_current = self
-                                .dsh_selected_model
-                                .as_ref()
-                                .is_some_and(|s| s.provider == group.id && s.model == m.id);
-                            entries.push(PickerEntry {
-                                header: false,
-                                title: format!("{}  [{}]", m.name, m.id),
-                                detail,
-                                base_detail,
-                                selection: Some(PickerSelection::Dsh { selection }),
-                                current: is_current,
-                                efforts: m.efforts.clone(),
-                                effort_index,
-                            });
-                        }
-                    }
-                }
+        } else {
+            entries.push(header("在线模型 · DSH · 尚未连接（按 F6 在线控制台登录/连接）".to_string()));
+        }
+        if self.dsh_catalog.as_ref().is_some_and(|c| c.groups.is_empty()) {
+            entries.push(header("在线模型 · DSH · 目录中没有可用模型（按 F6 刷新/重连）".to_string()));
+        }
+
+        // 4) 在线模型：在线自定义提供方
+        for p in self.providers.iter().filter(|p| p.config.kind == ProviderKind::Online) {
+            if p.models.is_empty() {
+                continue;
             }
-            BackendKind::Provider(id) => {
-                if let Some(p) = self.find_provider(id) {
-                    entries.push(header(format!(
-                        "{}  ·  {}  ·  {}",
-                        p.name(),
-                        p.config.kind.label(),
-                        p.config.base_url
-                    )));
-                    let current = self.effective_provider_model(p);
-                    for m in &p.models {
-                        let detail = match m.context_length {
-                            Some(ctx) => {
-                                format!("{} · 上下文 {ctx} tokens · {}", m.id, p.config.kind.label())
-                            }
-                            None => format!("{} · {}", m.id, p.config.kind.label()),
-                        };
-                        entries.push(PickerEntry {
-                            header: false,
-                            title: m.id.clone(),
-                            base_detail: detail.clone(),
-                            detail,
-                            current: current.as_deref() == Some(m.id.as_str()),
-                            selection: Some(PickerSelection::Provider {
-                                provider_id: id.clone(),
-                                model: m.id.clone(),
-                            }),
-                            efforts: Vec::new(),
-                            effort_index: None,
-                        });
-                    }
+            entries.push(header(format!("在线模型 · 提供方 {} · {}", p.name(), p.config.base_url)));
+            let current = self.effective_provider_model(p);
+            let kind_key = BackendKind::Provider(p.id().to_string());
+            let mut seen = HashSet::new();
+            for m in &p.models {
+                if !seen.insert(m.id.clone()) {
+                    continue;
                 }
+                let detail = match m.context_length {
+                    Some(ctx) => format!(
+                        "在线提供方 · {} · 上下文 {ctx} tokens · key {}",
+                        p.status_line(),
+                        p.config.masked_api_key()
+                    ),
+                    None => format!("在线提供方 · {} · key {}", p.status_line(), p.config.masked_api_key()),
+                };
+                entries.push(PickerEntry {
+                    header: false,
+                    title: m.id.clone(),
+                    base_detail: detail.clone(),
+                    detail,
+                    current: self.backend == kind_key && current.as_deref() == Some(m.id.as_str()),
+                    selection: Some(PickerSelection::Provider {
+                        provider_id: p.id().to_string(),
+                        model: m.id.clone(),
+                    }),
+                    efforts: Vec::new(),
+                    effort_index: None,
+                });
             }
         }
         entries
@@ -3983,11 +4094,34 @@ impl App {
     }
 
     pub(crate) fn apply_picker_selection(&mut self) {
-        let Some(entry) = self.picker_entries.get(self.picker_selected).cloned() else { return };
-        let Some(selection) = entry.selection else { return };
+        let Some(entry) = self.picker_entries.get(self.picker_selected).cloned() else {
+            return;
+        };
+        let Some(selection) = entry.selection else {
+            return;
+        };
         self.overlay = None;
         match selection {
             PickerSelection::Local { model } => {
+                let target_backend = BackendKind::Strata;
+                let target_key = crate::app::multi_model::endpoint_key(&target_backend, &model);
+                let switched = self.active_model_key() != target_key;
+                if switched {
+                    let target =
+                        self.connected_models().into_iter().find(|m| m.key == target_key).unwrap_or_else(
+                            || ConnectedModel {
+                                key: target_key.clone(),
+                                backend: target_backend.clone(),
+                                model: model.clone(),
+                                label: "本地 Strata".to_string(),
+                                connected: self.strata_status.reachable,
+                                running: self.model_is_running(&target_key),
+                                dsh_selection: None,
+                                project_path: self.workspace_project_path(&target_key, &target_backend),
+                            },
+                        );
+                    self.switch_to_model(&target);
+                }
                 self.selected_local_model = Some(model.clone());
                 self.local_model_override = true;
                 self.config.strata.model = model.clone();
@@ -4001,9 +4135,15 @@ impl App {
                 self.persist_config();
                 self.refresh_history_entries_following_current();
                 self.save_workspace_state();
-                self.toast(ToastLevel::Success, format!("本地模型已切换：{model}"));
+                if !switched {
+                    self.toast(ToastLevel::Success, format!("本地 Strata 模型已切换：{model}"));
+                }
             }
             PickerSelection::Dsh { selection } => {
+                if self.backend != BackendKind::Dsh && !self.switch_backend_internal(BackendKind::Dsh) {
+                    return;
+                }
+                self.overlay = None;
                 self.dsh_selected_model = Some(selection.clone());
                 self.config.dsh.model = selection.to_config_string();
                 self.persist_config();
@@ -4026,11 +4166,35 @@ impl App {
                 }
             }
             PickerSelection::Provider { provider_id, model } => {
+                let target_backend = BackendKind::Provider(provider_id.clone());
+                let target_key = crate::app::multi_model::endpoint_key(&target_backend, &model);
+                let switched = self.active_model_key() != target_key;
                 self.provider_choices.insert(provider_id.clone(), model.clone());
                 if let Some(p) = self.config.providers.iter_mut().find(|p| p.id == provider_id) {
                     p.default_model = model.clone();
                 }
-                if self.backend == BackendKind::Provider(provider_id.clone()) {
+                if switched {
+                    let target = self
+                        .connected_models()
+                        .into_iter()
+                        .find(|m| m.key == target_key)
+                        .unwrap_or_else(|| {
+                            let provider = self.find_provider(&provider_id);
+                            let label =
+                                provider.map(|p| p.name().to_string()).unwrap_or_else(|| provider_id.clone());
+                            ConnectedModel {
+                                key: target_key.clone(),
+                                backend: target_backend.clone(),
+                                model: model.clone(),
+                                label,
+                                connected: provider.is_some_and(|p| p.reachable),
+                                running: self.model_is_running(&target_key),
+                                dsh_selection: None,
+                                project_path: self.workspace_project_path(&target_key, &target_backend),
+                            }
+                        });
+                    self.switch_to_model(&target);
+                } else if self.backend == BackendKind::Provider(provider_id.clone()) {
                     self.local_session.model = model.clone();
                     if self.local_session.has_conversation() {
                         self.local_session.touch();
@@ -4040,7 +4204,9 @@ impl App {
                 self.persist_config();
                 self.refresh_history_entries_following_current();
                 self.save_workspace_state();
-                self.toast(ToastLevel::Success, format!("模型提供方 {provider_id} 已切换模型：{model}"));
+                if !switched {
+                    self.toast(ToastLevel::Success, format!("模型提供方 {provider_id} 已切换模型：{model}"));
+                }
             }
         }
     }
@@ -5637,6 +5803,199 @@ mod tests {
         assert_eq!(app.editor.text, "中");
         app.handle_editor_key(KeyEvent::new(KeyCode::Char('好'), KeyModifiers::SHIFT));
         assert_eq!(app.editor.text, "中好");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[tokio::test]
+    async fn local_online_classification_for_backends_models_params_and_shortcuts() {
+        use crate::openai::OpenAiModel;
+        use crate::providers::ProviderSource;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, root) = test_app();
+        let make_provider = |id: &str, kind: ProviderKind, base_url: &str, model: &str| ProviderState {
+            config: ProviderConfig {
+                id: id.into(),
+                name: format!("提供方 {id}"),
+                kind,
+                base_url: base_url.into(),
+                default_model: model.into(),
+                models: vec![model.into()],
+                api_key: if kind == ProviderKind::Online { "sk-test".into() } else { String::new() },
+                ..Default::default()
+            },
+            source: ProviderSource::Configured,
+            reachable: true,
+            models: vec![OpenAiModel { id: model.into(), context_length: Some(8192) }],
+            error: None,
+            api_key_configured: true,
+            latency_ms: None,
+        };
+        let local = make_provider("lp", ProviderKind::Local, "http://127.0.0.1:11434/v1", "local-model");
+        let online = make_provider("op", ProviderKind::Online, "https://api.example.com/v1", "online-model");
+        let deepseek =
+            make_provider("deepseek", ProviderKind::Online, "https://api.deepseek.com/v1", "deepseek-chat");
+        app.config.providers = vec![local.config.clone(), online.config.clone(), deepseek.config.clone()];
+        app.providers = vec![local, online, deepseek];
+        app.provider_choices.insert("lp".into(), "local-model".into());
+        app.provider_choices.insert("op".into(), "online-model".into());
+        app.provider_choices.insert("deepseek".into(), "deepseek-chat".into());
+        app.strata_status.models = vec![
+            crate::strata::StrataModelInfo { id: "local-strata".into(), ..Default::default() },
+            crate::strata::StrataModelInfo { id: "local-other".into(), ..Default::default() },
+        ];
+        app.selected_local_model = Some("local-strata".into());
+        app.local_model_override = true;
+        app.dsh_catalog = Some(DshModelCatalog {
+            default: DshModelSelection::default(),
+            routable_providers: vec!["deepseek-account".into()],
+            groups: vec![DshModelGroup {
+                id: "deepseek-account".into(),
+                name: "DeepSeek 账号".into(),
+                models: vec![DshModel {
+                    id: "deepseek-chat".into(),
+                    name: "DeepSeek Chat".into(),
+                    description: None,
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("high".into()),
+                }],
+            }],
+            failures: Vec::new(),
+        });
+        app.dsh_selected_model = Some(DshModelSelection {
+            provider: "deepseek-account".into(),
+            model: "deepseek-chat".into(),
+            reasoning_effort: Some("high".into()),
+        });
+
+        // F2：本地后端 -> 在线后端 -> 在线 DeepSeek 快捷连接；分类标题不可选、后端不重复
+        app.open_backend_overlay();
+        let entries = &app.backend_entries;
+        let find_header =
+            |needle: &str| entries.iter().position(|e| e.header && e.title.contains(needle)).unwrap();
+        let local_hdr = find_header("本地后端");
+        let online_hdr = find_header("在线后端");
+        let quick_hdr = find_header("在线 DeepSeek");
+        let strata_idx = entries
+            .iter()
+            .position(|e| !e.header && e.action == BackendAction::Switch && e.kind == BackendKind::Strata)
+            .unwrap();
+        let dsh_idx = entries
+            .iter()
+            .position(|e| !e.header && e.action == BackendAction::Switch && e.kind == BackendKind::Dsh)
+            .unwrap();
+        let local_provider_idx =
+            entries.iter().position(|e| e.kind == BackendKind::Provider("lp".into())).unwrap();
+        let online_provider_idx =
+            entries.iter().position(|e| e.kind == BackendKind::Provider("op".into())).unwrap();
+        let deepseek_provider_idx =
+            entries.iter().position(|e| e.kind == BackendKind::Provider("deepseek".into())).unwrap();
+        let api_idx = entries.iter().position(|e| e.action == BackendAction::DeepSeekApiKey).unwrap();
+        assert!(local_hdr < strata_idx && strata_idx < local_provider_idx && local_provider_idx < online_hdr);
+        assert!(
+            online_hdr < dsh_idx
+                && dsh_idx < online_provider_idx
+                && online_provider_idx < deepseek_provider_idx
+                && deepseek_provider_idx < quick_hdr
+        );
+        assert!(api_idx > quick_hdr);
+        assert_eq!(entries.iter().filter(|e| e.kind == BackendKind::Provider("deepseek".into())).count(), 1);
+        assert!(entries[api_idx].title.contains("更新 DeepSeek API Key"));
+        let first_selectable = entries.iter().position(|e| !e.header).unwrap();
+        app.backend_selected = first_selectable;
+        app.handle_backends_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.backend_selected, first_selectable);
+        app.handle_backends_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(!app.backend_entries[app.backend_selected].header);
+
+        // F5：所有本地/在线模型按分类显示，可直接切换对应后端/模型/工作区
+        app.open_model_picker();
+        let entries = app.build_picker_entries();
+        let pos_header =
+            |needle: &str| entries.iter().position(|e| e.header && e.title.contains(needle)).unwrap();
+        let strata_hdr = pos_header("本地模型 · Strata");
+        let local_hdr = pos_header("本地模型 · 提供方 提供方 lp");
+        let dsh_hdr = pos_header("在线模型 · DSH");
+        let online_hdr = pos_header("在线模型 · 提供方 提供方 op");
+        assert!(strata_hdr < local_hdr && local_hdr < dsh_hdr && dsh_hdr < online_hdr);
+        assert!(entries.iter().any(|e| matches!(&e.selection, Some(PickerSelection::Provider { provider_id, model }) if provider_id == "lp" && model == "local-model")));
+        assert!(entries.iter().any(|e| matches!(&e.selection, Some(PickerSelection::Dsh { selection }) if selection.provider == "deepseek-account" && selection.model == "deepseek-chat")));
+        let pos = entries
+            .iter()
+            .position(|e| matches!(&e.selection, Some(PickerSelection::Provider { provider_id, model }) if provider_id == "lp" && model == "local-model"))
+            .unwrap();
+        app.open_model_picker();
+        app.picker_selected = pos;
+        app.apply_picker_selection();
+        assert_eq!(app.backend, BackendKind::Provider("lp".into()));
+        assert_eq!(app.active_model_key(), "provider:lp::local-model");
+        let pos = app
+            .build_picker_entries()
+            .iter()
+            .position(|e| matches!(&e.selection, Some(PickerSelection::Provider { provider_id, model }) if provider_id == "op" && model == "online-model"))
+            .unwrap();
+        app.open_model_picker();
+        app.picker_selected = pos;
+        app.apply_picker_selection();
+        assert_eq!(app.backend, BackendKind::Provider("op".into()));
+        assert_eq!(app.active_model_key(), "provider:op::online-model");
+        let pos = app
+            .build_picker_entries()
+            .iter()
+            .position(
+                |e| matches!(&e.selection, Some(PickerSelection::Local { model }) if model == "local-strata"),
+            )
+            .unwrap();
+        app.open_model_picker();
+        app.picker_selected = pos;
+        app.apply_picker_selection();
+        assert_eq!(app.backend, BackendKind::Strata);
+        assert_eq!(app.active_model_key(), "strata::local-strata");
+        // DSH 思考档位在 F5 条目中可循环，且当前档位从所选模型读取
+        app.open_model_picker();
+        let pos = app
+            .picker_entries
+            .iter()
+            .position(|e| matches!(&e.selection, Some(PickerSelection::Dsh { selection }) if selection.provider == "deepseek-account"))
+            .unwrap();
+        app.picker_selected = pos;
+        app.picker_cycle_effort(1);
+        assert!(matches!(
+            app.picker_entries[pos].selection,
+            Some(PickerSelection::Dsh { ref selection }) if selection.reasoning_effort.as_deref() == Some("low")
+        ));
+        app.overlay = None;
+
+        // F7：参数顺序分类为 温度/top_p/最大输出/上下文预算/本地 Strata 专属/自动调参
+        let mut params = app.config.params.clone();
+        params.max_tokens = 1000;
+        params.top_k = 4;
+        params.context_budget = 8192;
+        params.auto = false;
+        app.config.params = params;
+        app.adjust_param_row(2, 1, true);
+        assert_eq!(app.config.params.max_tokens, 2024);
+        app.adjust_param_row(3, 1, false);
+        assert_eq!(app.config.params.context_budget, 9216);
+        app.adjust_param_row(4, 1, false);
+        assert_eq!(app.config.params.top_k, 5);
+        app.adjust_param_row(5, 1, false);
+        assert_eq!(app.config.params.reasoning_effort, "off");
+
+        // F1-F10 快捷键与对应内容一致（F4 本地控制台 / F5 全部模型 / F6 在线控制台 / F7 参数）
+        app.overlay = None;
+        app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Strata));
+        app.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Models));
+        app.handle_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Login));
+        app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Params));
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Backends));
+        // F6 面板不再重复 U（用量与余额统一由 F8 打开）
+        app.overlay = Some(OverlayKind::Dsh);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Dsh));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

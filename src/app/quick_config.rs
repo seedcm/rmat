@@ -589,8 +589,29 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(paths, Config::default(), tx);
         app.open_backend_overlay();
-        assert_eq!(app.backend_entries[0].action, BackendAction::DeepSeekApiKey);
-        assert_eq!(app.backend_entries[1].action, BackendAction::DeepSeekAccount);
+        let entries = &app.backend_entries;
+        assert!(entries[0].header && entries[0].title.contains("本地后端"));
+        let local_header = entries.iter().position(|e| e.header && e.title.contains("本地后端")).unwrap();
+        let online_header = entries.iter().position(|e| e.header && e.title.contains("在线后端")).unwrap();
+        let quick_header =
+            entries.iter().position(|e| e.header && e.title.contains("在线 DeepSeek")).unwrap();
+        let strata = entries.iter().position(|e| !e.header && e.kind == BackendKind::Strata).unwrap();
+        let dsh = entries.iter().position(|e| !e.header && e.kind == BackendKind::Dsh).unwrap();
+        let api = entries.iter().position(|e| e.action == BackendAction::DeepSeekApiKey).unwrap();
+        let account = entries.iter().position(|e| e.action == BackendAction::DeepSeekAccount).unwrap();
+        assert!(local_header < strata && strata < online_header);
+        assert!(online_header < dsh && dsh < quick_header);
+        assert!(quick_header < api && api < account);
+        assert_eq!(entries.iter().filter(|e| e.action == BackendAction::DeepSeekApiKey).count(), 1);
+        assert_eq!(entries.iter().filter(|e| e.action == BackendAction::DeepSeekAccount).count(), 1);
+        // 导航跳过分类标题
+        let first = entries.iter().position(|e| !e.header).unwrap();
+        app.backend_selected = first;
+        app.handle_backends_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.backend_selected, first);
+        app.handle_backends_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(!app.backend_entries[app.backend_selected].header);
+        assert!(app.backend_selected > first);
         app.handle_backends_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert_eq!(app.overlay, Some(OverlayKind::DeepSeekKey));
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));

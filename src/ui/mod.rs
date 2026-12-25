@@ -773,7 +773,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
     // 后端卡片
     lines.push(Line::from(Span::styled(
-        "后端 · F2 切换",
+        "后端 · F2 分类切换",
         Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
     )));
     lines.extend(backend_card_lines(app, p, w));
@@ -797,8 +797,8 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let footer = vec![
         Line::from(Span::styled("─".repeat(w), Style::default().fg(p.border))),
         sidebar_footer_row("F1", "帮助", "F2", "后端", p),
-        sidebar_footer_row("F3", "历史", "F4", "Strata", p),
-        sidebar_footer_row("F5", "模型", "F6", "DSH", p),
+        sidebar_footer_row("F3", "历史", "F4", "本地", p),
+        sidebar_footer_row("F5", "模型", "F6", "在线", p),
         sidebar_footer_row("F7", "参数", "F8", "用量", p),
         sidebar_footer_row("F9", "权限", "F10", "队列", p),
     ];
@@ -897,7 +897,7 @@ fn sidebar_sessions(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
                     format!("  {}", display_fit(&app.dsh_status.label(), w.saturating_sub(2))),
                     Style::default().fg(p.muted),
                 )));
-                out.push(Line::from(Span::styled("  按 F6 查看连接面板", Style::default().fg(p.muted))));
+                out.push(Line::from(Span::styled("  按 F6 打开在线控制台", Style::default().fg(p.muted))));
                 return out;
             }
             if app.dsh_active_session.is_none() {
@@ -2607,7 +2607,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
                 lines.push(Line::from(Span::styled(part, Style::default().fg(p.red))));
             }
             lines.push(Line::from(Span::styled(
-                "   按 F6 打开连接面板，再按 R 重新连接或 L 重新登录。",
+                "   按 F6 打开在线后端控制台（DSH），再按 R 重新连接或 L 重新登录。",
                 Style::default().fg(p.muted),
             )));
         } else if matches!(app.dsh_status, DshConnStatus::Connected) {
@@ -2708,7 +2708,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         ),
     ]));
     lines.push(Line::from(Span::styled(
-        "   F2 后端与提供方 · F3 历史 · F4 Strata · F5 模型 · F7 参数 · F8 用量 · F9 权限 · F10 队列 · ? 全部快捷键",
+        "   F2 后端分类 · F3 历史 · F4 本地控制台 · F5 全部模型 · F6 在线控制台 · F7 参数 · F8 用量 · F9 权限 · F10 队列 · ? 全部快捷键",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
@@ -3316,8 +3316,8 @@ mod footer_tests {
         let p = ThemeKind::Aurora.palette();
         let rows = [
             sidebar_footer_row("F1", "帮助", "F2", "后端", &p),
-            sidebar_footer_row("F3", "历史", "F4", "Strata", &p),
-            sidebar_footer_row("F5", "模型", "F6", "DSH", &p),
+            sidebar_footer_row("F3", "历史", "F4", "本地", &p),
+            sidebar_footer_row("F5", "模型", "F6", "在线", &p),
             sidebar_footer_row("F7", "参数", "F8", "用量", &p),
             sidebar_footer_row("F9", "权限", "F10", "队列", &p),
         ];
