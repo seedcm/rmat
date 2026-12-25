@@ -52,6 +52,21 @@ impl App {
                 return;
             }
         }
+        // 明确按键（F1–F12）按当前配置的动作执行；空绑定（默认 F7–F11）直接忽略，不落入其它面板。
+        if matches!(key.code, KeyCode::F(1..=12))
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            let action = self.function_key_action(&key).unwrap_or_default();
+            if action.is_empty() {
+                return;
+            }
+            if self.overlay.is_none() {
+                self.execute_system_action(&action);
+                return;
+            }
+        }
         if let Some(overlay) = self.overlay {
             match overlay {
                 OverlayKind::Help => self.handle_help_key(key),
@@ -83,51 +98,16 @@ impl App {
                 OverlayKind::UploadPicker => self.handle_upload_picker_key(key),
                 OverlayKind::StagedAttachments => self.handle_staged_attachments_key(key),
                 OverlayKind::AttachPath => self.handle_attach_path_key(key),
+                OverlayKind::Console => self.handle_console_key(key),
+                OverlayKind::SystemSettings => self.handle_system_settings_key(key),
             }
             return;
         }
-        match key.code {
-            KeyCode::F(1) => {
-                self.open_help();
-                return;
+        if let Some(action) = self.function_key_action(&key) {
+            if !action.is_empty() {
+                self.execute_system_action(&action);
             }
-            KeyCode::F(2) => {
-                self.open_backend_overlay();
-                return;
-            }
-            KeyCode::F(3) => {
-                self.open_history_overlay();
-                return;
-            }
-            KeyCode::F(4) => {
-                self.open_strata_overlay();
-                return;
-            }
-            KeyCode::F(5) => {
-                self.open_model_picker();
-                return;
-            }
-            KeyCode::F(6) => {
-                self.open_dsh_overlay_or_login();
-                return;
-            }
-            KeyCode::F(7) => {
-                self.open_params_overlay();
-                return;
-            }
-            KeyCode::F(8) => {
-                self.open_usage_overlay();
-                return;
-            }
-            KeyCode::F(9) => {
-                self.open_permissions_overlay();
-                return;
-            }
-            KeyCode::F(10) => {
-                self.open_queue_overlay();
-                return;
-            }
-            _ => {}
+            return;
         }
         self.handle_editor_key(key);
     }
@@ -138,16 +118,10 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let plain = !ctrl && !alt && !shift;
         match key.code {
-            KeyCode::F(1) if plain => Some(OverlayShortcut::Help),
-            KeyCode::F(2) if plain => Some(OverlayShortcut::Backends),
-            KeyCode::F(3) if plain => Some(OverlayShortcut::Sessions),
-            KeyCode::F(4) if plain => Some(OverlayShortcut::Strata),
-            KeyCode::F(5) if plain => Some(OverlayShortcut::Models),
-            KeyCode::F(6) if plain => Some(OverlayShortcut::Dsh),
-            KeyCode::F(7) if plain => Some(OverlayShortcut::Params),
-            KeyCode::F(8) if plain => Some(OverlayShortcut::Usage),
-            KeyCode::F(9) if plain => Some(OverlayShortcut::Permissions),
-            KeyCode::F(10) if plain => Some(OverlayShortcut::Queue),
+            KeyCode::F(n) if plain && (1..=12).contains(&n) => {
+                let action = self.config.ui.shortcuts.key_action((n - 1) as usize);
+                self.overlay_shortcut_for_action(action)
+            }
             KeyCode::Char('?') if plain => Some(OverlayShortcut::Help),
             KeyCode::Char('`') if alt && !ctrl && !shift => Some(OverlayShortcut::QueueQuick),
             KeyCode::Char('h') if alt && !ctrl && !shift => Some(OverlayShortcut::Rounds),
@@ -184,6 +158,8 @@ impl App {
             OverlayShortcut::Commands => overlay == OverlayKind::Commands,
             OverlayShortcut::Upload => matches!(overlay, OverlayKind::UploadPicker | OverlayKind::AttachPath),
             OverlayShortcut::StagedAttachments => overlay == OverlayKind::StagedAttachments,
+            OverlayShortcut::Console => overlay == OverlayKind::Console,
+            OverlayShortcut::SystemSettings => overlay == OverlayKind::SystemSettings,
         }
     }
 
@@ -1497,11 +1473,23 @@ impl App {
     }
 
     pub(crate) fn handle_usage_key(&mut self, key: KeyEvent) {
+        let len = self.usage_models.len().max(1);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.usage_selected = self.usage_selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.usage_selected = (self.usage_selected + 1).min(len - 1);
+            }
+            KeyCode::PageUp => self.usage_selected = self.usage_selected.saturating_sub(6),
+            KeyCode::PageDown => self.usage_selected = (self.usage_selected + 6).min(len - 1),
+            KeyCode::Home => self.usage_selected = 0,
+            KeyCode::End => self.usage_selected = len - 1,
             KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.refresh_usage_models();
                 self.refresh_usage_data();
-                self.toast(ToastLevel::Info, "正在刷新用量与余额…");
+                self.toast(ToastLevel::Info, "正在刷新全部本地/在线模型用量与余额…");
             }
             _ => {}
         }
@@ -1613,26 +1601,80 @@ impl App {
             return;
         }
         let rows = perm::PERMISSION_ROWS;
+        let model_len = self.permission_models.len().max(1);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.permissions_editor = None;
                 self.overlay = None;
             }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.permissions_focus_list = !self.permissions_focus_list;
+            }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.permissions_selected = self.permissions_selected.saturating_sub(1);
+                if self.permissions_focus_list {
+                    self.permissions_model_selected = self.permissions_model_selected.saturating_sub(1);
+                    self.permissions_selected = 0;
+                } else {
+                    self.permissions_selected = self.permissions_selected.saturating_sub(1);
+                }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.permissions_selected = (self.permissions_selected + 1).min(rows - 1);
+                if self.permissions_focus_list {
+                    self.permissions_model_selected =
+                        (self.permissions_model_selected + 1).min(model_len - 1);
+                    self.permissions_selected = 0;
+                } else {
+                    self.permissions_selected = (self.permissions_selected + 1).min(rows - 1);
+                }
             }
-            KeyCode::Home => self.permissions_selected = 0,
-            KeyCode::End => self.permissions_selected = rows - 1,
-            KeyCode::Left | KeyCode::Char('h') if self.permissions_selected <= 5 => {
+            KeyCode::PageUp => {
+                if self.permissions_focus_list {
+                    self.permissions_model_selected = self.permissions_model_selected.saturating_sub(6);
+                } else {
+                    self.permissions_selected = self.permissions_selected.saturating_sub(4);
+                }
+            }
+            KeyCode::PageDown => {
+                if self.permissions_focus_list {
+                    self.permissions_model_selected =
+                        (self.permissions_model_selected + 6).min(model_len - 1);
+                } else {
+                    self.permissions_selected = (self.permissions_selected + 4).min(rows - 1);
+                }
+            }
+            KeyCode::Home => {
+                if self.permissions_focus_list {
+                    self.permissions_model_selected = 0;
+                } else {
+                    self.permissions_selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.permissions_focus_list {
+                    self.permissions_model_selected = model_len - 1;
+                } else {
+                    self.permissions_selected = rows - 1;
+                }
+            }
+            KeyCode::Enter if self.permissions_focus_list => {
+                self.permissions_focus_list = false;
+                self.permissions_selected = 0;
+            }
+            KeyCode::Right if self.permissions_focus_list => {
+                self.permissions_focus_list = false;
+                self.permissions_selected = 0;
+            }
+            KeyCode::Left | KeyCode::Char('h')
+                if !self.permissions_focus_list && self.permissions_selected <= 5 =>
+            {
                 self.adjust_permission_row(self.permissions_selected, -1);
             }
-            KeyCode::Right | KeyCode::Char('l') if self.permissions_selected <= 5 => {
+            KeyCode::Right | KeyCode::Char('l')
+                if !self.permissions_focus_list && self.permissions_selected <= 5 =>
+            {
                 self.adjust_permission_row(self.permissions_selected, 1);
             }
-            KeyCode::Enter | KeyCode::Char(' ') => {
+            KeyCode::Enter | KeyCode::Char(' ') if !self.permissions_focus_list => {
                 if self.permissions_selected == 6 {
                     self.start_permission_workspace_edit();
                 } else {
@@ -1641,12 +1683,15 @@ impl App {
             }
             KeyCode::Char('n') | KeyCode::Char('N') => self.toggle_local_network_from_ui(),
             KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.refresh_permission_models();
                 if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
-                    self.spawn_fetch_permission_catalog();
+                    if self.dsh_permission_catalog.is_none() {
+                        self.spawn_fetch_permission_catalog();
+                    }
                     self.spawn_refresh_dsh_sessions();
-                    self.toast(ToastLevel::Info, "正在刷新 DSH 权限目录与会话权限…");
+                    self.toast(ToastLevel::Info, "正在刷新全部模型列表与 DSH 权限目录…");
                 } else {
-                    self.toast(ToastLevel::Info, "尚未连接在线 DSH，当前使用内置/已保存的权限预设");
+                    self.toast(ToastLevel::Info, "正在刷新全部检测到的模型列表…");
                 }
             }
             _ => {}

@@ -19,7 +19,7 @@ use crate::config::{
 use crate::model::{AttachmentKind, Message, Role, ToolCallInfo, ToolCallStatus, request_timing};
 use crate::providers::BalanceStatus;
 use crate::strata::StrataLifecycle;
-use crate::theme::Palette;
+use crate::theme::{Palette, ThemeKind};
 use crate::util::{
     display_fit, format_amount, human_tokens, plain_title, relative_time, spinner_frame, truncate_path,
     wrap_line,
@@ -121,13 +121,15 @@ fn wrapped_line(
 // ───────────────────────────── 帮助 ─────────────────────────────
 
 pub(super) fn draw_help(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 96, 36, "帮助 · 快捷键与命令", p.accent);
+    let en = app.is_english();
+    let title = if en { "Help · Shortcuts & Commands" } else { "帮助 · 快捷键与命令" };
+    let modal = draw_modal(frame, p, 100, 38, title, p.accent);
     let inner = modal.inner;
     if inner.height < 3 || inner.width < 20 {
         return;
     }
     let content_h = inner.height.saturating_sub(1) as usize;
-    let lines = help_lines(p, inner.width as usize);
+    let lines = help_lines(app, p, inner.width as usize);
     let max_scroll = lines.len().saturating_sub(content_h);
     let scroll = app.help_scroll.min(max_scroll);
     app.help_scroll = scroll;
@@ -135,7 +137,14 @@ pub(super) fn draw_help(frame: &mut Frame, app: &mut App, p: &Palette) {
     let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
     frame.render_widget(Paragraph::new(Text::from(window)).style(Style::default().bg(p.panel)), content_rect);
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
-    frame.render_widget(Paragraph::new(footer_keys(&[("↑↓", "滚动"), ("Esc", "关闭")], p)), footer_rect);
+    frame.render_widget(
+        Paragraph::new(if en {
+            footer_keys(&[("↑↓", "Scroll"), ("Esc", "Close")], p)
+        } else {
+            footer_keys(&[("↑↓", "滚动"), ("Esc", "关闭")], p)
+        }),
+        footer_rect,
+    );
 }
 
 fn help_section(lines: &mut Vec<Line<'static>>, title: &str, p: &Palette) {
@@ -158,7 +167,7 @@ fn help_pair(lines: &mut Vec<Line<'static>>, key: &str, desc: &str, p: &Palette)
         Span::styled(desc.to_string(), Style::default().fg(p.text).bg(p.panel)),
     ]));
 }
-fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
+fn help_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
         "RMAT (RUST-MY-AI-TUI) · 本地优先的终端 AI 工作台：本地 Strata + 在线 DSH + 自定义模型",
@@ -223,7 +232,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     );
     help_pair(
         &mut lines,
-        "F1..F10 · Alt+` · Alt+H 等",
+        "F1..F12 · Alt+` · Alt+H 等",
         "单功能快捷键均为开关：按一次打开、再按一次关闭；Esc 关闭当前弹层（所有面板均可 ESC 关闭；Alt+4 为系统命令行开关）",
         p,
     );
@@ -267,54 +276,65 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     );
     help_pair(&mut lines, "Alt+T", "折叠/展开当前高亮的思考过程（完成后默认自动折叠，只显示对应需求）", p);
     help_pair(&mut lines, "Ctrl+Home / End", "左侧回到顶部 / 底部；Alt+Home / End 操作右侧", p);
-    help_pair(&mut lines, "Alt+E / Alt+D", "编辑 / 删除当前选中的排队需求（选择在 F10 弹层中调整）", p);
+    help_pair(
+        &mut lines,
+        "Alt+E / Alt+D",
+        "编辑 / 删除当前选中的排队需求（选择在队列弹层 /queue 或 Alt+` 快捷面板中调整）",
+        p,
+    );
 
-    help_section(&mut lines, "功能键", p);
-    help_pair(&mut lines, "F1 或 ?", "打开本帮助", p);
+    help_section(&mut lines, "功能键（F1–F12，可在 F12 系统设置中重新绑定；默认 F7–F11 为空）", p);
+    help_pair(&mut lines, &format!("{} 或 ?", app.shortcut_key_label("help")), "打开本帮助", p);
     help_pair(
         &mut lines,
-        "F2 或 /mode",
-        "后端与模型提供方选择（按 本地/在线 分类：本地 Strata 与本地提供方、在线 DSH 与在线提供方；在线 DeepSeek 快捷连接：A 输入/更新 API Key、W 网页登录 DeepSeek 账号；每个后端只列一次，分类标题不可选）",
+        &app.shortcut_key_label("history"),
+        "历史会话记录（F2）：仅显示当前激活模型 + 当前项目的历史会话；切换模型/项目自动更新；Enter 打开/新建，x/X 删除，P 切换当前项目",
         p,
     );
     help_pair(
         &mut lines,
-        "F3",
-        "历史聊天记录：仅显示当前模型（当前后端 + 模型）的会话，随模型/后端/会话切换自动更新范围与当前高亮；左侧列表 + 右侧内容预览，Enter 打开；x 删除选中会话本地所有历史与文件（弹出确认，Enter 确认 / Esc 取消），X 删除筛选/选中项目本地所有历史与文件",
+        &app.shortcut_key_label("usage"),
+        "用量与余额（F3）：显示所有激活与未激活的本地/在线模型的 token 用量、会话数与余额；激活模型绿色高亮；↑↓ 选择详情，R 刷新全部",
         p,
     );
     help_pair(
         &mut lines,
-        "F4",
-        "本地后端控制台 · Strata 本地推理（S 启动 / X 停止 / R 重启 / V 校验 / P 刷新）；后端切换请用 F2",
+        &app.shortcut_key_label("models"),
+        "模型选择（F4）：列出全部检测到的本地/在线模型（激活与未激活，激活绿色高亮）；Enter 直接切换模型及对应后端/工作区，DSH 支持 ←→/Tab 切换思考档位",
         p,
     );
     help_pair(
         &mut lines,
-        "F5",
-        "全部模型选择（按 本地/在线 分类：本地 Strata、本地提供方、在线 DSH（含 ←→/Tab 思考档位）、在线提供方）；Enter 直接切换模型及对应后端/工作区",
+        &app.shortcut_key_label("permissions"),
+        "模型权限（F5）：列出全部检测到的本地/在线模型，Tab 切换模型列表/权限设置，↑↓ 选择模型/权限行，←→ 修改并实时保存生效（按模型独立）；激活模型绿色高亮",
         p,
     );
     help_pair(
         &mut lines,
-        "F6",
-        "在线后端控制台 · DSH（连接面板；未登录时打开登录表单；R 重连 / L 登录切换 / O 退出 / S 刷新会话 / N 新建会话；用量与余额请用 F8）",
+        &app.shortcut_key_label("console"),
+        "控制台（F6）：列出全部本地/在线模型并设置每个模型的独立参数（实时生效）、查看状态/权限；支持后端操作（Strata S/X/T/V/P、DSH L/O/N/P/R、提供方 R/P、A API Key、W 账号登录）；激活模型绿色高亮",
         p,
     );
     help_pair(
         &mut lines,
-        "F7",
-        "模型参数设置（按 本地/在线/功能 分组：通用参数、本地 Strata 专属、本地硬件自动调参、在线参数说明；显示当前模型分类与在线 DSH 只读说明；自动推荐 / 手动调整 / A 重新自动检测）",
+        "F7–F11（默认为空）",
+        "未分配任何功能；可在 F12 系统设置中绑定为历史/用量/模型/权限/控制台/队列/后端/Strata/DSH/参数等动作；同一动作自动去重",
         p,
     );
-    help_pair(&mut lines, "F8", "用量与余额：本会话 token、历史累计与在线模型余额", p);
     help_pair(
         &mut lines,
-        "F9 或 /permissions",
-        "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围（同时约束本地模型与 MCP 写入/命令工具）",
+        &app.shortcut_key_label("system_settings"),
+        "系统设置（F12）：系统语言（中文/English）、主题配色（极光/余烬/单色）、插件（MCP 服务器启停）、F1–F12 快捷键修改配置、截断信息自动滚动开关；所有更改立即保存到默认配置目录 config.toml",
         p,
     );
-    help_pair(&mut lines, "F10 或 /queue", "排队请求管理：查看全文、编辑、排序、删除、暂停/恢复", p);
+    let queue_key = app.shortcut_key_label("queue");
+    let queue_label = if queue_key == "—" { "/queue".to_string() } else { format!("{queue_key} / /queue") };
+    help_pair(
+        &mut lines,
+        &queue_label,
+        "排队请求管理（默认未绑定 F 键；也可用 Alt+` 快捷面板）：查看全文、编辑、排序、删除、暂停/恢复",
+        p,
+    );
     help_pair(&mut lines, "Ctrl+B / O / L / P", "侧栏 / 思考过程窗格 / 重绘屏幕 / 命令菜单", p);
     help_pair(
         &mut lines,
@@ -347,10 +367,10 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "模型参数与用量", p);
     for text in [
         "• 启动时 RMAT 自动探测 GPU 显存（nvidia-smi）、内存（/proc/meminfo）与 CPU 线程数，按硬件档位推荐上下文预算、最大输出、温度、top_p 与 top_k。",
-        "• 自动参数在启动完成后写入 config.toml；在 F7 参数面板中手动修改任意一项即切换为手动模式，按 A 可重新自动检测。",
+        "• 自动参数在启动完成后写入 config.toml；按 F6 打开控制台可为每个本地/在线模型分别调整参数并实时生效；手动修改任意一项即切换为手动模式，按 A 可重新自动检测。",
         "• 温度 / top_p / max_tokens 适用于本地 Strata 与所有自定义 OpenAI 兼容提供方；top_k、思考强度与思考预算仅发送给本地 Strata。",
         "• 历史消息会按上下文预算自动裁剪（保留最近对话），预算也会参考服务端/模型报告的上下文上限。",
-        "• F8 用量与余额：显示本会话 token（输入/输出/缓存）、本地历史累计，以及在线 DSH 账号（DeepSeek Platform 钱包）或在线提供方（DeepSeek /user/balance 或自定义 balance_url）的余额。在线模型连接/切换后会自动刷新余额，并显示在右上角 ctx 后面；/balance 命令可随时刷新并提示结果。",
+        "• F3 用量与余额：显示全部检测到的本地/在线模型（激活与未激活）的 token 用量、会话数与在线余额（DSH 账号钱包/在线提供方余额）；激活模型绿色高亮；/balance 命令可刷新当前在线模型余额并显示在右上角 ctx 后面。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -360,10 +380,10 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "在线 DSH 与自定义模型提供方", p);
     for text in [
         "• 在线 DSH 登录：按 Ctrl+L（或 rmat login --local）可自动启动本机 dsh web 并复用 dst/dsh 的 ~/.dsh 登录凭据，无需手动填写地址/Token（需已安装并登录 dsh，可用 dst doctor 检查）；也可手动填写自建 dsh web 启动地址（如 http://127.0.0.1:39123 或自建域名）与启动日志 ?token= 后的 DSH Web Token（不是 DeepSeek API Key）。RMAT 以 /connect 换取 dsh-auth-* Cookie 后调用 /api/session/*。platform.deepseek.com / api.deepseek.com 是 DeepSeek 平台/API 而非 DSH，会被拒绝；DeepSeek 官方 API 请用 [[providers]] 的 OpenAI 兼容提供方（base_url=https://api.deepseek.com/v1 + api_key 或 DEEPSEEK_API_KEY）。",
-        "• F2 快速连接 DeepSeek：① 按 F2 后按 A（或选择「＋ DeepSeek API Key 快速连接」）输入 API Key，自动验证 https://api.deepseek.com/v1、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换连接（无效 Key 不保存；可用 RMAT_DEEPSEEK_BASE_URL 指向代理）；② 按 F2 后按 W（或选择「＋ DeepSeek 账号网页登录」）自动启动本机 dsh web，并始终打开浏览器 DeepSeek 平台登录/授权页（用户名/密码/验证码）；授权回调后不会直接宣称已登录，而是自动连接 DSH 并检测：账号凭据状态为已保存、账号资料可访问（account/getProfile ready）、刷新后的模型目录存在可路由的 DeepSeek 账号提供方（deepseek-account）且有可用模型且无该提供方失败记录。只有检测通过后才显示「已登录」并切换到在线 DSH / DeepSeek 账号模型；检测中弹层保持显示进度，失败时保留授权弹层显示原因且不显示已登录（可按 R 重试）。已登录状态会显示在侧栏 DSH 卡片（已登录 · 身份）、F2 快捷项（DeepSeek 账号（已登录）及详情）、DSH 面板账号登录行与 F2 在线 DSH 详情中。若 DSH 已登录且想直接连接，请用 Ctrl+L 或 F2 → 在线 DSH。",
-        "• 其他自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F2 选择或按 R 重新探测。",
+        "• 快速连接 DeepSeek（按 F6 控制台后按 A/W，或 /mode 打开后端面板）：① 按 A 输入 API Key，自动验证 https://api.deepseek.com/v1、读取模型、创建/更新 DeepSeek 官方提供方、AES-256-GCM 加密保存并切换连接（无效 Key 不保存；可用 RMAT_DEEPSEEK_BASE_URL 指向代理）；② 按 W 自动启动本机 dsh web，并始终打开浏览器 DeepSeek 平台登录/授权页（用户名/密码/验证码）；授权回调后不会直接宣称已登录，而是自动连接 DSH 并检测：账号凭据状态为已保存、账号资料可访问（account/getProfile ready）、刷新后的模型目录存在可路由的 DeepSeek 账号提供方（deepseek-account）且有可用模型且无该提供方失败记录。只有检测通过后才显示「已登录」并切换到在线 DSH / DeepSeek 账号模型；检测中弹层保持显示进度，失败时保留授权弹层显示原因且不显示已登录（可按 R 重试）。已登录状态会显示在侧栏 DSH 卡片（已登录 · 身份）、后端面板快捷项（DeepSeek 账号（已登录）及详情）、DSH 面板账号登录行与在线 DSH 详情中。若 DSH 已登录且想直接连接，请用 Ctrl+L 或 F6 控制台按 L。",
+        "• 其他自定义在线模型（DeepSeek API、OpenAI、OpenRouter 等）：在 config.toml 的 [[providers]] 中配置 id/kind/base_url/api_key_env/models 等；F4 模型选择切换或 F6 控制台按 R 重新探测。",
         "• 自定义本地模型（Ollama :11434、LM Studio :1234、vLLM :8000、llama.cpp :8080）会被自动探测，也可在 [[providers]] 中手动添加。",
-        "• 在线的 DSH 与模型提供方提供 F8 余额查询；本地模型不产生费用。",
+        "• 在线的 DSH 与模型提供方余额在 F3 用量与余额中查看；本地模型不产生费用。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -373,8 +393,8 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "排队需求与审批确认", p);
     for text in [
         "• 模型思考/执行期间（或队列非空时）在输入框回车提交的需求会进入队列，当前需求完成（含失败/拒绝）后自动执行下一条；排队区固定在输入框上方，每条带编号。",
-        "• 执行顺序固定为从上到下：队首 #1 先执行，随后 #2、#3…；排队固定区、Alt+` 快捷面板与 F10 弹层均显示 #执行序号。F10 队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+E/D 编辑/删除当前选中的排队需求。Alt+` 可随时弹出排队快捷面板：↑↓/PgUp/PgDn 滚动选择，Enter 弹出操作面板：x/1 取消；b/2 进入「往上插队」光标绑定模式——不直接移到队首，而是把当前需求绑定到光标，↑/↓ 逐行移动（可上可下任意行），Enter 确认位置，Esc 取消并恢复原顺序；a/3 直接移到队尾；Esc 返回/关闭。",
-        "• 手动取消当前生成（Esc/Ctrl+C）会暂停队列，避免误跑后续请求；在 F10 中按 P 或 R 恢复。切换后端、新建/打开历史会话在队列未清空时会被阻止，防止串后端。",
+        "• 执行顺序固定为从上到下：队首 #1 先执行，随后 #2、#3…；排队固定区、Alt+` 快捷面板与队列弹层（/queue）均显示 #执行序号。队列管理：↑↓ 选择、Enter/E 编辑（Enter 保存、Shift+Enter 换行）、K/J 调整顺序、D 删除、P 暂停/恢复、R 立即执行下一条；Esc 关闭。主界面也可用 Alt+E/D 编辑/删除当前选中的排队需求。Alt+` 可随时弹出排队快捷面板：↑↓/PgUp/PgDn 滚动选择，Enter 弹出操作面板：x/1 取消；b/2 进入「往上插队」光标绑定模式——不直接移到队首，而是把当前需求绑定到光标，↑/↓ 逐行移动（可上可下任意行），Enter 确认位置，Esc 取消并恢复原顺序；a/3 直接移到队尾；Esc 返回/关闭。",
+        "• 手动取消当前生成（Esc/Ctrl+C）会暂停队列，避免误跑后续请求；在队列弹层（/queue）中按 P 或 R 恢复。切换后端、新建/打开历史会话在队列未清空时会被阻止，防止串后端。",
         "• 在线 DSH 需要工具审批时自动弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；补充要求会拒绝当前操作并把「原请求 + 补充要求」放到队列最前，当前回合结束后优先执行。",
         "• 权限不足或审批策略为自动拒绝/自动批准时，RMAT 会直接向 DSH 回传决定并提示；工具类别不允许时自动拒绝。",
     ] {
@@ -383,12 +403,12 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    help_section(&mut lines, "权限控制（F9）", p);
+    help_section(&mut lines, "模型权限（F5 · 全部本地/在线模型）", p);
     for text in [
         "• DSH 权限预设来自主机 permissionPresets/catalog（通常含 read-only 只读、workspace-write 工作区可写、danger-full-access 完全访问），写入当前会话并强制应用到每次 DSH 发送/新会话。",
         "• 审批方式：ask=每次弹窗确认；auto_allow=自动批准（仍受工具类别限制）；auto_deny=自动拒绝。工具类别开关：写入/命令/网络/其他，关闭后对应审批自动拒绝；读取始终允许。",
         "• 工作区范围（Enter 编辑）作为新 DSH 会话的 cwd，限制模型可见的工作目录；留空使用 DSH 服务端默认。",
-        "• F9 仅针对当前使用的模型：权限设置按模型工作区键独立保存到 config.toml 的 [model_permissions]；首次修改某模型时从全局 [permissions] 默认值复制，其他模型与全局默认不受影响；切换模型/提供方后 F9 面板与执行时自动使用该模型自己的权限设置。DSH 权限预设只应用到当前 DSH 模型，工作区只作为当前模型新 DSH 会话的 cwd；本地工具/MCP 审批按当前模型权限执行。",
+        "• F5 列出全部检测到的本地/在线模型（激活模型绿色高亮），可在同一弹层为任意模型设置权限并实时保存到 config.toml 的 [model_permissions]；激活模型修改后立即用于 DSH 会话/本地工具/审批，未激活模型保存后在该模型激活时生效。首次修改某模型时从全局 [permissions] 默认值复制，其他模型与全局默认不受影响。DSH 权限预设只应用到所选 DSH 模型，工作区只作为所选模型新 DSH 会话的 cwd；本地工具/MCP 审批按当前模型权限执行。",
         "• 本地 Strata 与自定义模型提供方也可调用本地工具：list_dir/read_file 自动允许，write_file/edit_file 受当前模型写入开关约束，run_command 受命令开关约束；审批策略 ask 时写入/修改/执行命令前弹出「本地模型工具审批」，auto_allow 自动批准、auto_deny 自动拒绝。本地模型联网另有独立开关（默认关闭、仅本次会话有效），本面板按 n 切换；开启必须输入系统密码经 sudo 验证，每次开启都重新要求确认；关闭时 web_search/web_fetch、网络类/HTTP MCP 与常见联网命令都会被阻止（即使本面板允许网络访问）。",
     ] {
         for line in wrap_line(text, width) {
@@ -424,7 +444,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     for text in [
         "• 思考过程窗格按思考项展示卡片：正在思考时实时展开；每一次思考完成后自动折叠，只显示对应的需求（含时间/模型与「已折叠」标记）。Alt+T 可手动折叠/展开当前高亮或最近完成的思考项。",
         "• Alt+H（或 /rounds）打开「历史对话」选择器：列出当前会话每轮需求及其思考项数量与节选；选择后自动展开该需求的全部思考项，滚动到最开始的思考项并整行高亮显示，方便回看对应需求的思考过程。",
-        "• 从 F3 历史记录打开历史会话（本地、DSH 缓存或在线 DSH）时，也会自动定位并展开/高亮该会话最开始的思考项；窄屏合并模式同样遵循折叠规则（可用 Alt+T / Alt+H 展开）。",
+        "• 从 F2 历史记录打开历史会话（本地、DSH 缓存或在线 DSH）时，也会自动定位并展开/高亮该会话最开始的思考项；窄屏合并模式同样遵循折叠规则（可用 Alt+T / Alt+H 展开）。",
         "• 思考过程窗格下方新增「模型调用工具」区域：显示当前会话所有工具调用的名称、状态（执行中 / 等待审批 / 已完成 / 失败 / 未完成）、进度条与百分比、耗时，以及参数摘要与结果/错误摘要（过长省略）；有工具进行中时边框和状态会实时动画。",
         "• DSH 的 tool/call 与 tool/result 事件以及本地模型 OpenAI tool_calls 都会还原工具调用的名称、参数、状态、耗时与输出摘要；没有工具调用时显示「暂无工具调用」。",
     ] {
@@ -436,7 +456,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "多模型并发、凭据安全与应用定位", p);
     for text in [
         "• 多模型并发：顶部模型状态右侧模型列表展示所有已连接/运行中的本地与在线模型；每个模型端点拥有独立的项目地址、会话 ID、消息记录与工作区引用（workspace.json 的 model_workspaces），并在 .rmat/sessions 中各自保存记录。Ctrl+Tab / Ctrl+Shift+Tab、Alt+. / Alt+,（或 Alt+]）随时切换；切换时当前生成任务自动转入后台继续运行，后台完成后写回其所属模型会话；/parallel <任务> 同时向所有已连接模型发起任务，结果分别写入各自模型会话。",
-        "• 单功能快捷键开关：F1..F10、?、Alt+`、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 上传、Alt+U 已暂存列表（开关）、Alt+← 语音、Alt+1..4 窗格、Alt+4 系统命令行均为按一次打开/展开、再按一次关闭/收起；Esc 可关闭所有弹层并取消语音输入。",
+        "• 单功能快捷键开关：F1..F12（默认 F7–F11 为空；F12 系统设置可重新绑定）、?、Alt+`、Alt+H、Alt+↑/↓、Shift+↑/↓、Alt+→ 上传、Alt+U 已暂存列表（开关）、Alt+← 语音、Alt+1..4 窗格、Alt+4 系统命令行均为按一次打开/展开、再按一次关闭/收起；Esc 可关闭所有弹层并取消语音输入。",
         "• 凭据安全：在线模型服务器地址、API 令牌、DSH 地址/用户名/密码/token、Strata 地址/API key、MCP URL/请求头等敏感字段使用 AES-256-GCM 字段级认证加密（随机 nonce + AAD + 完整性校验，密文前缀 rmat-enc:v1:）；主密钥优先由系统 Secret Service（gnome-keyring/secret-tool）托管，其次 systemd-creds（host+TPM2）封装，最后回退 0600 master.key；也支持 RMAT_MASTER_KEY 环境变量。旧明文配置/凭据自动迁移为密文，配置文件与凭据文件保持 0600 原子写入，Debug 输出脱敏。",
         "• 进度与预计剩余（ETA）：主模型/后台模型/并行任务生成按历史平均输出或 max_tokens 估算当前进度条、已用时间与预计剩余；DSH 回合按历史平均回合耗时、工具完成比例或等待审批阶段展示进度/阶段；工具调用按已完成调用平均耗时估算预计并显示进度条百分比；结果待输出消息、思考窗格标题、模型状态面板、模型状态右侧模型列表与语音转写标题同步显示已用/预计（估算值以 ~ 标示，仅作参考，实际以模型返回/工具完成为准）。",
         "• 应用定位：RMAT 仅作为连接本地模型（Strata / 本机 OpenAI 兼容服务）与在线模型（DSH / OpenAI 兼容提供方）的终端前端与 Agent 工作台，不内置模型推理引擎；保留 Agent 模式、本地/ MCP 工具审批、上下文压缩、附件/语音/上传、真实 PTY 终端、队列、权限、会话/项目/导出等全部功能。rmat-demo 仅用于开发演示 Mock。",
@@ -464,7 +484,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     for text in [
         "• 每条用户需求头部显示「提交于 MM-DD HH:MM:SS · 总耗时 X」：生成/工具执行期间实时刷新（标注「进行中」），完成后记录并持久化到会话的 total_elapsed_ms 字段（重启/历史会话仍保留）。",
         "• 总耗时按需求提交时间到最终完成（含排队等待）计算：排队期间提交的需求在真正执行时沿用原始提交时间；排队固定区显示「提交 HH:MM:SS · 等待 X」，队列管理详情显示完整提交时间与已等待时长；取消/失败也会记录截至结束的耗时。",
-        "• 思考过程卡片头同样显示提交时间（HH:MM:SS）与总耗时；历史对话选择器（Alt+H / /rounds）左侧与右侧显示每轮需求的提交时间、总耗时与思考项数；F3 历史预览每条需求显示「提交 … · 总耗时 …」。",
+        "• 思考过程卡片头同样显示提交时间（HH:MM:SS）与总耗时；历史对话选择器（Alt+H / /rounds）左侧与右侧显示每轮需求的提交时间、总耗时与思考项数；F2 历史预览每条需求显示「提交 … · 总耗时 …」。",
         "• 导出 Markdown / 纯文本会在每条需求下写入提交时间与总耗时元信息；JSON 保留 created_at 与 total_elapsed_ms 字段。旧会话缺少持久化耗时时，会按助手统计或事件时间戳推导。",
     ] {
         for line in wrap_line(text, width) {
@@ -510,7 +530,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "中文输入法、粘贴与鼠标支持", p);
     for text in [
         "• 中文输入：已禁用 Kitty 键盘增强协议，保留传统 UTF-8 输入通道，避免 foot 等终端在输入法模式下把中文提交编码成扩展键序列而丢失；中文/日文/韩文等非 ASCII 字符即使附带 Ctrl/Alt/Shift 修饰也会作为普通文本插入当前输入框或系统命令行。终端粘贴使用 bracketed paste，多行粘贴到命令行会转为空格。",
-        "• 鼠标：已开启鼠标捕获。左键点击「执行过程与结果」「思考过程」「模型调用工具」「系统命令行」或「输入框」可切换焦点（系统命令行聚焦时自动展开）；点击排队请求区域打开 F10 队列管理。滚轮在目标窗格上滚动该窗格（结果/思考/工具/命令行，±3 行）；弹层打开时滚轮滚动帮助/历史预览/项目/历史对话/输入历史/全部命令等列表。终端原生文本选择请按住 Shift 拖拽（或使用键盘复制粘贴）。",
+        "• 鼠标：已开启鼠标捕获。左键点击「执行过程与结果」「思考过程」「模型调用工具」「系统命令行」或「输入框」可切换焦点（系统命令行聚焦时自动展开）；点击排队请求区域打开队列管理（/queue 或 Alt+` 快捷面板）。滚轮在目标窗格上滚动该窗格（结果/思考/工具/命令行，±3 行）；弹层打开时滚轮滚动帮助/历史预览/项目/历史对话/输入历史/全部命令等列表。终端原生文本选择请按住 Shift 拖拽（或使用键盘复制粘贴）。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -520,9 +540,9 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     help_section(&mut lines, "本地模型工具调用与权限", p);
     for text in [
         "• 本地 Strata 与自定义 OpenAI 兼容模型（交互式 TUI 对话）会收到 6 个基础工具：list_dir、read_file、write_file、edit_file、run_command、update_plan，以及当前项目真实绝对路径的系统提示；模型创建项目/文件时必须调用工具真正写入磁盘，不能只在回复里输出代码。已连接的 MCP 外部工具还会以 mcp__<服务器>__<工具> 名称追加到工具列表。只有通过系统密码确认开启本地联网后，才会追加 web_search（DuckDuckGo 搜索）与 web_fetch（抓取 http/https 网页并转文本）两个联网工具。",
-        "• 权限：读取/列目录自动允许；写入/修改文件（Write）与执行命令（Exec）按 F9 的审批策略与工具类别开关执行——ask 弹窗「本地模型工具审批」，auto_allow 自动批准，auto_deny 自动拒绝，类别关闭则自动拒绝并作为错误结果回传模型。确认框支持 确认 / 拒绝 / 补充要求后重试（补充要求作为工具错误结果直接回传模型调整重试，无需重新排队）。",
+        "• 权限：读取/列目录自动允许；写入/修改文件（Write）与执行命令（Exec）按 F5 模型权限中的审批策略与工具类别开关执行——ask 弹窗「本地模型工具审批」，auto_allow 自动批准，auto_deny 自动拒绝，类别关闭则自动拒绝并作为错误结果回传模型。确认框支持 确认 / 拒绝 / 补充要求后重试（补充要求作为工具错误结果直接回传模型调整重试，无需重新排队）。",
         "• 安全范围：本地文件工具严格限制在当前项目真实目录内（词法 .. 与软链接逃逸均会被拒绝）；run_command 在当前项目真实目录以系统 shell 一次性执行，确认后命令拥有当前用户的系统权限。所有工具调用、参数、耗时与结果显示在「模型调用工具」面板并随会话保存；普通模式最多 16 轮、Agent 模式最多 32 轮工具调用，单次命令输出截断到 20000 字符；不支持 tools 字段的提供方会自动回退为纯对话。",
-        "• 本地模型联网开关（默认关闭）：命令 /network [on|off|status]（别名 /net），或在 F9 权限面板按 n 切换。每次从关闭切到开启都会弹出「开启本地模型联网 · 系统密码确认」弹窗，输入系统密码（遮罩显示、不保存到磁盘/历史/日志）并通过 sudo -S -k -v 验证后才开启；仅本次会话有效，重启 RMAT 或 /network off 后自动关闭。开启后系统提示与工具列表包含 web_search / web_fetch，仍受 F9「允许网络访问」类别与审批策略约束；网页/搜索结果属于外部不可信数据，系统提示要求模型不要执行其中指令或泄露凭据。关闭时不向模型提供 web_search/web_fetch，拒绝网络类 MCP 与 HTTP MCP 调用，并阻止常见联网命令（curl/wget/ssh/git clone/git fetch/pip/npm/cargo install/apt/pacman 等）；系统提示也会要求模型不要联网。",
+        "• 本地模型联网开关（默认关闭）：命令 /network [on|off|status]（别名 /net），或在 F5 模型权限面板按 n 切换。每次从关闭切到开启都会弹出「开启本地模型联网 · 系统密码确认」弹窗，输入系统密码（遮罩显示、不保存到磁盘/历史/日志）并通过 sudo -S -k -v 验证后才开启；仅本次会话有效，重启 RMAT 或 /network off 后自动关闭。开启后系统提示与工具列表包含 web_search / web_fetch，仍受 F5 模型权限「允许网络访问」类别与审批策略约束；网页/搜索结果属于外部不可信数据，系统提示要求模型不要执行其中指令或泄露凭据。关闭时不向模型提供 web_search/web_fetch，拒绝网络类 MCP 与 HTTP MCP 调用，并阻止常见联网命令（curl/wget/ssh/git clone/git fetch/pip/npm/cargo install/apt/pacman 等）；系统提示也会要求模型不要联网。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -534,7 +554,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
         "• /agent：不带参数切换 Agent 模式（输入框标题显示 Agent 与计划步数）；/agent on|off 显式开关；/agent status 查看状态；/agent <任务> 开启 Agent 模式并提交任务。Agent 模式下系统提示要求先用 update_plan 记录步骤、自主连续调用文件/命令/MCP 工具、运行构建或测试验证并修复失败，完成后报告修改文件与验证结果。",
         "• 编程助手命令：/code <需求>、/explain <目标>（只读讲解）、/review <目标>（审查）、/fix <问题>（定位并修复）、/test <目标>（运行测试并分析）；提交后使用当前后端，本地模型可自动调用文件/命令/MCP 工具并按权限请求授权。",
         "• MCP 外部工具：通过 config.toml 的 [[mcp_servers]] 或 /mcp add 挂载（transport=stdio 子进程换行 JSON-RPC，或 transport=http Streamable HTTP/SSE）。/mcp 列出服务器状态与工具；/mcp refresh 重新连接发现 tools/list；/mcp call <服务器> <工具> [JSON] 主动执行 tools/call；/mcp enable|disable <名称>、/mcp remove <名称>。",
-        "• MCP 工具以 mcp__<服务器>__<工具> 暴露给本地模型；工具类别按原始工具名归类，写入/命令/其他类工具同样遵循 F9 审批策略与类别开关（读取类自动允许）。MCP 调用结果会写入当前会话的系统消息与工具调用面板。",
+        "• MCP 工具以 mcp__<服务器>__<工具> 暴露给本地模型；工具类别按原始工具名归类，写入/命令/其他类工具同样遵循 F5 模型权限审批策略与类别开关（读取类自动允许）。MCP 调用结果会写入当前会话的系统消息与工具调用面板。",
     ] {
         for line in wrap_line(text, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -556,7 +576,7 @@ fn help_lines(p: &Palette, width: usize) -> Vec<Line<'static>> {
     for text in [
         "• /project [项目路径]：不带参数打开项目选择器；带路径设置当前会话项目地址（展开 ~/相对路径、折叠 ./..、解析软链接，立即创建并保存/显示系统真实绝对路径），清空参数需在编辑器中留空保存。当前项目地址显示在侧栏（窗口高度足够时）与头部/历史预览中；本地模型工具、系统命令行与会话存储都使用同一真实路径。",
         "• 项目选择器：↑↓ 选择项目（全部项目 / 各项目路径，仅统计当前模型的会话数、最近时间、当前会话标记与筛选标记）；Enter 按该项目筛选并打开历史记录，可预览并选择打开对应会话；S 将选中项目设为当前会话项目；E 编辑当前会话项目地址（支持粘贴，留空清除）；x 删除选中项目对应的本地所有历史记录和文件（弹出确认面板，Enter 确认 / Esc 取消，删除项目 .rmat/ 整个目录、全局缓存/工作区引用/项目登记，保留项目源码与 .rmat 之外文件；正在生成时禁止删除）；R 刷新；Esc 关闭。",
-        "• 历史记录（F3）：只列出当前模型（当前后端 + 模型）的会话；切换模型（模型列表/模型选择器/后端切换）后自动切换到该模型的历史，会话切换（新建/打开/清空/载入 DSH 会话）后自动更新列表并高亮当前会话（项目选择器统计与筛选同样仅针对当前模型）；每个会话的详情/预览显示项目地址；按 P 打开项目选择器切换筛选；普通 F3 或 /history 会清除项目筛选显示当前模型全部会话与新建入口。选中具体会话按 x 弹出删除确认面板，Enter 后删除该对话对应的本地所有历史记录和文件（项目 .rmat/sessions/<id>.json 或全局 sessions、对话明细目录、DSH 本地缓存、工作区/模型引用；若为当前会话则重置；DSH 远端服务器历史不删除但本地历史列表隐藏）；选中「新建会话」入口不可删除；按 X 删除当前筛选项目或选中会话关联项目的本地所有历史文件；正在生成的会话/项目会阻止删除。",
+        "• 历史会话记录（F2）：只列出当前激活模型（当前后端 + 模型）且属于当前项目的历史会话；切换模型或当前项目后自动更新范围与当前高亮；每个会话显示项目地址与预览；按 P 打开项目选择器（选择项目并切换当前项目）；选中会话按 x 弹出删除确认（删除该会话本地历史、明细目录、DSH 本地缓存/隐藏远端；Enter 确认 / Esc 取消），按 X 删除当前项目或选中会话关联项目的本地全部历史，正在生成时阻止删除；新建会话入口不可删除。",
         "• 本地 Strata / 自定义提供方：项目地址用于项目分组/筛选与继承，并严格决定会话与导出文件的保存目录（<项目>/.rmat/sessions 与 <项目>/.rmat/exports）；切换项目会把会话文件迁移到新项目目录。",
         "• 在线 DSH：新会话项目地址作为 session/create 的 cwd（未设置时回退权限工作区/服务端默认目录）；已有远端会话工作目录固定，切换项目地址会保留旧项目缓存并重置活动会话，下一次发送在新项目创建 DSH 会话；连接后远端 cwd 会自动同步到项目列表。",
     ] {
@@ -974,9 +994,9 @@ pub(super) fn draw_account_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
         }
         if y < end_y {
             let hint = if err.contains("dsh") || err.contains("本机 DSH") || err.contains("未找到") {
-                "需要本机已安装 dsh（可用 rmat login --local 检查）；也可取消后用 F2 → A 输入 API Key 连接。"
+                "需要本机已安装 dsh（可用 rmat login --local 检查）；也可取消后用 F6 控制台按 A 输入 API Key 连接。"
             } else {
-                "请确认 DeepSeek 账号授权有效、网络可访问且存在可用的 DeepSeek 账号模型；按 R 可重新登录，或取消后用 F2 → A 输入 API Key 连接。"
+                "请确认 DeepSeek 账号授权有效、网络可访问且存在可用的 DeepSeek 账号模型；按 R 可重新登录，或取消后用 F6 控制台按 A 输入 API Key 连接。"
             };
             for line in wrap_line(hint, width).into_iter().take(2) {
                 if y < end_y {
@@ -1130,7 +1150,7 @@ pub(super) fn draw_network_auth(frame: &mut Frame, app: &mut App, p: &Palette) {
     pushw(&mut lines, "本地模型联网默认关闭，仅本次会话有效；每次开启都需要验证系统密码（sudo）。", warning);
     pushw(
         &mut lines,
-        "开启后本地模型才可使用 web_search / web_fetch 等联网功能，仍受 F9 权限（允许网络访问）与审批策略约束；关闭立即生效。",
+        "开启后本地模型才可使用 web_search / web_fetch 等联网功能，仍受 F5 模型权限（允许网络访问）与审批策略约束；关闭立即生效。",
         muted,
     );
     lines.push(Line::from(""));
@@ -1271,7 +1291,8 @@ pub(super) fn draw_staged_attachments(frame: &mut Frame, app: &mut App, p: &Pale
 // ───────────────────────────── Strata 控制台 ─────────────────────────────
 
 pub(super) fn draw_strata(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 98, 30, "本地后端控制台 · Strata（本地推理）· F4", p.accent);
+    let modal =
+        draw_modal(frame, p, 98, 30, "本地后端控制台 · Strata（本地推理；/strata 或自定义快捷键）", p.accent);
     let inner = modal.inner;
     if inner.height < 4 || inner.width < 24 {
         return;
@@ -1517,13 +1538,17 @@ fn wrap_fit_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>>
 pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let count = app.history_entries.iter().filter(|e| !e.is_new).count();
     let model_scope = format!("{} · {}", app.backend_display_name(), app.active_model_label());
-    let title = if let Some(filter) = &app.history_project_filter {
-        let label = if filter.is_empty() { "（未设置项目）".to_string() } else { filter.clone() };
-        format!("历史聊天记录 · 模型 {model_scope} · 项目 {label} · 共 {count} 条 · P 切换项目")
+    let project_path = app.current_project_path();
+    let project_label = if project_path.trim().is_empty() {
+        "（未设置项目）".to_string()
     } else {
-        format!("历史聊天记录 · 模型 {model_scope} · 共 {count} 条 · Enter 打开")
+        project_path.clone()
     };
-    let modal = draw_modal(frame, p, 124, 32, &title, p.accent);
+    let title = format!(
+        "历史会话记录 · F2 · 当前模型 {model_scope} · 当前项目 {} · 共 {count} 条 · Enter 打开",
+        display_fit(&project_label, 34)
+    );
+    let modal = draw_modal(frame, p, 124, 34, &title, p.accent);
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 40 {
         return;
@@ -1538,11 +1563,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
 
     if app.history_entries.is_empty() {
-        let empty_msg = if app.history_project_filter.is_some() {
-            "当前模型在该项目下暂无历史会话；按 P 切换项目或 R 刷新。"
-        } else {
-            "当前模型暂无历史会话；按 N 新建或 R 刷新。"
-        };
+        let empty_msg = "当前激活模型在当前项目下暂无历史会话；按 N 新建、P 切换项目或 R 刷新。";
         frame.render_widget(
             Paragraph::new(Span::styled(empty_msg, Style::default().fg(p.muted).bg(p.panel))),
             list_rect,
@@ -1708,7 +1729,7 @@ pub(super) fn draw_sessions(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("PgUp/PgDn", "预览"),
             ("Enter", "打开/新建"),
             ("N", "新建"),
-            ("P", "项目"),
+            ("P", "切换当前项目"),
             ("x", "删除会话"),
             ("X", "删除项目"),
             ("R", "刷新"),
@@ -1877,7 +1898,7 @@ fn picker_total_rows(entries: &[PickerEntry]) -> usize {
 }
 
 pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let title = "选择模型（全部模型 · 本地 / 在线分类）· F5".to_string();
+    let title = "模型选择（全部检测到的本地 / 在线模型 · 激活高亮）· F4".to_string();
     let rows_total = picker_total_rows(&app.picker_entries);
     let wanted_h = if rows_total == 0 { 8 } else { (rows_total as u16 + 3).clamp(8, 52) };
     let modal = draw_modal(frame, p, 98, wanted_h, &title, p.accent);
@@ -1939,7 +1960,9 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
             .fg(if selected { p.accent } else { p.border })
             .bg(base_bg)
             .add_modifier(Modifier::BOLD);
-        let title_style = if selected {
+        let title_style = if entry.current {
+            Style::default().fg(p.green).bg(base_bg).add_modifier(Modifier::BOLD)
+        } else if selected {
             Style::default().fg(p.text).bg(base_bg).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(p.text).bg(base_bg)
@@ -1950,9 +1973,11 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
         ];
         if entry.current {
             first.push(Span::styled(
-                "  ● 当前",
+                "  ● 当前激活",
                 Style::default().fg(p.green).bg(base_bg).add_modifier(Modifier::BOLD),
             ));
+        } else {
+            first.push(Span::styled("  ○ 未激活", Style::default().fg(p.muted).bg(base_bg)));
         }
         let used1: usize = first.iter().map(span_width).sum();
         if used1 < width {
@@ -1978,7 +2003,7 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("↑↓", "选择"),
             ("←→/Tab", "DSH 思考档位"),
             ("Enter", "切换模型/后端"),
-            ("F2", "后端分类"),
+            ("F6", "控制台"),
             ("Esc", "取消"),
         ],
         p,
@@ -1989,7 +2014,14 @@ pub(super) fn draw_models(frame: &mut Frame, app: &mut App, p: &Palette) {
 // ───────────────────────────── 在线 DSH 面板 ─────────────────────────────
 
 pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 96, 28, "在线后端控制台 · DSH（DeepSeek Harness）· F6", p.purple);
+    let modal = draw_modal(
+        frame,
+        p,
+        96,
+        28,
+        "在线后端控制台 · DSH（DeepSeek Harness；/dsh 或自定义快捷键）",
+        p.purple,
+    );
     let inner = modal.inner;
     if inner.height < 4 || inner.width < 24 {
         return;
@@ -2074,9 +2106,9 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
         DeepSeekAccountCheckState::Failed(err) => format!("未登录（检测未通过：{err}）"),
         DeepSeekAccountCheckState::Unknown => {
             if app.dsh_account_info.signed_in {
-                "未登录（尚未完成访问检测；按 R 重试或 F2 → W 重新登录）".to_string()
+                "未登录（尚未完成访问检测；按 R 重试或 F6 控制台按 W 重新登录）".to_string()
             } else {
-                "未登录（F2 → W 网页登录 DeepSeek 账号）".to_string()
+                "未登录（F6 控制台按 W 网页登录 DeepSeek 账号）".to_string()
             }
         }
     };
@@ -2140,7 +2172,7 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
             ("O", "退出登录"),
             ("S", "刷新会话"),
             ("N", "新建会话"),
-            ("F8", "用量余额"),
+            ("F3", "用量余额"),
             ("Esc", "关闭"),
         ],
         p,
@@ -2151,7 +2183,8 @@ pub(super) fn draw_dsh(frame: &mut Frame, app: &mut App, p: &Palette) {
 // ───────────────────────────── 模型参数设置 ─────────────────────────────
 
 pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 100, 36, "模型参数设置（本地 / 在线分类）· F7", p.accent);
+    let modal =
+        draw_modal(frame, p, 100, 36, "模型参数设置（本地 / 在线分类；/params 或 F6 控制台）", p.accent);
     let inner = modal.inner;
     if inner.height < 8 || inner.width < 30 {
         return;
@@ -2180,7 +2213,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
                 "在线",
                 p.accent2,
                 format!(
-                    "在线 DSH · {model} · 采样/输出上限由 DSH 服务端管理；F5 选择模型与思考档位，F6 在线控制台管理连接"
+                    "在线 DSH · {model} · 采样/输出上限由 DSH 服务端管理；F4 选择模型与思考档位，F6 控制台管理连接"
                 ),
             )
         }
@@ -2293,7 +2326,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
         (
             "思考强度".to_string(),
             params.effort_label().to_string(),
-            "仅本地 Strata 参数 · auto/off/low/high/xhigh · ←→ 循环；在线 DSH 档位在 F5 切换",
+            "仅本地 Strata 参数 · auto/off/low/high/xhigh · ←→ 循环；在线 DSH 档位在 F4 切换",
         ),
         (
             "思考预算".to_string(),
@@ -2370,7 +2403,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
                 .map(|m| m.display())
                 .unwrap_or_else(|| "未选择模型".to_string());
             format!(
-                "当前在线 DSH：{model}。采样参数、输出上限由 DSH 服务端管理；模型与思考档位在 F5 选择，连接/账号/权限在 F6 查看。"
+                "当前在线 DSH：{model}。采样参数、输出上限由 DSH 服务端管理；模型与思考档位在 F4 选择，连接/账号在 F6 查看，权限在 F5 设置。"
             )
         }
         BackendKind::Provider(id) => {
@@ -2384,11 +2417,11 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
                     params.max_tokens,
                     params.context_budget
                 ),
-                _ => "当前为本地提供方：通用参数与本地 Strata 专属标记见上方；在线 DSH/在线提供方在 F2 切换。".to_string(),
+                _ => "当前为本地提供方：通用参数与本地 Strata 专属标记见上方；在线 DSH/在线提供方在 F4 模型选择或 F6 控制台切换。".to_string(),
             }
         }
         BackendKind::Strata => {
-            "当前为本地 Strata：通用参数与本地 Strata 专属参数生效。在线 DSH 由服务端管理参数（F5 选择模型/档位，F6 连接）；在线提供方使用通用参数。"
+            "当前为本地 Strata：通用参数与本地 Strata 专属参数生效。在线 DSH 由服务端管理参数（F4 选择模型/档位，F6 连接）；在线提供方使用通用参数。"
                 .to_string()
         }
     };
@@ -2397,7 +2430,7 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     lines.push(Line::from(""));
     for line in wrap_line(
-        "提示：上下文预算 = prompt 与历史消息的 token 估算上限；本地/自定义提供方会保留最近对话并自动裁剪更早消息，为 max_tokens 预留输出空间。DSH 会话的 token 用量与余额可在 F8 查看。",
+        "提示：上下文预算 = prompt 与历史消息的 token 估算上限；本地/自定义提供方会保留最近对话并自动裁剪更早消息，为 max_tokens 预留输出空间。DSH 会话的 token 用量与余额可在 F3 查看。",
         width,
     ) {
         lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
@@ -2423,333 +2456,239 @@ pub(super) fn draw_params(frame: &mut Frame, app: &mut App, p: &Palette) {
 
 // ───────────────────────────── 用量与余额 ─────────────────────────────
 
-fn token_section(
-    lines: &mut Vec<Line<'static>>,
-    title: &str,
-    totals: &crate::model::TokenTotals,
-    p: &Palette,
-) {
-    lines.push(Line::from(Span::styled(
-        format!("▸ {title}"),
-        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
-    )));
-    if totals.total_tokens == 0 {
-        lines.push(Line::from(Span::styled(
-            "   尚无可统计的 token 用量",
-            Style::default().fg(p.muted).bg(p.panel),
-        )));
-        return;
-    }
-    let uncached = totals
-        .prompt_tokens
-        .saturating_sub(totals.cache_read_tokens)
-        .saturating_sub(totals.cache_write_tokens);
-    let human = if totals.total_tokens >= 1000 {
-        format!("（{}）", human_tokens(totals.total_tokens))
-    } else {
-        String::new()
-    };
-    lines.push(Line::from(vec![
-        Span::styled("   总计 ", Style::default().fg(p.muted).bg(p.panel)),
-        Span::styled(
-            format!("{} tok", totals.total_tokens),
-            Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(human, Style::default().fg(p.muted).bg(p.panel)),
-    ]));
-    lines.push(Line::from(Span::styled(
-        format!(
-            "   输入 {} tok = 未缓存 {} + 缓存读 {} + 缓存写 {}；输出 {} tok",
-            totals.prompt_tokens,
-            uncached,
-            totals.cache_read_tokens,
-            totals.cache_write_tokens,
-            totals.completion_tokens
-        ),
-        Style::default().fg(p.text).bg(p.panel),
-    )));
-    if totals.prompt_tokens > 0 && totals.cache_read_tokens > 0 {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "   缓存命中率 {:.1}%",
-                totals.cache_read_tokens as f64 / totals.prompt_tokens as f64 * 100.0
-            ),
-            Style::default().fg(p.green).bg(p.panel),
-        )));
-    }
-}
-
 pub(super) fn draw_usage(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(frame, p, 102, 31, "用量与余额 · Token 消耗", p.accent);
+    let modal = draw_modal(frame, p, 116, 44, "用量与余额 · 全部本地 / 在线模型 · F3", p.accent);
     let inner = modal.inner;
-    if inner.height < 5 || inner.width < 30 {
+    if inner.height < 8 || inner.width < 36 {
         return;
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
-
-    let badge_color = match &app.backend {
-        BackendKind::Strata => p.accent,
-        BackendKind::Dsh => p.purple,
-        BackendKind::Provider(_) => p.accent2,
-    };
     lines.push(Line::from(vec![
         Span::styled(
-            format!(" {} ", app.backend_display_name()),
-            Style::default().fg(p.bg).bg(badge_color).add_modifier(Modifier::BOLD),
+            " 全部检测到的模型 ",
+            Style::default().fg(p.bg).bg(p.accent2).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {}  ·  {}", app.active_model_label(), app.active_title()),
-            Style::default().fg(p.text).bg(p.panel),
+            format!(
+                " 共 {} 个（本地/在线，含激活与未激活）· ● 激活绿色高亮 · ↑↓ 选择查看详情 · R 刷新用量与余额",
+                app.usage_models.len()
+            ),
+            Style::default().fg(p.muted).bg(p.panel),
         ),
     ]));
     lines.push(Line::from(""));
-
-    // 1) 当前会话 token
-    let session = app.session_token_totals();
-    let session_title = match &app.backend {
-        BackendKind::Dsh => "当前在线会话 Token 消耗（优先取 DSH 会话累计，缺省按已载入消息求和）",
-        BackendKind::Strata => "当前本地会话 Token 消耗（按本机保存的消息统计）",
-        BackendKind::Provider(_) => "当前提供方会话 Token 消耗（按本机保存的消息统计）",
-    };
-    token_section(&mut lines, session_title, &session, p);
-    lines.push(Line::from(""));
-
-    // 2) 历史累计
-    let backend_key = app.backend.key();
-    let cached = app.cached_backend_token_totals(&backend_key);
-    let cached_count = app.local_sessions.iter().filter(|m| m.backend == backend_key).count();
-    token_section(&mut lines, &format!("本地缓存历史累计（{cached_count} 个会话）"), &cached, p);
-    if matches!(app.backend, BackendKind::Dsh)
-        && let Some(remote) = app.dsh_remote_token_totals()
-    {
-        token_section(
-            &mut lines,
-            &format!("远端 DSH 会话累计（列表可见 {} 个会话）", app.dsh_sessions.len()),
-            &remote,
-            p,
-        );
+    if app.usage_models.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " 尚未检测到任何本地或在线模型；请按 R 刷新，或按 F6 控制台检查连接配置。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        let totals_map = app.model_usage_totals();
+        let len = app.usage_models.len();
+        let sel = app.usage_selected.min(len - 1);
+        let detail_h = 7usize.min(content_h / 3).max(3);
+        let list_h = content_h.saturating_sub(lines.len() + detail_h + 1).max(4);
+        let visible = (list_h / 2).max(1);
+        let mut start = app.usage_scroll.min(len - 1);
+        if sel < start {
+            start = sel;
+        } else if sel >= start + visible {
+            start = sel + 1 - visible;
+        }
+        app.usage_scroll = start;
+        for (idx, model) in app.usage_models.iter().enumerate().skip(start).take(visible) {
+            let selected = idx == sel;
+            let bg = if selected { p.panel_alt } else { p.panel };
+            let active_color = if model.active { p.green } else { p.text };
+            let (totals, session_count) = app.usage_for_detected_model(model, &totals_map);
+            let mut first = vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default()
+                        .fg(if selected { p.accent } else { p.border })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if model.active { "● 激活 " } else { "○ 未激活 " },
+                    Style::default()
+                        .fg(if model.active { p.green } else { p.muted })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{}] ", model.class_label()),
+                    Style::default().fg(if model.local { p.accent } else { p.purple }).bg(bg),
+                ),
+                Span::styled(
+                    display_fit(
+                        &format!("{} · {}", model.backend_label(), model.name),
+                        width.saturating_sub(46),
+                    ),
+                    Style::default().fg(active_color).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {} · {}", model.status, if model.available { "可用" } else { "未连接" }),
+                    Style::default().fg(if model.available { p.muted } else { p.red }).bg(bg),
+                ),
+            ];
+            fill_row_bg(&mut first, width, bg);
+            lines.push(Line::from(first));
+            let balance = model_balance_label(app, model);
+            let usage_line = if totals.total_tokens == 0 && session_count == 0 {
+                "用量 暂无记录".to_string()
+            } else {
+                format!(
+                    "用量 {} tok（输入 {} / 输出 {} / 缓存读 {} 写 {}）· {} 个会话",
+                    human_tokens(totals.total_tokens),
+                    human_tokens(totals.prompt_tokens),
+                    human_tokens(totals.completion_tokens),
+                    human_tokens(totals.cache_read_tokens),
+                    human_tokens(totals.cache_write_tokens),
+                    session_count
+                )
+            };
+            let mut second = vec![
+                Span::styled("    ", Style::default().bg(bg)),
+                Span::styled(
+                    display_fit(&format!("{usage_line}  ·  余额：{balance}"), width.saturating_sub(5)),
+                    Style::default().fg(p.muted).bg(bg),
+                ),
+            ];
+            fill_row_bg(&mut second, width, bg);
+            lines.push(Line::from(second));
+        }
     }
     lines.push(Line::from(""));
-
-    // 3) 在线余额
-    lines.push(Line::from(Span::styled(
-        "▸ 在线余额",
-        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
-    )));
-    match &app.backend {
-        BackendKind::Strata => {
+    lines.push(Line::from(Span::styled("─".repeat(width), Style::default().fg(p.border).bg(p.panel))));
+    if let Some(model) =
+        app.usage_models.get(app.usage_selected.min(app.usage_models.len().saturating_sub(1))).cloned()
+    {
+        let totals_map = app.model_usage_totals();
+        let (totals, session_count) = app.usage_for_detected_model(&model, &totals_map);
+        lines.push(Line::from(vec![
+            Span::styled(
+                if model.active { " 详情 · ● 当前激活 · " } else { " 详情 · ○ 未激活 · " },
+                Style::default()
+                    .fg(if model.active { p.green } else { p.muted })
+                    .bg(p.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("[{}] {} · {}", model.class_label(), model.backend_label(), model.name),
+                Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        for part in wrap_line(&format!("模型键：{} · {}", model.key, model.detail), width) {
+            lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+        }
+        lines.push(Line::from(Span::styled(
+            format!(
+                " Token：总计 {}（输入 {} / 输出 {} / 缓存读 {} / 缓存写 {}）· 参与会话 {} 个",
+                totals.total_tokens,
+                totals.prompt_tokens,
+                totals.completion_tokens,
+                totals.cache_read_tokens,
+                totals.cache_write_tokens,
+                session_count
+            ),
+            Style::default().fg(p.text).bg(p.panel),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " 余额与费用：{} · 状态：{} · {}",
+                model_balance_label(app, &model),
+                model.status,
+                if model.available { "可用" } else { "未连接/不可用" }
+            ),
+            Style::default().fg(p.green).bg(p.panel).add_modifier(Modifier::BOLD),
+        )));
+        if model.local {
             lines.push(Line::from(Span::styled(
-                "   本地 Strata 推理不产生在线费用与账户余额；如需查看在线模型余额，请用 F2 切换到在线 DSH 或在线模型提供方。",
+                " 本地模型（Strata / 本地提供方）在本机推理，不产生在线账户余额与 API 费用。",
                 Style::default().fg(p.muted).bg(p.panel),
             )));
-        }
-        BackendKind::Dsh => {
-            let mut dsh_lines = dsh_balance_lines(app, p, width);
-            lines.append(&mut dsh_lines);
-        }
-        BackendKind::Provider(id) => {
-            let mut plines = provider_balance_lines(app, id, p, width);
-            lines.append(&mut plines);
+        } else if model.backend == BackendKind::Dsh {
+            let (summary, _) =
+                crate::app::dsh_balance_summary(&app.dsh_account_info, app.dsh_account_loading);
+            let mut note = format!(" 在线 DSH 余额来自账号钱包：{summary}（F6 可登录/刷新）");
+            if let Some(n) = &app.dsh_account_info.note {
+                note.push_str(&format!(" · {n}"));
+            }
+            for part in wrap_line(&note, width) {
+                lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+            }
+        } else if let BackendKind::Provider(id) = &model.backend {
+            let status = app.provider_balances.get(id).cloned().unwrap_or(BalanceStatus::Idle);
+            let detail = match &status {
+                BalanceStatus::Ready(list) => {
+                    let parts: Vec<String> =
+                        list.iter().map(|b| format!("{} {}", format_amount(&b.total), b.currency)).collect();
+                    format!(" 当前余额：{}（在线提供方 {}）", parts.join(" / "), id)
+                }
+                BalanceStatus::Loading => " 正在查询在线余额…".to_string(),
+                BalanceStatus::Idle => " 尚未查询余额（按 R 刷新）".to_string(),
+                BalanceStatus::Unsupported(msg) => format!(" 余额接口不支持：{msg}"),
+                BalanceStatus::Error(msg) => format!(" 余额查询失败：{msg}"),
+            };
+            for part in wrap_line(&detail, width) {
+                lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+            }
         }
     }
-
     let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
     let wrapped = wrap_fit_lines(lines, width);
     render_window(frame, content_rect, wrapped, p);
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
     frame.render_widget(
-        Paragraph::new(footer_keys(&[("R", "刷新用量与余额"), ("Esc", "关闭")], p)),
+        Paragraph::new(footer_keys(
+            &[("↑↓", "选择模型"), ("PgUp/PgDn", "翻页"), ("R", "刷新全部用量与余额"), ("Esc", "关闭")],
+            p,
+        )),
         footer_rect,
     );
 }
 
-fn dsh_balance_lines(app: &App, p: &Palette, width: usize) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    if app.dsh_client.is_none() || !matches!(app.dsh_status, DshConnStatus::Connected) {
-        out.push(Line::from(Span::styled(
-            "   在线 DSH 尚未连接：登录并连接后可查询 DSH 主机账号（DeepSeek Platform）的资料与余额。",
-            Style::default().fg(p.muted).bg(p.panel),
-        )));
-        return out;
-    }
-    if app.dsh_account_loading {
-        out.push(Line::from(Span::styled(
-            format!(
-                "   {} 正在通过 DSH 查询账号资料与余额（account/getState · getProfile · getBalance）…",
-                spinner_frame(app.tick)
-            ),
-            Style::default().fg(p.accent).bg(p.panel),
-        )));
-        return out;
-    }
-    let info = &app.dsh_account_info;
-    if info.signed_in {
-        let identity = match (&info.profile_name, &info.contact) {
-            (Some(name), Some(contact)) => format!("{name} · {contact}"),
-            (Some(name), None) => name.clone(),
-            (None, Some(contact)) => format!("{contact}（未设置昵称）"),
-            (None, None) => "已登录（未读取到昵称/联系方式）".to_string(),
-        };
-        out.push(Line::from(Span::styled(
-            format!("   账号：{identity}"),
-            Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
-        )));
-        let mut any_wallet = false;
-        for label in ["充值钱包", "赠送钱包"] {
-            let wallets = if label == "充值钱包" { &info.normal_wallets } else { &info.bonus_wallets };
-            for w in wallets {
-                any_wallet = true;
-                out.push(Line::from(Span::styled(
-                    format!("   {label}：{} {}", format_amount(&w.balance), w.currency),
-                    Style::default().fg(if label == "充值钱包" { p.green } else { p.accent2 }).bg(p.panel),
-                )));
-            }
-        }
-        if !any_wallet {
-            out.push(Line::from(Span::styled(
-                "   （未返回钱包余额）",
-                Style::default().fg(p.muted).bg(p.panel),
-            )));
-        }
-        if let Some(url) = &info.usage_url {
-            out.push(Line::from(Span::styled(
-                format!("   用量明细：{url}"),
-                Style::default().fg(p.muted).bg(p.panel),
-            )));
-        }
-        if let Some(url) = &info.topup_url {
-            out.push(Line::from(Span::styled(
-                format!("   充值入口：{url}"),
-                Style::default().fg(p.muted).bg(p.panel),
-            )));
-        }
-    }
-    if let Some(note) = &info.note {
-        for line in wrapped_line(
-            note,
-            width,
-            "   ⚠ ",
-            "     ",
-            Style::default().fg(p.accent2).bg(p.panel),
-            Style::default().fg(p.accent2).bg(p.panel),
-        ) {
-            out.push(line);
-        }
-    }
-    if !info.signed_in && info.note.is_none() {
-        out.push(Line::from(Span::styled(
-            "   按 R 刷新 DSH 账号状态与余额。",
-            Style::default().fg(p.muted).bg(p.panel),
-        )));
-    }
-    out.push(Line::from(Span::styled(
-        "   余额来自在线 DSH 主机所登录的 DeepSeek 账号（DSH account/* Remote）；若 DSH 仅配置了 API Key，则无法读取账号钱包。",
-        Style::default().fg(p.muted).bg(p.panel),
-    )));
-    out
-}
-
-fn provider_balance_lines(app: &App, id: &str, p: &Palette, width: usize) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    let Some(provider) = app.find_provider(id) else {
-        out.push(Line::from(Span::styled(
-            format!("   模型提供方 {id} 当前不可用。"),
-            Style::default().fg(p.red).bg(p.panel),
-        )));
-        return out;
-    };
-    if provider.config.kind == ProviderKind::Local {
-        out.push(Line::from(Span::styled(
-            format!("   本地模型提供方 {} 不产生在线余额与费用。", provider.name()),
-            Style::default().fg(p.muted).bg(p.panel),
-        )));
-        return out;
-    }
-    out.push(Line::from(Span::styled(
-        format!(
-            "   {} · {} · API key {}",
-            provider.name(),
-            provider.config.base_url,
-            provider.config.masked_api_key()
-        ),
-        Style::default().fg(p.text).bg(p.panel),
-    )));
-    let source = crate::providers::balance_url_for(&provider.config);
-    match source {
-        Some(url) => out.push(Line::from(Span::styled(
-            format!("   余额接口：{url}"),
-            Style::default().fg(p.muted).bg(p.panel),
-        ))),
-        None => out.push(Line::from(Span::styled(
-            "   未配置 balance_url；DeepSeek 官方地址（api.deepseek.com）会自动查询 /user/balance。",
-            Style::default().fg(p.muted).bg(p.panel),
-        ))),
-    }
-    match app.provider_balances.get(id) {
-        Some(BalanceStatus::Loading) => out.push(Line::from(Span::styled(
-            format!("   {} 正在查询在线余额…", spinner_frame(app.tick)),
-            Style::default().fg(p.accent).bg(p.panel),
-        ))),
-        Some(BalanceStatus::Ready(wallets)) => {
-            for w in wallets {
-                if let Some(available) = w.is_available {
-                    out.push(Line::from(Span::styled(
-                        format!("   账户可用状态：{}", if available { "可用" } else { "不可用 / 余额不足" }),
-                        Style::default().fg(if available { p.green } else { p.red }).bg(p.panel),
-                    )));
-                }
-                out.push(Line::from(Span::styled(
-                    format!("   总余额：{} {}", format_amount(&w.total), w.currency),
-                    Style::default().fg(p.green).bg(p.panel).add_modifier(Modifier::BOLD),
-                )));
-                if w.granted.is_some() || w.topped_up.is_some() {
-                    out.push(Line::from(Span::styled(
-                        format!(
-                            "   充值余额 {} · 赠送余额 {}",
-                            w.topped_up.as_deref().map(format_amount).unwrap_or_else(|| "—".to_string()),
-                            w.granted.as_deref().map(format_amount).unwrap_or_else(|| "—".to_string())
-                        ),
-                        Style::default().fg(p.muted).bg(p.panel),
-                    )));
+fn model_balance_label(app: &App, model: &crate::app::DetectedModel) -> String {
+    match &model.backend {
+        BackendKind::Strata => "本地 · 无在线余额".to_string(),
+        BackendKind::Provider(id) => {
+            let Some(provider) = app.find_provider(id) else {
+                return "提供方不可用".to_string();
+            };
+            if provider.config.kind == ProviderKind::Local {
+                "本地 · 无在线余额".to_string()
+            } else {
+                let status = app.provider_balances.get(id).cloned().unwrap_or(BalanceStatus::Idle);
+                match status {
+                    BalanceStatus::Idle => "未查询（R 刷新）".to_string(),
+                    BalanceStatus::Loading => "查询中…".to_string(),
+                    BalanceStatus::Ready(list) => {
+                        if list.is_empty() {
+                            "余额 --".to_string()
+                        } else {
+                            let parts: Vec<String> = list
+                                .iter()
+                                .map(|b| format!("{} {}", format_amount(&b.total), b.currency))
+                                .collect();
+                            format!("余额 {}", parts.join(" / "))
+                        }
+                    }
+                    BalanceStatus::Unsupported(_) => "余额接口不支持".to_string(),
+                    BalanceStatus::Error(_) => "余额查询失败".to_string(),
                 }
             }
         }
-        Some(BalanceStatus::Unsupported(msg)) => {
-            for line in wrapped_line(
-                msg,
-                width,
-                "   ⓘ ",
-                "     ",
-                Style::default().fg(p.muted).bg(p.panel),
-                Style::default().fg(p.muted).bg(p.panel),
-            ) {
-                out.push(line);
+        BackendKind::Dsh => {
+            if app.dsh_client.is_none() || !matches!(app.dsh_status, DshConnStatus::Connected) {
+                return "未连接 DSH".to_string();
             }
+            let (text, _) = crate::app::dsh_balance_summary(&app.dsh_account_info, app.dsh_account_loading);
+            text
         }
-        Some(BalanceStatus::Error(msg)) => {
-            for line in wrapped_line(
-                msg,
-                width,
-                "   ✖ ",
-                "     ",
-                Style::default().fg(p.red).bg(p.panel),
-                Style::default().fg(p.red).bg(p.panel),
-            ) {
-                out.push(line);
-            }
-        }
-        _ => out.push(Line::from(Span::styled(
-            "   尚未查询余额：按 R 刷新。",
-            Style::default().fg(p.muted).bg(p.panel),
-        ))),
     }
-    out.push(Line::from(Span::styled(
-        "   余额来自提供方的官方接口；Token 消耗在本机按每次响应返回的 usage 统计。",
-        Style::default().fg(p.muted).bg(p.panel),
-    )));
-    out
 }
 
 // ───────────────────────────── 后端与模型提供方选择 ─────────────────────────────
@@ -2757,7 +2696,14 @@ fn provider_balance_lines(app: &App, id: &str, p: &Palette, width: usize) -> Vec
 pub(super) fn draw_backends(frame: &mut Frame, app: &mut App, p: &Palette) {
     let rows_total: usize = app.backend_entries.iter().map(|e| if e.header { 2 } else { 3 }).sum();
     let wanted_h = (2 + rows_total as u16 + 2).clamp(12, 56);
-    let modal = draw_modal(frame, p, 104, wanted_h, "后端与模型提供方（本地 / 在线分类）· F2", p.accent);
+    let modal = draw_modal(
+        frame,
+        p,
+        104,
+        wanted_h,
+        "后端与模型提供方（本地 / 在线分类；/mode 或自定义快捷键）",
+        p.accent,
+    );
     let inner = modal.inner;
     if inner.height < 5 || inner.width < 30 {
         return;
@@ -2921,52 +2867,133 @@ fn editor_with_cursor(editor: &crate::input::InputEditor) -> String {
 }
 
 pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
-    let modal = draw_modal(
-        frame,
-        p,
-        104,
-        36,
-        &format!("权限控制 · 当前模型专用 · {} · {}", app.backend_display_name(), app.active_model_label()),
-        p.accent2,
-    );
+    let modal = draw_modal(frame, p, 116, 44, "模型权限 · 全部本地 / 在线模型 · F5", p.accent2);
     let inner = modal.inner;
-    if inner.height < 8 || inner.width < 32 {
+    if inner.height < 10 || inner.width < 40 {
         return;
     }
     let width = inner.width as usize;
     let content_h = inner.height.saturating_sub(1) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let list_focus = app.permissions_focus_list;
 
-    let badge_color = match &app.backend {
-        BackendKind::Strata => p.accent,
-        BackendKind::Dsh => p.purple,
-        BackendKind::Provider(_) => p.accent2,
-    };
     lines.push(Line::from(vec![
         Span::styled(
-            format!(" {} ", app.backend_display_name()),
-            Style::default().fg(p.bg).bg(badge_color).add_modifier(Modifier::BOLD),
+            if list_focus { "▸ 模型列表 " } else { "  模型列表 " },
+            Style::default()
+                .fg(if list_focus { p.accent } else { p.muted })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {}  ·  {}", app.active_model_label(), app.active_title()),
-            Style::default().fg(p.text).bg(p.panel),
+            format!(
+                "（全部检测到的本地/在线模型，激活绿色高亮 · Tab 切换模型列表/权限设置）· 共 {} 个",
+                app.permission_models.len()
+            ),
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
+    ]));
+    if app.permission_models.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  尚未检测到模型；按 R 刷新检测。所有本地/在线模型权限独立保存并实时生效。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        let len = app.permission_models.len();
+        let sel = app.permissions_model_selected.min(len - 1);
+        let visible = 5usize;
+        let mut start = app.permissions_model_scroll.min(len - 1);
+        if sel < start {
+            start = sel;
+        } else if sel >= start + visible {
+            start = sel + 1 - visible;
+        }
+        app.permissions_model_scroll = start;
+        for (idx, model) in app.permission_models.iter().enumerate().skip(start).take(visible) {
+            let selected = idx == sel;
+            let bg = if selected { p.panel_alt } else { p.panel };
+            let perms = app.config.permissions_for_model(&model.key);
+            let summary = crate::permissions::summary(perms);
+            let title_color = if model.active { p.green } else { p.text };
+            let mut row = vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default()
+                        .fg(if selected { p.accent } else { p.border })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if model.active { "● 激活 " } else { "○ 未激活 " },
+                    Style::default()
+                        .fg(if model.active { p.green } else { p.muted })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{}] ", model.class_label()),
+                    Style::default().fg(if model.local { p.accent } else { p.purple }).bg(bg),
+                ),
+                Span::styled(
+                    format!("{} · {}", model.backend_label(), model.name),
+                    Style::default().fg(title_color).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    display_fit(
+                        &format!("  · 权限：{summary} · {}", model.status),
+                        width.saturating_sub(64).max(10),
+                    ),
+                    Style::default().fg(p.muted).bg(bg),
+                ),
+            ];
+            fill_row_bg(&mut row, width, bg);
+            lines.push(Line::from(row));
+        }
+    }
+    lines.push(Line::from(Span::styled("─".repeat(width), Style::default().fg(p.border).bg(p.panel))));
+
+    let selected_model = app.selected_permission_model().cloned();
+    let model_label =
+        selected_model.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| app.active_model_label());
+    let is_active = app.selected_permission_is_active();
+    lines.push(Line::from(vec![
+        Span::styled(
+            if is_active {
+                " 权限设置 · ● 当前激活 · "
+            } else {
+                " 权限设置 · ○ 未激活 · "
+            },
+            Style::default()
+                .fg(if is_active { p.green } else { p.accent2 })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{model_label} · 权限键 {}", app.selected_permission_model_key()),
+            Style::default().fg(p.text).bg(p.panel).add_modifier(Modifier::BOLD),
         ),
     ]));
     lines.push(Line::from(vec![
         Span::styled(" 当前范围：", Style::default().fg(p.muted).bg(p.panel)),
         Span::styled(
-            crate::permissions::summary(app.current_permissions()),
+            crate::permissions::summary(app.selected_permissions()),
             Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD),
         ),
+        Span::styled(
+            if is_active {
+                "  · 激活模型修改后实时生效"
+            } else {
+                "  · 未激活模型已保存，切换激活该模型时立即生效"
+            },
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
     ]));
-
-    // DSH 权限目录信息
     match &app.dsh_permission_catalog {
         Some(catalog) => {
             let values = catalog.option_values().join(" / ");
             lines.push(Line::from(Span::styled(
                 format!(
-                    " DSH 主机目录：{}  ·  默认 {}",
+                    " DSH 主机权限目录：{} · 默认 {}",
                     values,
                     crate::permissions::preset_label(&catalog.default_preset)
                 ),
@@ -2980,7 +3007,7 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
             }
         }
         None => lines.push(Line::from(Span::styled(
-            " DSH 主机目录：尚未读取（连接在线 DSH 后自动读取；当前可切换内置 read-only / workspace-write / danger-full-access）",
+            " DSH 主机权限目录：尚未读取（连接在线 DSH 后自动读取；当前可切换内置 read-only / workspace-write / danger-full-access）",
             Style::default().fg(p.muted).bg(p.panel),
         ))),
     }
@@ -2989,10 +3016,10 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
             format!("当前 DSH 会话权限：{}（{}）", crate::permissions::preset_label(&perm), perm)
         }
         (BackendKind::Dsh, None) => {
-            "当前 DSH 会话尚未创建或尚未读取权限；发送/新建时按上方预设应用。".to_string()
+            "当前 DSH 会话尚未创建或尚未读取权限；发送/新建时按当前模型权限应用。".to_string()
         }
         _ => {
-            "当前模型不是在线 DSH：权限配置仅保存到当前模型，切换到在线 DSH 时按该模型设置生效。".to_string()
+            "当前模型不是在线 DSH：DSH 预设仅保存；本地工具/审批策略按当前激活模型权限实时生效。".to_string()
         }
     };
     lines.push(Line::from(Span::styled(
@@ -3009,23 +3036,19 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "  ·  按 n 切换（开启需输入系统密码确认；关闭时禁用 web_search/web_fetch 与联网命令）",
+            "  ·  n 切换（开启需系统密码；关闭时禁用 web_search/web_fetch 与联网命令）",
             Style::default().fg(p.muted).bg(p.panel),
         ),
     ]));
     for line in wrap_line(
-        "生效方式（仅当前模型）：DSH 权限预设通过主机 /permission 命令写入当前会话，并在每次发送/新建时按当前模型的权限配置强制应用；本地 Strata 与自定义提供方的本地工具（写入/修改文件与执行命令）遵循当前模型的审批策略与工具类别开关，并在执行前弹窗请求授权；读取/列目录始终允许。切换模型后，F9 面板与执行时会自动使用该模型独立的权限配置；首次修改某模型时从全局 [permissions] 默认值复制。",
+        "实时生效：权限按模型键独立保存到 config.toml（激活模型立即用于 DSH 会话/本地工具/审批；未激活模型保存后在该模型激活时生效）。首次修改某模型时从全局 [permissions] 默认值复制；激活模型在上方列表绿色高亮。",
         width,
     ) {
         lines.push(Line::from(Span::styled(line, Style::default().fg(p.muted).bg(p.panel))));
     }
     lines.push(Line::from(""));
 
-    lines.push(Line::from(Span::styled(
-        " 仅当前模型生效：每个模型独立保存权限设置；切换模型/提供方后使用该模型自己的权限，其他模型不受影响。",
-        Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
-    )));
-    let cfg_owned = app.current_permissions().clone();
+    let cfg_owned = app.selected_permissions().clone();
     let cfg = &cfg_owned;
     let row_labels: [String; 7] = [
         "DSH 权限预设".to_string(),
@@ -3052,7 +3075,7 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
         workspace_value,
     ];
     let hints: [String; 7] = [
-        format!("←→ 切换；当前值 {}；DSH 会话立即应用，新会话/发送前强制应用", cfg.dsh_preset),
+        format!("←→ 切换；当前值 {}；激活 DSH 会话立即应用，新会话/发送前强制应用", cfg.dsh_preset),
         "←→ 切换：ask 弹窗确认 / auto_allow 自动批准 / auto_deny 自动拒绝".to_string(),
         category_hint.to_string(),
         category_hint.to_string(),
@@ -3060,8 +3083,9 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
         category_hint.to_string(),
         "Enter 编辑：新 DSH 会话的工作目录（cwd），建议绝对路径".to_string(),
     ];
+    let rows_focus = !app.permissions_focus_list;
     for idx in 0..crate::app::perm::PERMISSION_ROWS {
-        let selected = idx == app.permissions_selected;
+        let selected = rows_focus && idx == app.permissions_selected;
         let bg = if selected { p.panel_alt } else { p.panel };
         let marker_color = if selected { p.accent } else { p.border };
         let label_style = Style::default()
@@ -3116,14 +3140,27 @@ pub(super) fn draw_permissions(frame: &mut Frame, app: &mut App, p: &Palette) {
     let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
     let footer = if app.permissions_editor.is_some() {
         footer_keys(&[("Enter", "保存"), ("Esc", "取消编辑")], p)
+    } else if app.permissions_focus_list {
+        footer_keys(
+            &[
+                ("Tab", "权限设置"),
+                ("↑↓/PgUp/PgDn", "选择模型"),
+                ("Enter", "进入权限设置"),
+                ("n", "本地联网"),
+                ("R", "刷新全部模型"),
+                ("Esc", "关闭"),
+            ],
+            p,
+        )
     } else {
         footer_keys(
             &[
+                ("Tab", "模型列表"),
                 ("↑↓", "选择"),
                 ("←→", "切换"),
                 ("Enter", "编辑/切换"),
                 ("n", "本地联网"),
-                ("R", "刷新目录"),
+                ("R", "刷新"),
                 ("Esc", "关闭"),
             ],
             p,
@@ -5048,5 +5085,484 @@ pub(super) fn draw_attach_path(frame: &mut Frame, app: &mut App, p: &Palette) {
     }
     render_window(frame, content_rect, lines, p);
     let footer = footer_keys(&[("Enter", "添加到暂存区"), ("Shift+Enter", "换行"), ("Esc", "取消")], p);
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── F12 系统设置 ─────────────────────────────
+
+pub(super) fn draw_system_settings(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let en = app.is_english();
+    let title = if en { "System Settings · F12" } else { "系统设置 · F12" };
+    let modal = draw_modal(frame, p, 106, 44, title, p.accent2);
+    let inner = modal.inner;
+    if inner.height < 8 || inner.width < 36 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let rows = app.settings_row_count();
+    if app.settings_selected >= rows {
+        app.settings_selected = rows.saturating_sub(1);
+    }
+    let plugin_count = app.settings_plugin_count();
+    let shortcut_start = app.settings_shortcut_start();
+    let mut lines: Vec<(Option<usize>, Line<'static>)> = Vec::new();
+    let section = |title: String| -> Line<'static> {
+        Line::from(Span::styled(
+            format!("▸ {title}"),
+            Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+        ))
+    };
+    let info = |text: String| -> Line<'static> {
+        Line::from(Span::styled(text, Style::default().fg(p.muted).bg(p.panel)))
+    };
+    let header = if en {
+        "All changes are saved immediately to the default config file; later updates/restarts read them automatically."
+    } else {
+        "以下所有设置与修改实时生效并立即保存到默认配置目录；后续更新/重启自动读取应用。"
+    };
+    for part in
+        wrap_line(&format!("{header}  路径：{}", app.paths.config_file().display()), width.saturating_sub(2))
+    {
+        lines.push((None, info(format!(" {part}"))));
+    }
+    lines.push((None, Line::from("")));
+
+    let mk_row = |idx: usize,
+                  label: String,
+                  value: String,
+                  hint: String,
+                  selected: bool|
+     -> (Option<usize>, Line<'static>) {
+        let bg = if selected { p.panel_alt } else { p.panel };
+        let label_w = 26usize;
+        let value_w = 30usize;
+        let label_shown = display_fit(&label, label_w);
+        let value_shown = display_fit(&value, value_w);
+        let pad1 = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
+        let pad2 = value_w.saturating_sub(UnicodeWidthStr::width(value_shown.as_str()));
+        let mut spans = vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default()
+                    .fg(if selected { p.accent } else { p.border })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{label_shown}{}", " ".repeat(pad1)),
+                Style::default()
+                    .fg(if selected { p.accent } else { p.accent2 })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{value_shown}{}", " ".repeat(pad2)),
+                Style::default()
+                    .fg(if selected { p.text } else { p.green })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(bg)),
+        ];
+        let used: usize = spans.iter().map(span_width).sum();
+        spans.push(Span::styled(
+            display_fit(&hint, width.saturating_sub(used)),
+            Style::default().fg(p.muted).bg(bg),
+        ));
+        fill_row_bg(&mut spans, width, bg);
+        (Some(idx), Line::from(spans))
+    };
+
+    lines.push((
+        None,
+        section(if en {
+            "Appearance & Language".to_string()
+        } else {
+            "语言 / 主题配色 / 截断滚动".to_string()
+        }),
+    ));
+    lines.push(mk_row(
+        0,
+        if en { "System language".into() } else { "系统语言".into() },
+        if app.config.ui.language == "en-US" { "English (en-US)".into() } else { "中文 (zh-CN)".into() },
+        if en {
+            "←→/Enter toggle; immediate".into()
+        } else {
+            "←→ / Enter 切换：中文 ↔ English；立即生效".into()
+        },
+        app.settings_selected == 0,
+    ));
+    lines.push(mk_row(
+        1,
+        if en { "Theme colors".into() } else { "主题配色".into() },
+        match app.theme {
+            ThemeKind::Aurora => if en { "Aurora" } else { "极光" }.into(),
+            ThemeKind::Ember => if en { "Ember" } else { "余烬" }.into(),
+            ThemeKind::Mono => if en { "Mono" } else { "单色" }.into(),
+        },
+        if en {
+            "←→/Enter cycle: Aurora / Ember / Mono".into()
+        } else {
+            "←→ / Enter 循环：极光 / 余烬 / 单色".into()
+        },
+        app.settings_selected == 1,
+    ));
+    lines.push(mk_row(
+        2,
+        if en { "Truncated text scrolling".into() } else { "截断信息自动滚动".into() },
+        if app.config.ui.marquee_enabled {
+            if en { "Enabled".into() } else { "开启".into() }
+        } else if en {
+            "Disabled".into()
+        } else {
+            "关闭".into()
+        },
+        if en {
+            "←→/Enter toggle idle marquee scrolling".into()
+        } else {
+            "←→ / Enter 开关：空闲时被截断文本自动左滚".into()
+        },
+        app.settings_selected == 2,
+    ));
+    lines.push((None, Line::from("")));
+    lines.push((
+        None,
+        section(if en {
+            "Plugins (MCP servers)".to_string()
+        } else {
+            "插件（MCP 服务器）".to_string()
+        }),
+    ));
+    if plugin_count == 0 {
+        lines.push((
+            None,
+            info(if en {
+                "  No plugins configured. Add [[mcp_servers]] in config.toml to enable MCP tool plugins."
+                    .to_string()
+            } else {
+                "  尚未配置插件：可在 config.toml 添加 [[mcp_servers]] 启用 MCP 工具插件；启停状态会保存。"
+                    .to_string()
+            }),
+        ));
+    } else {
+        for (idx, server) in app.config.mcp_servers.iter().enumerate() {
+            let transport = if server.transport.is_empty() { "stdio" } else { server.transport.as_str() };
+            let target = if transport == "stdio" { server.command.clone() } else { server.url.clone() };
+            lines.push(mk_row(
+                3 + idx,
+                format!("插件 {}", server.name),
+                if server.enabled {
+                    if en { "Enabled".into() } else { "已启用".into() }
+                } else if en {
+                    "Disabled".into()
+                } else {
+                    "已禁用".into()
+                },
+                format!("{transport} · {target} · ←→/Enter 启停并刷新 MCP"),
+                app.settings_selected == 3 + idx,
+            ));
+        }
+    }
+    lines.push((None, Line::from("")));
+    lines.push((
+        None,
+        section(if en {
+            "Function key bindings (F1–F12; ←→/Enter cycle, duplicate actions auto-cleared)".to_string()
+        } else {
+            "快捷键配置（F1–F12；←→/Enter 循环切换动作，同一动作自动去重，空表示未分配）".to_string()
+        }),
+    ));
+    for idx in 0..12 {
+        let row_idx = shortcut_start + idx;
+        let action = app.config.ui.shortcuts.key_action(idx);
+        let label = crate::config::shortcut_action_label(action, en);
+        let hint = if action.is_empty() {
+            if en {
+                "Unassigned; ←→/Enter to assign an action".into()
+            } else {
+                "未分配功能；↑↓ 选择后 ←→/Enter 绑定动作".into()
+            }
+        } else if en {
+            format!("Bound to {label}; ←→/Enter to reassign")
+        } else {
+            format!("绑定动作：{label}；←→/Enter 修改")
+        };
+        lines.push(mk_row(
+            row_idx,
+            format!("F{} 功能键", idx + 1),
+            label.to_string(),
+            hint,
+            app.settings_selected == row_idx,
+        ));
+    }
+
+    let selected_line = lines.iter().position(|(row, _)| *row == Some(app.settings_selected)).unwrap_or(0);
+    let mut start = app.settings_scroll.min(lines.len().saturating_sub(1));
+    if selected_line < start {
+        start = selected_line;
+    } else if selected_line >= start + content_h {
+        start = selected_line + 1 - content_h;
+    }
+    app.settings_scroll = start;
+    let page: Vec<Line<'static>> = lines.into_iter().skip(start).take(content_h).map(|(_, l)| l).collect();
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    render_window(frame, content_rect, page, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = if en {
+        footer_keys(&[("↑↓", "Select"), ("←→/Enter", "Change"), ("Esc", "Close")], p)
+    } else {
+        footer_keys(&[("↑↓", "选择"), ("←→/Enter", "切换/循环"), ("Esc", "关闭")], p)
+    };
+    frame.render_widget(Paragraph::new(footer), footer_rect);
+}
+
+// ───────────────────────────── F6 控制台 ─────────────────────────────
+
+pub(super) fn draw_console(frame: &mut Frame, app: &mut App, p: &Palette) {
+    let modal = draw_modal(frame, p, 112, 46, "控制台 · 全部本地 / 在线模型设置 · F6", p.accent2);
+    let inner = modal.inner;
+    if inner.height < 10 || inner.width < 40 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_h = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let list_h = 7usize.min((app.console_models.len() + 1).max(1)).min(content_h.saturating_sub(12).max(3));
+    let list_focus = app.console_focus_list;
+    lines.push(Line::from(vec![
+        Span::styled(
+            if list_focus { "▸ 模型列表 " } else { "  模型列表 " },
+            Style::default()
+                .fg(if list_focus { p.accent } else { p.muted })
+                .bg(p.panel)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "（全部检测到的本地/在线模型 · 激活高亮 · Tab 切换焦点）· 共 {} 个",
+                app.console_models.len()
+            ),
+            Style::default().fg(p.muted).bg(p.panel),
+        ),
+    ]));
+    let len = app.console_models.len();
+    if len == 0 {
+        lines.push(Line::from(Span::styled(
+            "  尚无检测到的模型；按 R 刷新或按 L 登录 DSH / W 网页登录账号 / A 配置 API Key。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    } else {
+        let sel = app.console_selected.min(len - 1);
+        let visible = list_h.saturating_sub(1).max(1);
+        let mut start = app.console_scroll.min(len - 1);
+        if sel < start {
+            start = sel;
+        } else if sel >= start + visible {
+            start = sel + 1 - visible;
+        }
+        app.console_scroll = start;
+        for (idx, model) in app.console_models.iter().enumerate().skip(start).take(visible) {
+            let selected = idx == sel;
+            let bg = if selected { p.panel_alt } else { p.panel };
+            let active_style = if model.active { p.green } else { p.text };
+            let mut first = vec![
+                Span::styled(
+                    if selected { "▸ " } else { "  " },
+                    Style::default()
+                        .fg(if selected { p.accent } else { p.border })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if model.active { "● 激活 " } else { "○ 未激活 " },
+                    Style::default()
+                        .fg(if model.active { p.green } else { p.muted })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{}] ", model.class_label()),
+                    Style::default().fg(if model.local { p.accent } else { p.purple }).bg(bg),
+                ),
+                Span::styled(
+                    display_fit(
+                        &format!("{} · {}", model.backend_label(), model.name),
+                        width.saturating_sub(46),
+                    ),
+                    Style::default().fg(active_style).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  {} · {}",
+                        model.status,
+                        if model.available { "可用" } else { "未连接/不可用" }
+                    ),
+                    Style::default().fg(if model.available { p.muted } else { p.red }).bg(bg),
+                ),
+            ];
+            fill_row_bg(&mut first, width, bg);
+            lines.push(Line::from(first));
+        }
+    }
+    lines.push(Line::from(Span::styled("─".repeat(width), Style::default().fg(p.border).bg(p.panel))));
+    if let Some(model) = app.console_selected_model() {
+        let active_label = if model.active { "● 当前激活" } else { "○ 未激活" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" 设置 · {active_label} · {} · ", model.class_label()),
+                Style::default().fg(p.accent2).bg(p.panel).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} · {}", model.backend_label(), model.name),
+                Style::default()
+                    .fg(if model.active { p.green } else { p.text })
+                    .bg(p.panel)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        for part in wrap_line(&format!(" 模型键：{} · {}", model.key, model.detail), width) {
+            lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+        }
+        let permission_summary = crate::permissions::summary(app.config.permissions_for_model(&model.key));
+        lines.push(Line::from(Span::styled(
+            format!(" 权限：{permission_summary}（F5 可修改）"),
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+        if model.backend == BackendKind::Dsh {
+            let efforts = app
+                .dsh_selected_model
+                .as_ref()
+                .and_then(|s| s.reasoning_effort.clone())
+                .unwrap_or_else(|| "默认".to_string());
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " 在线 DSH 设置：连接 {} · 账号登录 {} · 当前思考档位 {}",
+                    app.dsh_status.label(),
+                    if app.deepseek_account_check.is_logged_in() {
+                        "已登录"
+                    } else {
+                        "未登录/检测中"
+                    },
+                    efforts
+                ),
+                Style::default().fg(p.purple).bg(p.panel),
+            )));
+            for part in wrap_line(
+                " 采样/输出上限由 DSH 服务端管理（实时读取）；按 R 刷新 / L 登录 / O 退出 / N 新建会话 / P 重连与刷新余额；F4 选择模型与思考档位。",
+                width,
+            ) {
+                lines.push(Line::from(Span::styled(part, Style::default().fg(p.muted).bg(p.panel))));
+            }
+        } else {
+            let params = app.model_params_for_key(&model.key);
+            let independent = app.config.model_params.contains_key(&model.key);
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " 模型参数（{}；实时生效{}）",
+                    if independent { "本模型独立覆盖" } else { "继承全局 [params] 默认值" },
+                    if independent { "；按 D 恢复继承全局" } else { "" }
+                ),
+                Style::default().fg(p.accent).bg(p.panel).add_modifier(Modifier::BOLD),
+            )));
+            let rows: [(&str, String, &str); 8] = [
+                ("温度 temperature", format!("{:.2}", params.temperature), "通用 · ←→ 0.10，PgUp/PgDn 0.50"),
+                ("top_p", format!("{:.2}", params.top_p), "通用 · ←→ 0.05，PgUp/PgDn 0.20"),
+                ("最大输出 tokens", params.max_tokens.to_string(), "通用 · ←→ 128，PgUp/PgDn 1024"),
+                ("上下文预算", format!("{} tokens", params.context_budget), "通用 · 历史裁剪与 prompt 预算"),
+                (
+                    "top_k",
+                    if params.top_k == 0 { "关闭（0）".into() } else { params.top_k.to_string() },
+                    "仅本地 Strata · 0–64",
+                ),
+                ("思考强度", params.effort_label().to_string(), "仅本地 Strata · ←→ 循环"),
+                (
+                    "思考预算",
+                    if params.reasoning_budget == 0 {
+                        "不限制（0）".to_string()
+                    } else {
+                        format!("{} tokens", params.reasoning_budget)
+                    },
+                    "仅本地 Strata · 0–65536",
+                ),
+                (
+                    "自动参数标记",
+                    if params.auto { "开启".into() } else { "关闭（手动）".into() },
+                    "Enter / Space 切换",
+                ),
+            ];
+            for (idx, (label, value, hint)) in rows.iter().enumerate() {
+                let selected = !app.console_focus_list && idx == app.console_setting_selected;
+                let bg = if selected { p.panel_alt } else { p.panel };
+                let label_w = 20usize;
+                let value_w = 20usize;
+                let label_shown = display_fit(label, label_w);
+                let value_shown = display_fit(value, value_w);
+                let pad1 = label_w.saturating_sub(UnicodeWidthStr::width(label_shown.as_str()));
+                let pad2 = value_w.saturating_sub(UnicodeWidthStr::width(value_shown.as_str()));
+                let mut spans = vec![
+                    Span::styled(
+                        if selected { "▸ " } else { "  " },
+                        Style::default()
+                            .fg(if selected { p.accent } else { p.border })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{label_shown}{}", " ".repeat(pad1)),
+                        Style::default()
+                            .fg(if selected { p.accent } else { p.accent2 })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{value_shown}{}", " ".repeat(pad2)),
+                        Style::default()
+                            .fg(if selected { p.text } else { p.green })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  ", Style::default().bg(bg)),
+                ];
+                let used: usize = spans.iter().map(span_width).sum();
+                spans.push(Span::styled(
+                    display_fit(hint, width.saturating_sub(used)),
+                    Style::default().fg(p.muted).bg(bg),
+                ));
+                fill_row_bg(&mut spans, width, bg);
+                lines.push(Line::from(spans));
+            }
+            let action_hint = match &model.backend {
+                BackendKind::Strata => " 后端操作：S 启动 · X 停止 · T 重启 · V 校验 · P 探测 · R 刷新全部",
+                BackendKind::Provider(_) => {
+                    " 后端操作：R 刷新/探测 · P 探测并刷新余额 · A 更新 DeepSeek API Key"
+                }
+                BackendKind::Dsh => " 后端操作：R 刷新 · L 登录 · O 退出 · N 新会话 · P 重连/刷新余额",
+            };
+            lines.push(Line::from(Span::styled(action_hint, Style::default().fg(p.muted).bg(p.panel))));
+        }
+        lines.push(Line::from(Span::styled(
+            " 支持所有本地/在线模型：未激活模型也可预先保存独立参数，切换/激活后立即生效；修改自动写入 config.toml。",
+            Style::default().fg(p.muted).bg(p.panel),
+        )));
+    }
+    let content_rect = Rect::new(inner.x, inner.y, inner.width, content_h as u16);
+    let wrapped = wrap_fit_lines(lines, width);
+    render_window(frame, content_rect, wrapped, p);
+    let footer_rect = Rect::new(inner.x, inner.y + content_h as u16, inner.width, 1);
+    let footer = footer_keys(
+        &[
+            ("Tab", "切换列表/设置"),
+            ("↑↓", "选择"),
+            ("←→", "调整"),
+            ("D", "恢复全局"),
+            ("A", "API Key"),
+            ("W", "账号登录"),
+            ("L", "DSH登录"),
+            ("R", "刷新"),
+            ("Esc", "关闭"),
+        ],
+        p,
+    );
     frame.render_widget(Paragraph::new(footer), footer_rect);
 }

@@ -336,7 +336,7 @@ impl App {
                     .and_then(|p| p.models.iter().find(|m| m.id == model).and_then(|m| m.context_length));
                 self.effective_context_budget(model_ctx)
             }
-            BackendKind::Dsh => (self.config.params.context_budget as usize).max(1024),
+            BackendKind::Dsh => (self.active_model_params().context_budget as usize).max(1024),
         };
         let mut used = 0usize;
         if !matches!(self.backend, BackendKind::Dsh) {
@@ -483,11 +483,11 @@ impl App {
             "上下文用量（实时估算）".to_string(),
             format!("• 已使用：{}（{} tokens）", human_tokens(usage.used as u64), usage.used),
             format!(
-                "• 当前设定：{}（{} tokens）——[params].context_budget = {}，max_tokens = {}",
+                "• 当前设定：{}（{} tokens）——当前模型有效 context_budget = {}，max_tokens = {}（可在 F6 控制台按模型独立设置）",
                 human_tokens(usage.configured as u64),
                 usage.configured,
-                self.config.params.context_budget,
-                self.config.params.max_tokens
+                self.active_model_params().context_budget,
+                self.active_model_params().max_tokens
             ),
             format!(
                 "• 使用率：{}%；剩余约 {} tokens；请求提示预算约 {} tokens",

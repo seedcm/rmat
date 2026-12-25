@@ -459,7 +459,7 @@ impl App {
                     self.queue_paused = true;
                     self.toast(
                         ToastLevel::Warn,
-                        "权限预设设置失败，排队请求已暂停；请按 F9 检查权限设置后按 F10 恢复",
+                        "权限预设设置失败，排队请求已暂停；请按 F5 检查模型权限设置后在 /queue 或 Alt+` 恢复",
                     );
                 }
                 if result.is_ok() {

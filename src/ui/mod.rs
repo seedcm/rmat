@@ -28,7 +28,10 @@ use crate::util::{
 pub fn draw(frame: &mut Frame, app: &mut App) {
     // 约 1.2s 无按键/鼠标/粘贴操作后，截断文本自动向左滚动显示完整内容。
     const MARQUEE_IDLE_TICKS: u64 = 10;
-    set_marquee_phase((app.idle_ticks >= MARQUEE_IDLE_TICKS).then(|| app.idle_ticks - MARQUEE_IDLE_TICKS));
+    set_marquee_phase(
+        (app.config.ui.marquee_enabled && app.idle_ticks >= MARQUEE_IDLE_TICKS)
+            .then(|| app.idle_ticks - MARQUEE_IDLE_TICKS),
+    );
     draw_inner(frame, app);
     set_marquee_phase(None);
 }
@@ -94,6 +97,8 @@ fn draw_active_overlay(frame: &mut Frame, app: &mut App, p: &Palette) {
         Some(OverlayKind::UploadPicker) => overlays::draw_upload_picker(frame, app, p),
         Some(OverlayKind::AttachPath) => overlays::draw_attach_path(frame, app, p),
         Some(OverlayKind::StagedAttachments) => overlays::draw_staged_attachments(frame, app, p),
+        Some(OverlayKind::Console) => overlays::draw_console(frame, app, p),
+        Some(OverlayKind::SystemSettings) => overlays::draw_system_settings(frame, app, p),
         None => {}
     }
 }
@@ -772,8 +777,14 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     lines.push(Line::from(""));
 
     // 后端卡片
+    let en = app.is_english();
+    let models_key = app.shortcut_key_label("models");
     lines.push(Line::from(Span::styled(
-        "后端 · F2 分类切换",
+        if en {
+            format!("Backend · {models_key} models")
+        } else {
+            format!("后端 · {models_key} 模型选择")
+        },
         Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
     )));
     lines.extend(backend_card_lines(app, p, w));
@@ -781,26 +792,34 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
 
     // 会话列表
     let local_lines = sidebar_sessions(app, p, w);
+    let history_key = app.shortcut_key_label("history");
     lines.push(Line::from(Span::styled(
-        format!("会话 · F3 全部（{}）", sidebar_session_count(app)),
+        if en {
+            format!("Sessions · {history_key} history ({})", sidebar_session_count(app))
+        } else {
+            format!("会话 · {history_key} 历史（{}）", sidebar_session_count(app))
+        },
         Style::default().fg(p.muted).add_modifier(Modifier::BOLD),
     )));
     let used = lines.len();
-    // 底部：1 行空行 + 1 行分隔线 + 5 行快捷键
-    let footer_height = 6usize;
+    // 底部：1 行分隔线 + 6 行快捷键（F1..F12，按当前快捷键配置动态显示）
+    let footer_height = 7usize;
     let footer_top = area.y + area.height.saturating_sub(footer_height as u16);
     let avail_sessions =
         (inner.height as usize).saturating_sub(used).saturating_sub(footer_height + 1).max(1);
     lines.extend(local_lines.into_iter().take(avail_sessions));
 
-    // 底部提示：统一的两列固定宽度网格（键帽 4 列、标签 6 列，F1..F10 纵向对齐）
+    // 底部提示：统一的两列固定宽度网格（键帽 4 列、标签 7 列，F1..F12 按配置动态显示并纵向对齐）
+    let actions: Vec<&str> = (0..12).map(|i| app.config.ui.shortcuts.key_action(i)).collect();
+    let label = |idx: usize| sidebar_shortcut_label(actions[idx], en);
     let footer = vec![
         Line::from(Span::styled("─".repeat(w), Style::default().fg(p.border))),
-        sidebar_footer_row("F1", "帮助", "F2", "后端", p),
-        sidebar_footer_row("F3", "历史", "F4", "本地", p),
-        sidebar_footer_row("F5", "模型", "F6", "在线", p),
-        sidebar_footer_row("F7", "参数", "F8", "用量", p),
-        sidebar_footer_row("F9", "权限", "F10", "队列", p),
+        sidebar_footer_row("F1", label(0), "F2", label(1), p),
+        sidebar_footer_row("F3", label(2), "F4", label(3), p),
+        sidebar_footer_row("F5", label(4), "F6", label(5), p),
+        sidebar_footer_row("F7", label(6), "F8", label(7), p),
+        sidebar_footer_row("F9", label(8), "F10", label(9), p),
+        sidebar_footer_row("F11", label(10), "F12", label(11), p),
     ];
     for (offset, line) in lines.into_iter().enumerate() {
         let y = inner.y + offset as u16;
@@ -825,9 +844,106 @@ fn sidebar_footer_key(key: &'static str, p: &Palette) -> Span<'static> {
     Span::styled(raw, Style::default().fg(p.bg).bg(p.border).add_modifier(Modifier::BOLD))
 }
 
+fn sidebar_shortcut_label(action: &str, en: bool) -> &'static str {
+    match action {
+        "help" => {
+            if en {
+                "Help"
+            } else {
+                "帮助"
+            }
+        }
+        "history" => {
+            if en {
+                "History"
+            } else {
+                "历史"
+            }
+        }
+        "usage" => {
+            if en {
+                "Usage"
+            } else {
+                "用量"
+            }
+        }
+        "models" => {
+            if en {
+                "Models"
+            } else {
+                "模型"
+            }
+        }
+        "permissions" => {
+            if en {
+                "Perms"
+            } else {
+                "权限"
+            }
+        }
+        "console" => {
+            if en {
+                "Console"
+            } else {
+                "控制台"
+            }
+        }
+        "system_settings" => {
+            if en {
+                "Config"
+            } else {
+                "设置"
+            }
+        }
+        "queue" => {
+            if en {
+                "Queue"
+            } else {
+                "队列"
+            }
+        }
+        "backends" => {
+            if en {
+                "Backend"
+            } else {
+                "后端"
+            }
+        }
+        "strata" => {
+            if en {
+                "Strata"
+            } else {
+                "本地"
+            }
+        }
+        "dsh" => {
+            if en {
+                "DSH"
+            } else {
+                "在线"
+            }
+        }
+        "params" => {
+            if en {
+                "Params"
+            } else {
+                "参数"
+            }
+        }
+        "" => {
+            if en {
+                "Empty"
+            } else {
+                "空"
+            }
+        }
+        _ => "?",
+    }
+}
+
 fn sidebar_footer_label(label: &'static str, p: &Palette) -> Span<'static> {
     let width = UnicodeWidthStr::width(label);
-    let padded = if width < 6 { format!("{label}{}", " ".repeat(6 - width)) } else { label.to_string() };
+    let padded = if width < 7 { format!("{label}{}", " ".repeat(7 - width)) } else { label.to_string() };
     Span::styled(padded, Style::default().fg(p.muted))
 }
 
@@ -1036,7 +1152,7 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
                 vec![Span::raw("│ "), Span::styled(text, Style::default().fg(p.muted))]
             }
             (None, _) => {
-                vec![Span::raw("│ "), Span::styled("未登录 · F6 登录", Style::default().fg(p.muted))]
+                vec![Span::raw("│ "), Span::styled("未登录 · F6 控制台登录", Style::default().fg(p.muted))]
             }
         };
         out.push(compose_inside(line2, Line::from(Span::styled("│", Style::default().fg(border))), w));
@@ -1080,7 +1196,7 @@ fn backend_card_lines(app: &App, p: &Palette, w: usize) -> Vec<Line<'static>> {
         )));
     } else if !app.providers.is_empty() {
         out.push(Line::from(Span::styled(
-            format!("  另有 {} 个模型提供方 · F2", app.providers.len()),
+            format!("  另有 {} 个模型提供方 · F4 模型选择", app.providers.len()),
             Style::default().fg(p.muted),
         )));
     }
@@ -2568,7 +2684,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     let strata_hint = if app.strata_status.reachable {
         "   本地模型已就绪：直接在下方输入消息即可开始完全本地的对话。".to_string()
     } else {
-        "   按 F4 打开控制台后按 S 启动运行时；首次加载模型可能需要一两分钟。".to_string()
+        "   按 F6 控制台选择 Strata 模型后按 S 启动运行时；首次加载模型可能需要一两分钟。".to_string()
     };
     lines.push(Line::from(Span::styled(display_fit(&strata_hint, width), Style::default().fg(p.muted))));
     lines.push(Line::from(""));
@@ -2607,13 +2723,13 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
                 lines.push(Line::from(Span::styled(part, Style::default().fg(p.red))));
             }
             lines.push(Line::from(Span::styled(
-                "   按 F6 打开在线后端控制台（DSH），再按 R 重新连接或 L 重新登录。",
+                "   按 F6 控制台选择在线 DSH 后按 R 重新连接、L 登录或 W 网页登录 DeepSeek 账号。",
                 Style::default().fg(p.muted),
             )));
         } else if matches!(app.dsh_status, DshConnStatus::Connected) {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "   远端会话 {} 个：按 F3 选择或恢复，输入消息将创建/续写 DSH 会话。",
+                    "   远端会话 {} 个：按 F2 历史选择或恢复（仅当前激活模型与当前项目），输入消息将创建/续写 DSH 会话。",
                     app.dsh_sessions.len()
                 ),
                 Style::default().fg(p.muted),
@@ -2626,7 +2742,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         }
     } else {
         lines.push(Line::from(Span::styled(
-            "   连接在线的 DSH Web：输入 /login 或按 F6，填写服务器地址、用户名/密码（HTTP Basic Auth）与 API 令牌。",
+            "   连接在线的 DSH Web：输入 /login，或在 F6 控制台按 L/W 登录，填写服务器地址、用户名/密码（HTTP Basic Auth）与 API 令牌。",
             Style::default().fg(p.text),
         )));
     }
@@ -2658,7 +2774,11 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     } else if !app.providers.is_empty() {
         let names: Vec<String> =
             app.providers.iter().map(|p| format!("{}（{}）", p.name(), p.config.kind.label())).collect();
-        let text = format!("   {} 个自定义模型提供方：{}；按 F2 切换", app.providers.len(), names.join("、"));
+        let text = format!(
+            "   {} 个自定义模型提供方：{}；按 F4 模型选择切换",
+            app.providers.len(),
+            names.join("、")
+        );
         lines.push(Line::from(Span::styled(
             display_fit(&format!(" 模型提供方 {text}"), width.saturating_sub(4)),
             Style::default().fg(p.accent2),
@@ -2677,7 +2797,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             format!("  {}", if app.config.params.auto { "自动调参" } else { "手动参数" }),
             Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  · F7 调整", Style::default().fg(p.muted)),
+        Span::styled("  · F6 控制台调整（按模型独立）", Style::default().fg(p.muted)),
     ]));
     lines.push(Line::from(Span::styled(
         format!("   {}", display_fit(&hw_text, width.saturating_sub(4))),
@@ -2690,12 +2810,15 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     lines.push(Line::from(vec![
         Span::styled(" 权限控制 ", Style::default().fg(p.panel).bg(p.purple).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("  {}  · F9 仅当前模型", crate::permissions::summary(app.current_permissions())),
+            format!(
+                "  {}  · F5 模型权限（按模型独立，支持全部检测到的模型）",
+                crate::permissions::summary(app.current_permissions())
+            ),
             Style::default().fg(p.muted),
         ),
     ]));
     lines.push(Line::from(Span::styled(
-        "   在线 DSH 工具审批会弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；权限预设与工具类别按 F9 设置。",
+        "   在线 DSH 工具审批会弹出确认菜单（确认 / 拒绝 / 补充要求后重试）；模型权限在 F5 按模型设置（全部本地/在线模型，实时生效）。",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(""));
@@ -2708,7 +2831,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         ),
     ]));
     lines.push(Line::from(Span::styled(
-        "   F2 后端分类 · F3 历史 · F4 本地控制台 · F5 全部模型 · F6 在线控制台 · F7 参数 · F8 用量 · F9 权限 · F10 队列 · ? 全部快捷键",
+        "   F2 历史 · F3 用量 · F4 模型选择 · F5 模型权限 · F6 控制台 · F7–F11 空 · F12 系统设置 · ? 全部快捷键",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
@@ -2716,7 +2839,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
-        "   排队：输入框上方固定显示带编号的排队需求；F10 打开队列管理（↑↓ 选择、K/J 排序），Alt+E 编辑，Alt+D 删除。",
+        "   排队：输入框上方固定显示带编号的排队需求；/queue 或 Alt+` 快捷面板管理（↑↓ 选择、K/J 排序），Alt+E 编辑，Alt+D 删除；F12 可绑定队列快捷键。",
         Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
@@ -2904,14 +3027,14 @@ fn status_hints(app: &App, popup_open: bool) -> Vec<Span<'static>> {
         return vec![
             Span::raw(" "),
             Span::styled("Esc 取消生成", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" · 输入后 Enter 加入排队 · F10 队列 · F9 权限 · /help "),
+            Span::raw(" · 输入后 Enter 加入排队 · F5 权限 · F6 控制台 · /help "),
         ];
     }
     if !app.queue.is_empty() {
         return vec![
             Span::raw(" "),
             Span::styled("Enter 追加排队", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" · F10 管理队列 · F9 权限 · ? 帮助 "),
+            Span::raw(" · F5 权限 · F6 控制台 · F12 设置 · ? 帮助 "),
         ];
     }
     vec![Span::raw(" Enter 发送 · Shift+Enter 换行 · Esc 清空/取消 · / 命令 · ? 帮助 ")]
@@ -3079,14 +3202,14 @@ fn draw_queue_panel(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
         p.green
     };
     let state = if paused {
-        "已暂停，按 F10 恢复"
+        "已暂停，按 /queue 或 Alt+` 快捷面板恢复"
     } else if app.any_generating() {
         "当前完成后自动执行"
     } else {
         "即将执行"
     };
     let title = format!(
-        " 排队请求 · {} 项 · 按 #1→#{} 从上到下执行 · {} · F10 管理 · Alt+E 编辑 · Alt+` 快捷面板 ",
+        " 排队请求 · {} 项 · 按 #1→#{} 从上到下执行 · {} · /queue 或 Alt+` 快捷面板管理 · Alt+E 编辑 ",
         app.queue.len(),
         app.queue.len(),
         state
@@ -3315,17 +3438,18 @@ mod footer_tests {
     fn sidebar_footer_rows_use_fixed_aligned_columns() {
         let p = ThemeKind::Aurora.palette();
         let rows = [
-            sidebar_footer_row("F1", "帮助", "F2", "后端", &p),
-            sidebar_footer_row("F3", "历史", "F4", "本地", &p),
-            sidebar_footer_row("F5", "模型", "F6", "在线", &p),
-            sidebar_footer_row("F7", "参数", "F8", "用量", &p),
-            sidebar_footer_row("F9", "权限", "F10", "队列", &p),
+            sidebar_footer_row("F1", "帮助", "F2", "历史", &p),
+            sidebar_footer_row("F3", "用量", "F4", "模型", &p),
+            sidebar_footer_row("F5", "权限", "F6", "控制台", &p),
+            sidebar_footer_row("F7", "空", "F8", "空", &p),
+            sidebar_footer_row("F9", "空", "F10", "空", &p),
+            sidebar_footer_row("F11", "空", "F12", "设置", &p),
         ];
         for line in rows {
             let widths: Vec<usize> =
                 line.spans.iter().map(|span| UnicodeWidthStr::width(span.content.as_ref())).collect();
-            assert_eq!(widths, vec![4, 1, 6, 1, 4, 1, 6], "F1..F10 键帽与标签需纵向对齐");
-            assert_eq!(widths.iter().sum::<usize>(), 23);
+            assert_eq!(widths, vec![4, 1, 7, 1, 4, 1, 7], "F1..F12 键帽与标签需纵向对齐");
+            assert_eq!(widths.iter().sum::<usize>(), 25);
         }
     }
 }

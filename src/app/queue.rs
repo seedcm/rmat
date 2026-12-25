@@ -17,7 +17,7 @@ impl App {
     fn queue_busy_toast(&mut self, action: &str) {
         self.toast(
             ToastLevel::Warn,
-            format!("当前请求或排队请求尚未完成，无法{action}：请等待完成，或按 F10 清空队列"),
+            format!("当前请求或排队请求尚未完成，无法{action}：请等待完成，或在 /queue 或 Alt+` 清空队列"),
         );
     }
 
@@ -70,19 +70,25 @@ impl App {
         let front = self.queue[0].clone();
         if front.backend != self.backend {
             self.queue_paused = true;
-            self.toast(ToastLevel::Warn, "排队请求所属后端已变化，队列已暂停（F10 管理）");
+            self.toast(ToastLevel::Warn, "排队请求所属后端已变化，队列已暂停（/queue 或 Alt+` 管理）");
             return false;
         }
         match &self.backend {
             BackendKind::Dsh => {
                 if self.dsh_client.is_none() || !matches!(self.dsh_status, DshConnStatus::Connected) {
                     self.queue_paused = true;
-                    self.toast(ToastLevel::Warn, "在线 DSH 未连接：队列已暂停，登录后按 F10 恢复");
+                    self.toast(
+                        ToastLevel::Warn,
+                        "在线 DSH 未连接：队列已暂停，登录后在 /queue 或 Alt+` 恢复",
+                    );
                     return false;
                 }
                 if self.dsh_loading_session {
                     self.queue_paused = true;
-                    self.toast(ToastLevel::Warn, "DSH 会话仍在载入：队列已暂停（稍后按 F10 恢复）");
+                    self.toast(
+                        ToastLevel::Warn,
+                        "DSH 会话仍在载入：队列已暂停（稍后在 /queue 或 Alt+` 恢复）",
+                    );
                     return false;
                 }
             }
@@ -113,7 +119,7 @@ impl App {
             self.queue.insert(0, item);
             self.queue_selected = 0;
             self.queue_paused = true;
-            self.toast(ToastLevel::Warn, "排队请求暂时无法执行，队列已暂停（F10 管理）");
+            self.toast(ToastLevel::Warn, "排队请求暂时无法执行，队列已暂停（/queue 或 Alt+` 管理）");
             return false;
         }
         // 队列变化后同步刷新队列弹层/固定区选择

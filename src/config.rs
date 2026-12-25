@@ -382,9 +382,12 @@ pub struct Config {
     #[serde(default)]
     pub permissions: PermissionsConfig,
     /// 按模型隔离的权限设置（键为 active_model_key，如 strata::<model> / dsh::<model> / provider:<id>::<model>）；
-    /// 未在此表中的模型沿用 permissions 默认值。F9 只修改当前模型的配置。
+    /// 未在此表中的模型沿用 permissions 默认值。F5 可为任意检测到的模型设置权限，实时生效。
     #[serde(default)]
     pub model_permissions: std::collections::BTreeMap<String, PermissionsConfig>,
+    /// 按模型隔离的可选参数覆盖（键为 active_model_key）；未设置时继承全局 [params]。
+    #[serde(default)]
+    pub model_params: std::collections::BTreeMap<String, ModelParams>,
     /// MCP（Model Context Protocol）外部工具服务器：通过 stdio 或 HTTP/SSE API 挂载。
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -643,11 +646,132 @@ impl Default for PaneShortcutsConfig {
     }
 }
 
+/// 系统可用功能动作（可在 F12 系统设置中重新绑定到 F1–F12）。
+pub const SYSTEM_SHORTCUT_ACTIONS: &[(&str, &str, &str)] = &[
+    ("", "（空）", "(empty)"),
+    ("help", "帮助", "Help"),
+    ("history", "历史会话", "History"),
+    ("usage", "用量与余额", "Usage & Balance"),
+    ("models", "模型选择", "Model Selection"),
+    ("permissions", "模型权限", "Model Permissions"),
+    ("console", "控制台", "Console"),
+    ("system_settings", "系统设置", "System Settings"),
+    ("queue", "队列管理", "Queue"),
+    ("backends", "后端与提供方", "Backends"),
+    ("strata", "Strata 本地控制台", "Strata Local Console"),
+    ("dsh", "在线 DSH 控制台", "Online DSH Console"),
+    ("params", "模型参数", "Model Parameters"),
+];
+
+pub fn shortcut_action_label(action: &str, english: bool) -> &'static str {
+    SYSTEM_SHORTCUT_ACTIONS
+        .iter()
+        .find(|(key, _, _)| *key == action)
+        .map(|(_, zh, en)| if english { *en } else { *zh })
+        .unwrap_or(if english { "(unknown)" } else { "（未知）" })
+}
+
+/// F1–F12 功能键绑定（值来自 SYSTEM_SHORTCUT_ACTIONS；空字符串表示未分配）。
+/// 默认：F1 帮助、F2 历史会话、F3 用量与余额、F4 模型选择、F5 模型权限、F6 控制台、
+/// F7–F11 为空、F12 系统设置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SystemShortcutsConfig {
+    pub f1: String,
+    pub f2: String,
+    pub f3: String,
+    pub f4: String,
+    pub f5: String,
+    pub f6: String,
+    pub f7: String,
+    pub f8: String,
+    pub f9: String,
+    pub f10: String,
+    pub f11: String,
+    pub f12: String,
+}
+
+impl Default for SystemShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            f1: "help".to_string(),
+            f2: "history".to_string(),
+            f3: "usage".to_string(),
+            f4: "models".to_string(),
+            f5: "permissions".to_string(),
+            f6: "console".to_string(),
+            f7: String::new(),
+            f8: String::new(),
+            f9: String::new(),
+            f10: String::new(),
+            f11: String::new(),
+            f12: "system_settings".to_string(),
+        }
+    }
+}
+
+impl SystemShortcutsConfig {
+    pub fn key_action(&self, index: usize) -> &str {
+        match index {
+            0 => &self.f1,
+            1 => &self.f2,
+            2 => &self.f3,
+            3 => &self.f4,
+            4 => &self.f5,
+            5 => &self.f6,
+            6 => &self.f7,
+            7 => &self.f8,
+            8 => &self.f9,
+            9 => &self.f10,
+            10 => &self.f11,
+            11 => &self.f12,
+            _ => "",
+        }
+    }
+
+    pub fn key_action_mut(&mut self, index: usize) -> Option<&mut String> {
+        match index {
+            0 => Some(&mut self.f1),
+            1 => Some(&mut self.f2),
+            2 => Some(&mut self.f3),
+            3 => Some(&mut self.f4),
+            4 => Some(&mut self.f5),
+            5 => Some(&mut self.f6),
+            6 => Some(&mut self.f7),
+            7 => Some(&mut self.f8),
+            8 => Some(&mut self.f9),
+            9 => Some(&mut self.f10),
+            10 => Some(&mut self.f11),
+            11 => Some(&mut self.f12),
+            _ => None,
+        }
+    }
+
+    /// 规范化动作名并去重：同一动作只保留第一个按键，未知动作清空。
+    pub fn normalize(&mut self) {
+        let valid: Vec<&str> =
+            SYSTEM_SHORTCUT_ACTIONS.iter().map(|(key, _, _)| *key).filter(|k| !k.is_empty()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for idx in 0..12 {
+            let Some(slot) = self.key_action_mut(idx) else { continue };
+            let action = slot.trim().to_ascii_lowercase();
+            if !action.is_empty() && (!valid.contains(&action.as_str()) || !seen.insert(action.clone())) {
+                slot.clear();
+            } else {
+                *slot = action;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// 主题：aurora、ember 或 mono。
     pub theme: String,
+    /// 系统语言：zh-CN 或 en-US。
+    #[serde(default = "default_language")]
+    pub language: String,
     /// 是否展示模型思考过程。
     pub show_reasoning: bool,
     /// 是否展示侧栏（宽终端）。
@@ -657,17 +781,44 @@ pub struct UiConfig {
     pub pane_shortcuts: PaneShortcutsConfig,
     /// 模型执行完成时播放系统提示音（Alt+N 开关）。
     pub notification_sound: bool,
+    /// 截断文本空闲自动滚动（跑马灯）开关。
+    #[serde(default = "default_true")]
+    pub marquee_enabled: bool,
+    /// F1–F12 系统功能键绑定。
+    #[serde(default)]
+    pub shortcuts: SystemShortcutsConfig,
+}
+
+fn default_language() -> String {
+    "zh-CN".to_string()
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "aurora".to_string(),
+            language: default_language(),
             show_reasoning: true,
             show_sidebar: true,
             pane_shortcuts: PaneShortcutsConfig::default(),
             notification_sound: true,
+            marquee_enabled: true,
+            shortcuts: SystemShortcutsConfig::default(),
         }
+    }
+}
+
+impl UiConfig {
+    pub fn normalize(&mut self) {
+        self.theme = self.theme.trim().to_ascii_lowercase();
+        if self.theme.is_empty() {
+            self.theme = "aurora".to_string();
+        }
+        self.language = match self.language.trim().to_ascii_lowercase().as_str() {
+            "en" | "en-us" => "en-US".to_string(),
+            _ => "zh-CN".to_string(),
+        };
+        self.shortcuts.normalize();
     }
 }
 
@@ -739,6 +890,10 @@ impl Config {
                 }
                 config.voice.normalize();
                 config.context.normalize();
+                config.ui.normalize();
+                for params in config.model_params.values_mut() {
+                    params.clamp();
+                }
                 for server in &mut config.mcp_servers {
                     server.normalize();
                 }

@@ -172,23 +172,13 @@ impl App {
         }
     }
 
-    /// 在项目会话选择器中打开所选项目对应的历史记录（按项目筛选，可预览并打开会话）。
+    /// 在项目选择器中打开所选项目的当前模型历史（项目即当前项目；历史只显示当前模型+当前项目）。
     pub(crate) fn open_selected_project_sessions(&mut self) {
         let Some(entry) = self.project_entries.get(self.projects_selected).cloned() else { return };
-        let filter = if entry.all { None } else { Some(entry.path) };
-        self.open_history_overlay_for_project(filter);
-    }
-
-    pub(crate) fn open_history_overlay_for_project(&mut self, filter: Option<String>) {
-        self.history_project_filter = filter;
-        if self.dsh_client.is_some() && matches!(self.dsh_status, DshConnStatus::Connected) {
-            self.spawn_refresh_dsh_sessions();
+        if !entry.all {
+            self.set_current_project_path(&entry.path);
         }
-        self.rebuild_history_entries();
-        self.history_selected = 0;
-        self.history_scroll = 0;
-        self.history_preview_scroll = 0;
-        self.overlay = Some(OverlayKind::Sessions);
+        self.open_history_overlay();
     }
 
     /// 将项目选择器当前行设为当前会话的项目地址。

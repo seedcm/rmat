@@ -3,6 +3,8 @@
 //! 本文件定义状态与核心任务派发；键盘处理位于 `app/keys.rs`，事件处理位于 `app/events.rs`。
 
 mod agent;
+mod catalog;
+mod console;
 mod context;
 mod conversation;
 mod events;
@@ -16,6 +18,7 @@ mod queue;
 mod restore;
 mod selection;
 mod session_ops;
+mod settings;
 pub use self::multi_model::{ConnectedModel, ModelRuntime, ModelWorkspace};
 mod progress;
 pub use self::progress::ProgressInfo;
@@ -241,6 +244,8 @@ pub enum OverlayKind {
     UploadPicker,
     AttachPath,
     StagedAttachments,
+    Console,
+    SystemSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +267,8 @@ pub enum OverlayShortcut {
     Commands,
     Upload,
     StagedAttachments,
+    Console,
+    SystemSettings,
 }
 
 /// DeepSeek 账号网页登录授权后的访问/运行能力检测状态。
@@ -493,28 +500,38 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "mode",
         usage: "/mode [strata|dsh|provider:id]",
-        desc: "选择后端 / 模型提供方（F2）",
+        desc: "选择后端 / 模型提供方（F4 模型选择或 F6 控制台）",
     },
     CommandSpec {
         name: "providers", usage: "/providers", desc: "查看与切换在线/本地模型提供方"
     },
     CommandSpec {
-        name: "model", usage: "/model", desc: "选择当前后端的模型（DSH 可用 ←→ 选思考档位）"
+        name: "model",
+        usage: "/model",
+        desc: "选择全部本地/在线模型（F4；DSH 可用 ←→ 选思考档位）",
     },
     CommandSpec { name: "params", usage: "/params", desc: "模型参数设置（自动/手动）" },
+    CommandSpec {
+        name: "console", usage: "/console", desc: "控制台：全部本地/在线模型设置（F6）"
+    },
+    CommandSpec {
+        name: "settings", usage: "/settings", desc: "系统设置：语言/主题/插件/快捷键/滚动（F12）"
+    },
     CommandSpec { name: "new", usage: "/new", desc: "新建会话（Ctrl+N）" },
-    CommandSpec { name: "sessions", usage: "/sessions", desc: "历史聊天记录（带预览）" },
-    CommandSpec { name: "history", usage: "/history", desc: "历史聊天记录（同 /sessions）" },
+    CommandSpec {
+        name: "sessions", usage: "/sessions", desc: "历史会话记录（当前激活模型 + 当前项目，F2）"
+    },
+    CommandSpec { name: "history", usage: "/history", desc: "历史会话记录（同 /sessions，F2）" },
     CommandSpec { name: "clear", usage: "/clear", desc: "清空当前会话内容" },
     CommandSpec { name: "reasoning", usage: "/reasoning", desc: "显示/隐藏右侧思考过程窗格" },
-    CommandSpec { name: "usage", usage: "/usage", desc: "查看 token 消耗与在线余额" },
+    CommandSpec { name: "usage", usage: "/usage", desc: "全部本地/在线模型用量与余额（F3）" },
     CommandSpec {
         name: "balance", usage: "/balance", desc: "刷新并显示当前在线模型余额（右上角）"
     },
     CommandSpec {
         name: "permissions",
         usage: "/permissions",
-        desc: "权限控制：DSH 权限预设、审批策略、工具类别与工作区范围（F9）",
+        desc: "模型权限：全部本地/在线模型（F5，实时生效）",
     },
     CommandSpec {
         name: "project",
@@ -590,7 +607,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/detail",
         desc: "把当前对话详细内容写入项目 .rmat/conversations 并显示路径",
     },
-    CommandSpec { name: "queue", usage: "/queue", desc: "查看和管理排队请求（F10）" },
+    CommandSpec {
+        name: "queue",
+        usage: "/queue",
+        desc: "查看和管理排队请求（/queue 或 Alt+` 快捷面板；F12 可绑定快捷键）",
+    },
     CommandSpec { name: "rename", usage: "/rename [新名称]", desc: "修改当前会话名称" },
     CommandSpec {
         name: "save",
@@ -649,6 +670,45 @@ pub struct PickerEntry {
     /// DSH 模型可用的思考档位；空表示不支持。
     pub efforts: Vec<String>,
     pub effort_index: Option<usize>,
+}
+
+/// 检测到的本地/在线模型（F3 用量/余额、F4 选择、F5 权限、F6 控制台共用）。
+#[derive(Debug, Clone)]
+pub struct DetectedModel {
+    /// 与 active_model_key / [model_permissions] / [model_params] 一致的模型键。
+    pub key: String,
+    pub backend: BackendKind,
+    pub provider_id: Option<String>,
+    pub model_id: String,
+    pub name: String,
+    /// 本地模型（Strata / 本地提供方）还是在线模型（DSH / 在线提供方）。
+    pub local: bool,
+    /// 是否为当前激活模型。
+    pub active: bool,
+    pub available: bool,
+    pub status: String,
+    pub detail: String,
+    pub context_length: Option<u64>,
+    pub dsh_selection: Option<DshModelSelection>,
+}
+
+impl DetectedModel {
+    pub fn class_label(&self) -> &'static str {
+        if self.local { "本地" } else { "在线" }
+    }
+
+    pub fn backend_label(&self) -> String {
+        match &self.backend {
+            BackendKind::Strata => "本地 Strata".to_string(),
+            BackendKind::Dsh => "在线 DSH".to_string(),
+            BackendKind::Provider(id) => match &self.provider_id {
+                Some(pid) if pid == id => {
+                    format!("{}提供方 {}", self.class_label(), self.detail.split(" · ").next().unwrap_or(id))
+                }
+                _ => format!("提供方 {id}"),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1071,6 +1131,24 @@ pub struct App {
     pub picker_selected: usize,
     pub picker_scroll: usize,
 
+    // 检测到的模型清单：F3 用量/余额、F5 权限、F6 控制台共用
+    pub permission_models: Vec<DetectedModel>,
+    pub permissions_model_selected: usize,
+    pub permissions_focus_list: bool,
+    pub permissions_model_scroll: usize,
+    pub usage_models: Vec<DetectedModel>,
+    pub usage_selected: usize,
+    pub usage_scroll: usize,
+    pub console_models: Vec<DetectedModel>,
+    pub console_selected: usize,
+    pub console_scroll: usize,
+    pub console_focus_list: bool,
+    pub console_setting_selected: usize,
+
+    // F12 系统设置弹层
+    pub settings_selected: usize,
+    pub settings_scroll: usize,
+
     // 历史聊天记录弹层
     pub history_entries: Vec<HistoryEntry>,
     pub history_delete: Option<HistoryDeleteState>,
@@ -1227,7 +1305,7 @@ fn provider_balance_summary(status: &BalanceStatus) -> (String, bool) {
     }
 }
 
-fn dsh_balance_summary(info: &DshAccountInfo, loading: bool) -> (String, bool) {
+pub(crate) fn dsh_balance_summary(info: &DshAccountInfo, loading: bool) -> (String, bool) {
     if loading {
         return ("余额 查询中…".to_string(), false);
     }
@@ -1418,6 +1496,20 @@ impl App {
             picker_entries: Vec::new(),
             picker_selected: 0,
             picker_scroll: 0,
+            permission_models: Vec::new(),
+            permissions_model_selected: 0,
+            permissions_focus_list: false,
+            permissions_model_scroll: 0,
+            usage_models: Vec::new(),
+            usage_selected: 0,
+            usage_scroll: 0,
+            console_models: Vec::new(),
+            console_selected: 0,
+            console_scroll: 0,
+            console_focus_list: true,
+            console_setting_selected: 0,
+            settings_selected: 0,
+            settings_scroll: 0,
             history_entries: Vec::new(),
             history_delete: None,
             deleted_remote_sessions,
@@ -2017,7 +2109,8 @@ impl App {
     }
 
     pub fn request_params_strata(&self) -> RequestParams {
-        let p = &self.config.params;
+        let p = self.active_model_params();
+        let p = &p;
         RequestParams {
             temperature: Some(p.temperature),
             top_p: Some(p.top_p),
@@ -2029,7 +2122,8 @@ impl App {
     }
 
     pub fn request_params_generic(&self) -> RequestParams {
-        let p = &self.config.params;
+        let p = self.active_model_params();
+        let p = &p;
         RequestParams {
             temperature: Some(p.temperature),
             top_p: Some(p.top_p),
@@ -2042,7 +2136,7 @@ impl App {
 
     /// 有效上下文预算：配置预算与（可选）服务端/模型上下文上限取较小值。
     pub fn effective_context_budget(&self, server_or_model_context: Option<u64>) -> usize {
-        let configured = self.config.params.context_budget as u64;
+        let configured = self.active_model_params().context_budget as u64;
         let capped = match server_or_model_context {
             Some(ctx) if ctx > 0 => configured.min(ctx),
             _ => configured,
@@ -2051,7 +2145,7 @@ impl App {
     }
 
     pub fn prompt_budget(&self, context_budget: usize) -> usize {
-        context_budget.saturating_sub(self.config.params.max_tokens as usize).max(512)
+        context_budget.saturating_sub(self.active_model_params().max_tokens as usize).max(512)
     }
 
     pub(crate) fn open_params_overlay(&mut self) {
@@ -2210,28 +2304,49 @@ impl App {
     }
 
     pub(crate) fn open_usage_overlay(&mut self) {
+        self.usage_models = self.detected_models();
+        self.usage_selected = self.usage_models.iter().position(|m| m.active).unwrap_or(0);
+        self.usage_scroll = 0;
         self.overlay = Some(OverlayKind::Usage);
         self.refresh_usage_data();
     }
 
+    pub(crate) fn refresh_usage_models(&mut self) {
+        let selected_key = self.usage_models.get(self.usage_selected).map(|m| m.key.clone());
+        self.usage_models = self.detected_models();
+        if let Some(key) = selected_key {
+            self.usage_selected = self
+                .usage_models
+                .iter()
+                .position(|m| m.key == key)
+                .or_else(|| self.usage_models.iter().position(|m| m.active))
+                .unwrap_or(0);
+        } else {
+            self.usage_selected = self.usage_models.iter().position(|m| m.active).unwrap_or(0);
+        }
+        if self.usage_selected >= self.usage_models.len() {
+            self.usage_selected = self.usage_models.len().saturating_sub(1);
+        }
+    }
+
     pub(crate) fn refresh_usage_data(&mut self) {
-        match self.backend.clone() {
-            BackendKind::Dsh => {
-                if self.dsh_client.is_some() {
-                    self.spawn_dsh_account_refresh();
-                }
-            }
-            BackendKind::Provider(id) => {
-                if let Some(p) = self.find_provider(&id).cloned() {
-                    if p.config.kind == ProviderKind::Online {
-                        self.refresh_provider_balance(&id);
-                    } else {
-                        self.provider_balances
-                            .insert(id, BalanceStatus::Unsupported("本地模型不产生在线余额".to_string()));
-                    }
-                }
-            }
-            BackendKind::Strata => {}
+        // 刷新所有在线模型（DSH 账号 + 全部在线提供方）的余额，本地模型不产生在线余额。
+        if self.dsh_client.is_some() {
+            self.spawn_dsh_account_refresh();
+        }
+        let online_ids: Vec<String> = self
+            .providers
+            .iter()
+            .filter(|p| p.config.kind == ProviderKind::Online)
+            .map(|p| p.id().to_string())
+            .collect();
+        for id in online_ids {
+            self.refresh_provider_balance(&id);
+        }
+        for p in self.providers.iter().filter(|p| p.config.kind == ProviderKind::Local) {
+            self.provider_balances
+                .entry(p.id().to_string())
+                .or_insert_with(|| BalanceStatus::Unsupported("本地模型不产生在线余额".to_string()));
         }
     }
 
@@ -2350,7 +2465,7 @@ impl App {
             action: BackendAction::Switch,
             title: "本地 Strata".to_string(),
             detail: format!(
-                "本地内置推理 · {strata_status} · 地址 {} · F4 本地控制台",
+                "本地内置推理 · {strata_status} · 地址 {} · F6 控制台",
                 self.strata.effective_base_url
             ),
             current: self.backend == BackendKind::Strata,
@@ -2371,15 +2486,15 @@ impl App {
                     DeepSeekAccountCheckState::Unknown => "",
                 };
                 format!(
-                    "在线 DeepSeek Harness · 已连接{login} · {} · {} 个会话 · F6 在线控制台",
+                    "在线 DeepSeek Harness · 已连接{login} · {} · {} 个会话 · F6 控制台",
                     a.display_url(),
                     self.dsh_sessions.len()
                 )
             }
             (Some(a), status) => {
-                format!("在线 DeepSeek Harness · {} · {} · F6 在线控制台", status.label(), a.display_url())
+                format!("在线 DeepSeek Harness · {} · {} · F6 控制台", status.label(), a.display_url())
             }
-            (None, _) => "在线 DeepSeek Harness · 未登录（Enter 后登录）· F6 在线控制台".to_string(),
+            (None, _) => "在线 DeepSeek Harness · 未登录（Enter 后登录）· F6 控制台".to_string(),
         };
         entries.push(BackendEntry {
             kind: BackendKind::Dsh,
@@ -2756,13 +2871,19 @@ impl App {
             }
             BackendKind::Provider(id) => {
                 let Some(provider) = self.find_provider(&id).cloned() else {
-                    self.toast(ToastLevel::Error, format!("模型提供方 {id} 不存在，请按 F2 重新选择"));
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("模型提供方 {id} 不存在，请按 F4 选择或 F6 控制台刷新提供方"),
+                    );
                     return false;
                 };
                 let Some(model) = self.effective_provider_model(&provider) else {
                     self.toast(
                         ToastLevel::Warn,
-                        format!("提供方 {} 没有可用模型：请检查配置或按 F2 重新探测", provider.name()),
+                        format!(
+                            "提供方 {} 没有可用模型：请检查配置或在 F6 控制台按 R 重新探测",
+                            provider.name()
+                        ),
                     );
                     return false;
                 };
@@ -2866,7 +2987,10 @@ impl App {
         self.current_request_text = None;
         let paused = self.pause_queue_for_cancel();
         if paused {
-            self.toast(ToastLevel::Info, "已取消本地生成；排队请求已暂停（按 F10 管理或恢复）");
+            self.toast(
+                ToastLevel::Info,
+                "已取消本地生成；排队请求已暂停（在 /queue 或 Alt+` 快捷面板管理或恢复）",
+            );
         } else {
             self.toast(ToastLevel::Info, "已取消本地生成");
         }
@@ -2874,7 +2998,10 @@ impl App {
 
     pub(crate) fn new_local_session(&mut self) -> bool {
         if self.local_generating || !self.queue.is_empty() {
-            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
+            self.toast(
+                ToastLevel::Warn,
+                "当前请求或排队请求未完成：请先等待完成或在 /queue 或 Alt+` 清空队列",
+            );
             return false;
         }
         if self.local_session.has_conversation() {
@@ -2896,7 +3023,10 @@ impl App {
 
     pub(crate) fn clear_local(&mut self) {
         if self.local_generating || !self.queue.is_empty() {
-            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
+            self.toast(
+                ToastLevel::Warn,
+                "当前请求或排队请求未完成：请先等待完成或在 /queue 或 Alt+` 清空队列",
+            );
             return;
         }
         self.local_session.messages.clear();
@@ -2918,13 +3048,16 @@ impl App {
 
     pub(crate) fn load_local_session(&mut self, id: &str) {
         if self.local_generating || !self.queue.is_empty() {
-            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
+            self.toast(
+                ToastLevel::Warn,
+                "当前请求或排队请求未完成：请先等待完成或在 /queue 或 Alt+` 清空队列",
+            );
             return;
         }
         match self.store.load(id) {
             Ok(Some(session)) => {
                 if session.backend != self.backend.key() {
-                    self.toast(ToastLevel::Warn, "该历史会话属于其它后端，请从历史记录（F3）打开");
+                    self.toast(ToastLevel::Warn, "该历史会话属于其它后端，请切换到对应模型后从 F2 历史打开");
                     return;
                 }
                 self.local_session = session;
@@ -3142,7 +3275,7 @@ impl App {
         if self.pipeline_busy() {
             self.toast(
                 ToastLevel::Warn,
-                "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列后再退出登录",
+                "当前请求或排队请求未完成：请先等待完成或在 /queue 或 Alt+` 清空队列后再退出登录",
             );
             return;
         }
@@ -3279,7 +3412,7 @@ impl App {
         }
         let paused = self.pause_queue_for_cancel();
         if paused {
-            self.toast(ToastLevel::Info, "已请求取消当前 DSH 回合；排队请求已暂停（按 F10 管理）");
+            self.toast(ToastLevel::Info, "已请求取消当前 DSH 回合；排队请求已暂停（/queue 或 Alt+` 管理）");
         } else {
             self.toast(ToastLevel::Info, "已请求取消当前 DSH 回合");
         }
@@ -3436,7 +3569,10 @@ impl App {
 
     pub(crate) fn new_dsh_session(&mut self) -> bool {
         if self.dsh_polling || !self.queue.is_empty() {
-            self.toast(ToastLevel::Warn, "当前请求或排队请求未完成：请先等待完成或按 F10 清空队列");
+            self.toast(
+                ToastLevel::Warn,
+                "当前请求或排队请求未完成：请先等待完成或在 /queue 或 Alt+` 清空队列",
+            );
             return false;
         }
         if !matches!(self.dsh_status, DshConnStatus::Connected) {
@@ -3579,7 +3715,7 @@ impl App {
             detail: if self.active_generating() {
                 "当前有回复在生成，完成或取消后可新建".to_string()
             } else {
-                "在当前模型开始一段新的对话（历史仅显示当前模型）".to_string()
+                "在当前模型与当前项目开始一段新的对话（历史仅显示当前激活模型和当前项目）".to_string()
             },
             preview: String::new(),
             messages: Vec::new(),
@@ -3708,6 +3844,7 @@ impl App {
             }
         }
         entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+        let new_entry_visible = new_entry.clone();
         let mut all = vec![new_entry];
         all.extend(entries);
 
@@ -3751,12 +3888,19 @@ impl App {
             self.projects_selected = self.project_entries.len().saturating_sub(1);
         }
 
-        // 按项目筛选历史记录（筛选时不显示「新建会话」行）。
-        let visible: Vec<HistoryEntry> = if let Some(filter) = &self.history_project_filter {
-            all.into_iter().filter(|e| !e.is_new && e.project_path == *filter).collect()
-        } else {
-            all
+        // F2 历史会话：仅显示当前激活模型 + 当前项目的历史会话（始终保留新建会话行）。
+        let current_project_norm = current_project.trim().trim_end_matches('/').to_string();
+        let project_matches = |path: &str| {
+            let path_norm = path.trim().trim_end_matches('/');
+            if current_project_norm.is_empty() {
+                path_norm.is_empty()
+            } else {
+                path_norm == current_project_norm
+            }
         };
+        let mut visible: Vec<HistoryEntry> = vec![new_entry_visible];
+        visible.extend(all.into_iter().filter(|e| !e.is_new && project_matches(&e.project_path)));
+        self.history_project_filter = None;
         self.history_entries = visible;
         if self.history_selected >= self.history_entries.len() {
             self.history_selected = self.history_entries.len().saturating_sub(1);
@@ -3846,7 +3990,7 @@ impl App {
         if !self.picker_entries.iter().any(|e| !e.header) {
             self.toast(
                 ToastLevel::Warn,
-                "没有可用的本地或在线模型：请检查后端连接/配置（F2 后端 · F4 本地 Strata · F6 在线 DSH）",
+                "没有可用的本地或在线模型：请检查后端连接/配置（F4 模型选择 · F6 控制台）",
             );
             return;
         }
@@ -3896,14 +4040,23 @@ impl App {
 
         // 2) 本地模型：本地自定义提供方
         for p in self.providers.iter().filter(|p| p.config.kind == ProviderKind::Local) {
-            if p.models.is_empty() {
+            let models: Vec<crate::openai::OpenAiModel> = if p.models.is_empty() {
+                p.config
+                    .models
+                    .iter()
+                    .map(|id| crate::openai::OpenAiModel { id: id.clone(), context_length: None })
+                    .collect()
+            } else {
+                p.models.clone()
+            };
+            if models.is_empty() {
                 continue;
             }
             entries.push(header(format!("本地模型 · 提供方 {} · {}", p.name(), p.config.base_url)));
             let current = self.effective_provider_model(p);
             let kind_key = BackendKind::Provider(p.id().to_string());
             let mut seen = HashSet::new();
-            for m in &p.models {
+            for m in &models {
                 if !seen.insert(m.id.clone()) {
                     continue;
                 }
@@ -3999,22 +4152,31 @@ impl App {
                 }
             }
         } else {
-            entries.push(header("在线模型 · DSH · 尚未连接（按 F6 在线控制台登录/连接）".to_string()));
+            entries.push(header("在线模型 · DSH · 尚未连接（按 F6 控制台登录/连接）".to_string()));
         }
         if self.dsh_catalog.as_ref().is_some_and(|c| c.groups.is_empty()) {
-            entries.push(header("在线模型 · DSH · 目录中没有可用模型（按 F6 刷新/重连）".to_string()));
+            entries.push(header("在线模型 · DSH · 目录中没有可用模型（按 F6 控制台刷新/重连）".to_string()));
         }
 
         // 4) 在线模型：在线自定义提供方
         for p in self.providers.iter().filter(|p| p.config.kind == ProviderKind::Online) {
-            if p.models.is_empty() {
+            let models: Vec<crate::openai::OpenAiModel> = if p.models.is_empty() {
+                p.config
+                    .models
+                    .iter()
+                    .map(|id| crate::openai::OpenAiModel { id: id.clone(), context_length: None })
+                    .collect()
+            } else {
+                p.models.clone()
+            };
+            if models.is_empty() {
                 continue;
             }
             entries.push(header(format!("在线模型 · 提供方 {} · {}", p.name(), p.config.base_url)));
             let current = self.effective_provider_model(p);
             let kind_key = BackendKind::Provider(p.id().to_string());
             let mut seen = HashSet::new();
-            for m in &p.models {
+            for m in &models {
                 if !seen.insert(m.id.clone()) {
                     continue;
                 }
@@ -4293,6 +4455,8 @@ impl App {
             "providers" => self.open_backend_overlay(),
             "model" => self.open_model_picker(),
             "params" => self.open_params_overlay(),
+            "console" => self.open_console_overlay(),
+            "settings" => self.open_system_settings_overlay(),
             "new" => self.new_session(),
             "sessions" | "history" => self.open_history_overlay(),
             "clear" => self.clear_current(),
@@ -4374,11 +4538,11 @@ impl App {
         ));
         let project = self.current_project_path();
         lines.push(format!(
-            "• 当前会话项目：{}（/project 修改；F3/项目选择器可按项目查看会话）",
+            "• 当前会话项目：{}（/project 修改；F2 仅显示当前模型与当前项目的历史会话）",
             if project.is_empty() { "未设置".to_string() } else { project }
         ));
         lines.push(format!(
-            "• 当前模型权限范围：{}（F9 仅调整当前模型）；当前 DSH 会话权限：{}",
+            "• 当前模型权限范围：{}（F5 权限面板按模型独立设置全部检测到的模型）；当前 DSH 会话权限：{}",
             permissions::summary(self.current_permissions()),
             self.current_dsh_permission()
                 .map(|p| permissions::preset_label(&p))
@@ -4598,8 +4762,7 @@ mod tests {
         answer.model = Some("demo/m1".into());
         answer.reasoning = Some("思考内容".into());
         dsh_msgs.push(answer);
-        let dsh =
-            Session::dsh_cache("session-test-1", "DSH 对话", "demo/m1", "/tmp/dsh-proj", dsh_msgs, None);
+        let dsh = Session::dsh_cache("session-test-1", "DSH 对话", "demo/m1", "", dsh_msgs, None);
         app.store.save(&dsh).unwrap();
         app.dsh_active_session = Some("session-test-1".into());
         app.refresh_local_sessions();
@@ -4766,7 +4929,7 @@ mod tests {
         app.permissions_editor.as_mut().unwrap().set_text(" /tmp/rmat-ws/ ".to_string());
         app.save_permission_workspace_edit();
         assert_eq!(app.current_permissions().workspace, "/tmp/rmat-ws");
-        // 全局默认权限不被 F9 修改
+        // 全局默认权限不被 F5 修改
         assert_eq!(app.config.permissions, global);
         let saved = Config::load(&app.paths.config_file()).unwrap();
         assert_eq!(saved.permissions, global);
@@ -4784,7 +4947,7 @@ mod tests {
         let key1 = app.active_model_key();
         app.adjust_permission_row(2, 1);
         assert!(!app.current_permissions().allow_write);
-        assert!(app.config.permissions.allow_write, "全局默认权限不应被 F9 修改");
+        assert!(app.config.permissions.allow_write, "全局默认权限不应被 F5 修改");
         let other_key = "provider:other::other-model";
         assert!(app.config.permissions_for_model(other_key).allow_write, "其他模型应继续使用默认权限");
         // 切换到另一个模型：应使用该模型自己的默认权限，并可独立修改
@@ -5149,21 +5312,25 @@ mod tests {
         app.projects_selected = app.project_entries.iter().position(|e| !e.all && e.path == proj_a).unwrap();
         app.open_selected_project_sessions();
         assert_eq!(app.overlay, Some(OverlayKind::Sessions));
-        assert_eq!(app.history_project_filter.as_deref(), Some(proj_a.as_str()));
-        assert_eq!(app.history_entries.len(), 1);
-        assert_eq!(app.history_entries[0].project_path, proj_a);
+        assert_eq!(app.current_project_path(), proj_a, "打开项目会话会切换当前项目");
+        assert_eq!(app.history_project_filter, None);
+        assert!(app.history_entries.iter().any(|e| e.is_new));
+        // 切换当前项目会迁移当前会话到新项目目录，因此项目 A 下现有两条会话
+        assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 2);
+        assert!(app.history_entries.iter().filter(|e| !e.is_new).all(|e| e.project_path == proj_a));
 
-        // F3 普通打开会清除项目筛选
+        // F2 历史始终仅显示当前模型 + 当前项目
         app.open_history_overlay();
         assert_eq!(app.history_project_filter, None);
         assert!(app.history_entries.iter().any(|e| e.is_new));
         assert_eq!(app.history_entries.iter().filter(|e| !e.is_new).count(), 2);
+        assert!(app.history_entries.iter().filter(|e| !e.is_new).all(|e| e.project_path == proj_a));
 
-        // 在项目选择器中按 S 将项目设为当前会话项目
+        // 在项目选择器中按 S 将项目设为当前会话项目（当前已只剩 A 项目会话）
         app.open_project_overlay();
-        app.projects_selected = app.project_entries.iter().position(|e| !e.all && e.path == proj_b).unwrap();
+        app.projects_selected = app.project_entries.iter().position(|e| !e.all && e.path == proj_a).unwrap();
         app.apply_selected_project_as_current();
-        assert_eq!(app.current_project_path(), proj_b);
+        assert_eq!(app.current_project_path(), proj_a);
 
         // DSH 项目地址：保存到项目目录；切换项目时旧会话缓存保留在旧项目并重置活动会话
         let (mut dsh_app, root2) = test_app();
@@ -5641,16 +5808,16 @@ mod tests {
         let press = |app: &mut App, code: KeyCode, mods: KeyModifiers| {
             app.handle_key(KeyEvent::new(code, mods));
         };
-        // F1..F10 面板：按一次打开，再按一次关闭；Esc 也可关闭
+        // 新默认 F1..F12：F1 帮助 / F2 历史 / F3 用量 / F4 模型 / F5 权限 / F6 控制台 / F12 系统设置；
+        // F7..F11 默认为空（不打开任何面板）。
         let panels = [
             (KeyCode::F(1), OverlayKind::Help),
-            (KeyCode::F(2), OverlayKind::Backends),
-            (KeyCode::F(4), OverlayKind::Strata),
-            (KeyCode::F(5), OverlayKind::Models),
-            (KeyCode::F(6), OverlayKind::Login),
-            (KeyCode::F(7), OverlayKind::Params),
-            (KeyCode::F(8), OverlayKind::Usage),
-            (KeyCode::F(9), OverlayKind::Permissions),
+            (KeyCode::F(2), OverlayKind::Sessions),
+            (KeyCode::F(3), OverlayKind::Usage),
+            (KeyCode::F(4), OverlayKind::Models),
+            (KeyCode::F(5), OverlayKind::Permissions),
+            (KeyCode::F(6), OverlayKind::Console),
+            (KeyCode::F(12), OverlayKind::SystemSettings),
         ];
         for (code, expected) in panels {
             press(&mut app, code, KeyModifiers::NONE);
@@ -5662,29 +5829,22 @@ mod tests {
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert_eq!(app.overlay, None, "esc close {expected:?}");
         }
-        // F10 排队管理需要队列非空
-        app.queue_next_id = 1;
-        app.queue.push(QueueItem {
-            id: 1,
-            text: "测试队列项".into(),
-            backend: BackendKind::Strata,
-            created_at: now_millis(),
-            attachments: Vec::new(),
-        });
-        press(&mut app, KeyCode::F(10), KeyModifiers::NONE);
-        assert_eq!(app.overlay, Some(OverlayKind::Queue));
-        press(&mut app, KeyCode::F(10), KeyModifiers::NONE);
-        assert_eq!(app.overlay, None);
-        press(&mut app, KeyCode::F(10), KeyModifiers::NONE);
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(app.overlay, None);
-        app.queue.clear();
-        // 面板间快捷键切换（F1 打开帮助，再按 F8 切换为用量，不滞留在旧面板）
+        for n in 7..=11 {
+            press(&mut app, KeyCode::F(n), KeyModifiers::NONE);
+            assert_eq!(app.overlay, None, "F{n} 默认为空");
+        }
+        // 空绑定在弹层打开时也不落给弹层处理
         press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
         assert_eq!(app.overlay, Some(OverlayKind::Help));
-        press(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+        press(&mut app, KeyCode::F(7), KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::Help));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        // 面板间快捷键切换（F1 打开帮助，再按 F3 切换为用量，不滞留在旧面板）
+        press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+        assert_eq!(app.overlay, Some(OverlayKind::Help));
+        press(&mut app, KeyCode::F(3), KeyModifiers::NONE);
         assert_eq!(app.overlay, Some(OverlayKind::Usage));
-        press(&mut app, KeyCode::F(8), KeyModifiers::NONE);
+        press(&mut app, KeyCode::F(3), KeyModifiers::NONE);
         assert_eq!(app.overlay, None);
 
         // 输入框历史/命令/上传面板开关
@@ -5980,22 +6140,422 @@ mod tests {
         app.adjust_param_row(5, 1, false);
         assert_eq!(app.config.params.reasoning_effort, "off");
 
-        // F1-F10 快捷键与对应内容一致（F4 本地控制台 / F5 全部模型 / F6 在线控制台 / F7 参数）
+        // 新 F1-F12 映射：F2 历史 / F3 用量 / F4 模型 / F5 权限 / F6 控制台 / F7-F11 为空 / F12 系统设置
         app.overlay = None;
         app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Strata));
-        app.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
         assert_eq!(app.overlay, Some(OverlayKind::Models));
+        app.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Permissions));
         app.handle_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Login));
+        assert_eq!(app.overlay, Some(OverlayKind::Console));
+        app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::SystemSettings));
         app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Params));
+        assert_eq!(app.overlay, Some(OverlayKind::SystemSettings), "默认空的 F7 不应切换面板");
+        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+        assert_eq!(app.overlay, Some(OverlayKind::Usage));
         app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
-        assert_eq!(app.overlay, Some(OverlayKind::Backends));
-        // F6 面板不再重复 U（用量与余额统一由 F8 打开）
+        assert_eq!(app.overlay, Some(OverlayKind::Sessions));
+        // 旧 DSH 面板 U 已移除（用量统一由 F3 打开；旧 DSH 面板仍可通过命令/自定义快捷键打开）
         app.overlay = Some(OverlayKind::Dsh);
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
         assert_eq!(app.overlay, Some(OverlayKind::Dsh));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn provider_state(id: &str, kind: ProviderKind, base_url: &str, models: &[&str]) -> ProviderState {
+        ProviderState {
+            config: ProviderConfig {
+                id: id.into(),
+                name: format!("提供方 {id}"),
+                kind,
+                base_url: base_url.into(),
+                api_key: if kind == ProviderKind::Online { "sk-test".into() } else { String::new() },
+                models: models.iter().map(|m| m.to_string()).collect(),
+                default_model: models.first().copied().unwrap_or("").into(),
+                enabled: true,
+                ..Default::default()
+            },
+            source: ProviderSource::Configured,
+            reachable: true,
+            models: models
+                .iter()
+                .map(|m| OpenAiModel { id: (*m).into(), context_length: Some(8192) })
+                .collect(),
+            error: None,
+            api_key_configured: true,
+            latency_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn f2_history_shows_only_active_model_and_current_project() {
+        let (mut app, root) = test_app();
+        let proj_a = root.join("projA");
+        let proj_b = root.join("projB");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        app.set_current_project_path(&proj_a.to_string_lossy());
+        let active = app.active_model_id_for_history();
+        let mut a = Session::new("strata", active.clone());
+        a.title = "A 项目当前模型".into();
+        a.project_path = proj_a.to_string_lossy().to_string();
+        a.messages.push(Message::user("a"));
+        app.store.save(&a).unwrap();
+        let mut b = Session::new("strata", active.clone());
+        b.title = "B 项目当前模型".into();
+        b.project_path = proj_b.to_string_lossy().to_string();
+        b.messages.push(Message::user("b"));
+        app.store.save(&b).unwrap();
+        let mut other = Session::new("strata", "other-model");
+        other.title = "A 项目其他模型".into();
+        other.project_path = proj_a.to_string_lossy().to_string();
+        other.messages.push(Message::user("o"));
+        app.store.save(&other).unwrap();
+        app.refresh_local_sessions();
+        app.rebuild_history_entries();
+        assert!(app.history_entries[0].is_new);
+        let visible: Vec<_> = app.history_entries.iter().filter(|e| !e.is_new).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].title, "A 项目当前模型");
+        assert!(visible.iter().all(|e| e.project_path == proj_a.to_string_lossy()));
+        // 切换当前项目：仅显示该项目当前模型会话
+        app.set_current_project_path(&proj_b.to_string_lossy());
+        app.rebuild_history_entries();
+        let visible: Vec<_> = app.history_entries.iter().filter(|e| !e.is_new).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].title, "B 项目当前模型");
+        // 切换当前模型：仅显示该模型在当前项目的会话
+        app.apply_session_model(&BackendKind::Strata, "other-model");
+        app.set_current_project_path(&proj_a.to_string_lossy());
+        app.rebuild_history_entries();
+        let visible: Vec<_> = app.history_entries.iter().filter(|e| !e.is_new).collect();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].title, "A 项目其他模型");
+        assert!(visible[0].project_path == proj_a.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f3_usage_and_balance_lists_all_active_and_inactive_models() {
+        let (mut app, root) = test_app();
+        app.strata_status.models = vec![
+            crate::strata::StrataModelInfo { id: "strata-a".into(), ..Default::default() },
+            crate::strata::StrataModelInfo { id: "strata-b".into(), ..Default::default() },
+        ];
+        app.selected_local_model = Some("strata-a".into());
+        app.local_model_override = true;
+        let p1 = provider_state("p1", ProviderKind::Online, "https://p1.example/v1", &["m1", "m2"]);
+        let lp = provider_state("lp", ProviderKind::Local, "http://127.0.0.1:11434/v1", &["lm"]);
+        app.config.providers = vec![p1.config.clone(), lp.config.clone()];
+        app.providers = vec![p1, lp];
+        app.provider_choices.insert("p1".into(), "m1".into());
+        app.provider_choices.insert("lp".into(), "lm".into());
+        app.backend = BackendKind::Provider("p1".into());
+        app.local_session.backend = "provider:p1".into();
+        app.local_session.model = "m1".into();
+        app.dsh_catalog = Some(DshModelCatalog {
+            default: DshModelSelection::default(),
+            routable_providers: vec!["deepseek-account".into()],
+            groups: vec![DshModelGroup {
+                id: "deepseek-account".into(),
+                name: "DeepSeek 账号".into(),
+                models: vec![DshModel {
+                    id: "deepseek-chat".into(),
+                    name: "DeepSeek Chat".into(),
+                    description: None,
+                    efforts: Vec::new(),
+                    default_effort: None,
+                }],
+            }],
+            failures: Vec::new(),
+        });
+        app.dsh_selected_model = Some(DshModelSelection {
+            provider: "deepseek-account".into(),
+            model: "deepseek-chat".into(),
+            reasoning_effort: None,
+        });
+        // 为当前激活提供方模型保存一条带 token 统计的会话
+        let mut s = Session::new("provider:p1", "m1");
+        s.messages.push(Message::user("q"));
+        let mut answer = Message::assistant("a");
+        answer.stats = Some(MessageStats {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            ..Default::default()
+        });
+        s.messages.push(answer);
+        app.store.save(&s).unwrap();
+        app.open_usage_overlay();
+        app.provider_balances.insert(
+            "p1".to_string(),
+            BalanceStatus::Ready(vec![crate::providers::ProviderBalance {
+                currency: "CNY".into(),
+                total: "12.50".into(),
+                granted: None,
+                topped_up: None,
+                is_available: Some(true),
+            }]),
+        );
+        assert_eq!(app.overlay, Some(OverlayKind::Usage));
+        let keys: Vec<&str> = app.usage_models.iter().map(|m| m.key.as_str()).collect();
+        assert!(keys.contains(&"strata::strata-a"));
+        assert!(keys.contains(&"strata::strata-b"));
+        assert!(keys.contains(&"provider:p1::m1"));
+        assert!(keys.contains(&"provider:p1::m2"));
+        assert!(keys.contains(&"provider:lp::lm"));
+        assert!(keys.iter().any(|k| k.starts_with("dsh::")));
+        let active = app.usage_models.iter().find(|m| m.key == "provider:p1::m1").unwrap();
+        assert!(active.active && !active.local);
+        assert!(app.usage_models[app.usage_selected].active, "默认选中激活模型");
+        assert!(!app.usage_models.iter().find(|m| m.key == "provider:p1::m2").unwrap().active);
+        assert!(app.usage_models.iter().find(|m| m.key == "provider:lp::lm").unwrap().local);
+        let totals = app.model_usage_totals();
+        let (tt, count) = app.usage_for_detected_model(active, &totals);
+        assert_eq!(tt.total_tokens, 15);
+        assert_eq!(count, 1);
+        let inactive = app.usage_models.iter().find(|m| m.key == "provider:p1::m2").unwrap();
+        let (t2, c2) = app.usage_for_detected_model(inactive, &totals);
+        assert_eq!(t2.total_tokens, 0);
+        assert_eq!(c2, 0);
+        // 键盘可浏览全部模型，激活项标记保持
+        app.handle_usage_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_ne!(app.usage_selected, 0);
+        assert!(app.usage_models.iter().any(|m| m.active));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f5_permissions_lists_all_models_and_applies_realtime() {
+        let (mut app, root) = test_app();
+        let p1 = provider_state("p1", ProviderKind::Online, "https://p1.example/v1", &["m1", "m2"]);
+        let p2 = provider_state("p2", ProviderKind::Local, "http://127.0.0.1:9/v1", &["m3"]);
+        app.config.providers = vec![p1.config.clone(), p2.config.clone()];
+        app.providers = vec![p1, p2];
+        app.provider_choices.insert("p1".into(), "m1".into());
+        app.provider_choices.insert("p2".into(), "m3".into());
+        app.backend = BackendKind::Provider("p1".into());
+        app.local_session.backend = "provider:p1".into();
+        app.local_session.model = "m1".into();
+        app.open_permissions_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Permissions));
+        assert!(app.permissions_focus_list);
+        let active_key = "provider:p1::m1";
+        let inactive_key = "provider:p1::m2";
+        let active_idx = app.permission_models.iter().position(|m| m.key == active_key).unwrap();
+        let inactive_idx = app.permission_models.iter().position(|m| m.key == inactive_key).unwrap();
+        assert!(app.permission_models[active_idx].active);
+        assert_eq!(app.permissions_model_selected, active_idx);
+        assert!(app.permission_models.iter().any(|m| m.key == "provider:p2::m3"));
+        assert!(app.permission_models.iter().any(|m| m.key.starts_with("strata::")));
+        // 选择未激活模型，Tab 切到权限行，修改写入其独立权限
+        app.handle_permissions_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!app.permissions_focus_list);
+        app.permissions_focus_list = true;
+        app.permissions_model_selected = inactive_idx;
+        app.handle_permissions_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!app.permissions_focus_list);
+        app.permissions_selected = 2;
+        app.handle_permissions_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Right,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!app.config.permissions_for_model(inactive_key).allow_write);
+        assert!(app.current_permissions().allow_write, "未激活模型修改不影响激活模型");
+        assert!(app.config.permissions.allow_write, "全局默认权限不变");
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert!(!saved.model_permissions.get(inactive_key).unwrap().allow_write);
+        // 修改激活模型：立即实时生效并持久化
+        app.permissions_focus_list = true;
+        app.permissions_model_selected = active_idx;
+        app.handle_permissions_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.permissions_selected = 3;
+        app.handle_permissions_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Right,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!app.current_permissions().allow_exec, "激活模型权限修改立即生效");
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert!(!saved.model_permissions.get(active_key).unwrap().allow_exec);
+        // 切换到之前设置的未激活模型：其已保存权限立即生效
+        app.provider_choices.insert("p1".into(), "m2".into());
+        app.local_session.model = "m2".into();
+        assert_eq!(app.active_model_key(), inactive_key);
+        assert!(!app.current_permissions().allow_write);
+        assert!(app.current_permissions().allow_exec);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f6_console_lists_all_models_and_saves_per_model_settings_realtime() {
+        let (mut app, root) = test_app();
+        app.strata_status.models = vec![
+            crate::strata::StrataModelInfo { id: "strata-a".into(), ..Default::default() },
+            crate::strata::StrataModelInfo { id: "strata-b".into(), ..Default::default() },
+        ];
+        app.selected_local_model = Some("strata-a".into());
+        app.local_model_override = true;
+        let p1 = provider_state("p1", ProviderKind::Online, "https://p1.example/v1", &["m1", "m2"]);
+        app.config.providers = vec![p1.config.clone()];
+        app.providers = vec![p1];
+        app.provider_choices.insert("p1".into(), "m1".into());
+        app.backend = BackendKind::Provider("p1".into());
+        app.local_session.backend = "provider:p1".into();
+        app.local_session.model = "m1".into();
+        app.config.params.temperature = 0.7;
+        app.config.params.max_tokens = 2048;
+        app.open_console_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::Console));
+        assert!(app.console_focus_list);
+        assert!(app.console_models.iter().any(|m| m.key == "strata::strata-a"));
+        assert!(app.console_models.iter().any(|m| m.key == "strata::strata-b"));
+        let active_idx = app.console_models.iter().position(|m| m.key == "provider:p1::m1").unwrap();
+        let inactive_idx = app.console_models.iter().position(|m| m.key == "provider:p1::m2").unwrap();
+        assert!(app.console_models[active_idx].active);
+        assert_eq!(app.console_selected, active_idx);
+        // 未激活模型：预设独立参数并保存到默认配置
+        app.console_selected = inactive_idx;
+        app.handle_console_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!app.console_focus_list);
+        app.console_setting_selected = 0;
+        app.adjust_console_setting(1, false);
+        let inactive_key = "provider:p1::m2";
+        assert!((app.config.model_params.get(inactive_key).unwrap().temperature - 0.8).abs() < 1e-4);
+        assert!((app.request_params_generic().temperature.unwrap() - 0.7).abs() < 1e-4);
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert!((saved.model_params.get(inactive_key).unwrap().temperature - 0.8).abs() < 1e-4);
+        // 激活模型：调整 max_tokens 后立即用于请求参数
+        app.console_focus_list = true;
+        app.console_selected = active_idx;
+        app.handle_console_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.console_setting_selected = 2;
+        app.adjust_console_setting(1, true);
+        assert_eq!(app.active_model_params().max_tokens, 3072);
+        assert_eq!(app.request_params_generic().max_tokens, Some(3072));
+        let active_key = "provider:p1::m1";
+        let saved = Config::load(&app.paths.config_file()).unwrap();
+        assert_eq!(saved.model_params.get(active_key).unwrap().max_tokens, 3072);
+        // 激活未激活模型：之前保存的独立温度立即生效
+        app.provider_choices.insert("p1".into(), "m2".into());
+        app.local_session.model = "m2".into();
+        assert_eq!(app.active_model_key(), inactive_key);
+        assert!((app.request_params_generic().temperature.unwrap() - 0.8).abs() < 1e-4);
+        // 恢复全局默认：移除覆盖后继承全局参数
+        assert!(app.remove_model_params_override(inactive_key));
+        app.persist_config();
+        app.config.params.temperature = 0.5;
+        assert!((app.request_params_generic().temperature.unwrap() - 0.5).abs() < 1e-4);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f12_system_settings_persists_all_options_and_shortcut_dedupe() {
+        use crate::mcp::McpStatus;
+        let (mut app, root) = test_app();
+        assert_eq!(app.config.ui.shortcuts.f1, "help");
+        assert_eq!(app.config.ui.shortcuts.f2, "history");
+        assert_eq!(app.config.ui.shortcuts.f3, "usage");
+        assert_eq!(app.config.ui.shortcuts.f4, "models");
+        assert_eq!(app.config.ui.shortcuts.f5, "permissions");
+        assert_eq!(app.config.ui.shortcuts.f6, "console");
+        for idx in 6..11 {
+            assert!(app.config.ui.shortcuts.key_action(idx).is_empty(), "F{} 默认为空", idx + 1);
+        }
+        assert_eq!(app.config.ui.shortcuts.f12, "system_settings");
+        app.config.mcp_servers.push(McpServerConfig {
+            name: "demo-plugin".into(),
+            enabled: true,
+            transport: "stdio".into(),
+            command: "echo".into(),
+            ..Default::default()
+        });
+        app.refresh_mcp_servers();
+        app.open_system_settings_overlay();
+        assert_eq!(app.overlay, Some(OverlayKind::SystemSettings));
+        assert_eq!(app.settings_row_count(), 3 + 1 + 12);
+        // 系统语言
+        app.settings_selected = 0;
+        app.adjust_system_setting(1);
+        assert_eq!(app.config.ui.language, "en-US");
+        assert!(app.is_english());
+        // 主题配色
+        let before_theme = app.theme;
+        app.settings_selected = 1;
+        app.adjust_system_setting(1);
+        assert_ne!(app.theme, before_theme);
+        // 截断信息滚动开关
+        app.settings_selected = 2;
+        app.adjust_system_setting(1);
+        assert!(!app.config.ui.marquee_enabled);
+        // 插件（MCP）启停
+        app.settings_selected = 3;
+        app.adjust_system_setting(1);
+        assert!(!app.config.mcp_servers[0].enabled);
+        assert_eq!(app.mcp_servers[0].status, McpStatus::Disabled);
+        // 快捷键修改与去重：F4 models -> 下一个动作 permissions，自动清除旧 F5 绑定
+        let shortcut_start = app.settings_shortcut_start();
+        app.settings_selected = shortcut_start + 3;
+        app.adjust_system_setting(1);
+        assert_eq!(app.config.ui.shortcuts.f4, "permissions");
+        assert!(app.config.ui.shortcuts.f5.is_empty(), "重复动作应自动从旧按键清除");
+        let mut seen = std::collections::HashSet::new();
+        for idx in 0..12 {
+            let action = app.config.ui.shortcuts.key_action(idx);
+            if !action.is_empty() {
+                assert!(seen.insert(action.to_string()), "快捷键动作不得重复：{action}");
+            }
+        }
+        // 空按键 F7 绑定动作（空 -> help，自动清除原 F1）
+        app.settings_selected = shortcut_start + 6;
+        app.adjust_system_setting(1);
+        assert_eq!(app.config.ui.shortcuts.f7, "help");
+        assert!(app.config.ui.shortcuts.f1.is_empty());
+        app.persist_config();
+        let path = app.paths.config_file();
+        assert!(path.exists(), "配置应保存到默认配置目录：{}", path.display());
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.ui.language, "en-US");
+        assert_eq!(saved.ui.theme, app.theme.config_name());
+        assert!(!saved.ui.marquee_enabled);
+        assert!(!saved.mcp_servers[0].enabled);
+        assert_eq!(saved.ui.shortcuts.f4, "permissions");
+        assert!(saved.ui.shortcuts.f5.is_empty());
+        assert_eq!(saved.ui.shortcuts.f7, "help");
+        assert!(saved.ui.shortcuts.f1.is_empty());
+        // 快捷键修改后即时按新映射生效：F4 -> 权限，F7 -> 帮助
+        app.overlay = None;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::F(4),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.overlay, Some(OverlayKind::Permissions));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::F(7),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(app.overlay, Some(OverlayKind::Help));
+        app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
