@@ -46,6 +46,11 @@ fn draw_inner(frame: &mut Frame, app: &mut App) {
         return;
     }
 
+    if app.input_fullscreen && app.overlay.is_none() {
+        draw_fullscreen_input(frame, area, app, &p);
+        return;
+    }
+
     let show_sidebar = app.show_sidebar && area.width >= 112 && area.height >= 24;
     let sidebar_w: u16 = if show_sidebar { 28 } else { 0 };
     let main_x = area.x + sidebar_w;
@@ -115,7 +120,13 @@ fn draw_wide_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let left_w = ((((total_w as u32) * 55) / 100).max(46).min(total_w.saturating_sub(30) as u32)) as u16;
     let right_w = total_w.saturating_sub(left_w);
     let input_inner_w = left_w.saturating_sub(4).max(8) as usize;
-    let input_layout = layout_input(&app.editor.text, app.editor.cursor, input_inner_w, 6);
+    let input_layout = layout_input(
+        &app.editor.text,
+        app.editor.cursor,
+        input_inner_w,
+        6,
+        app.input_scroll_manual.then_some(app.input_scroll),
+    );
     let input_h = input_layout.visible_rows as u16 + 2;
     let header_area = Rect::new(main.x, main.y, main.width, header_h);
     let status_area = main.y.saturating_add(main.height.saturating_sub(status_h));
@@ -366,7 +377,13 @@ fn draw_model_status_panel(
 
 fn draw_compact_main(frame: &mut Frame, main: Rect, app: &mut App, p: &Palette) {
     let input_inner_w = main.width.saturating_sub(4).max(8) as usize;
-    let input_layout = layout_input(&app.editor.text, app.editor.cursor, input_inner_w, 6);
+    let input_layout = layout_input(
+        &app.editor.text,
+        app.editor.cursor,
+        input_inner_w,
+        6,
+        app.input_scroll_manual.then_some(app.input_scroll),
+    );
     let input_h = input_layout.visible_rows as u16 + 2;
     let header_h: u16 = 3;
     let status_h: u16 = 1;
@@ -1637,6 +1654,20 @@ fn draw_scrollbar(
     color: Color,
     p: &Palette,
 ) {
+    draw_scrollbar_bg(frame, rect, top, total, visible, color, p, p.bg);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scrollbar_bg(
+    frame: &mut Frame,
+    rect: Rect,
+    top: usize,
+    total: usize,
+    visible: usize,
+    color: Color,
+    p: &Palette,
+    bg: Color,
+) {
     if rect.width < 2 || rect.height < 3 || total == 0 || visible == 0 {
         return;
     }
@@ -1653,9 +1684,9 @@ fn draw_scrollbar(
     for i in 0..inner_h {
         let y = rect.y + 1 + i as u16;
         let (ch, style) = if i >= thumb_top && i < thumb_top + thumb_len {
-            ("█", Style::default().fg(thumb_color).bg(p.bg))
+            ("█", Style::default().fg(thumb_color).bg(bg))
         } else {
-            ("│", Style::default().fg(p.border).bg(p.bg))
+            ("│", Style::default().fg(p.border).bg(bg))
         };
         frame.render_widget(Paragraph::new(Span::styled(ch, style)), Rect::new(track_x, y, 1, 1));
     }
@@ -2839,7 +2870,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
     lines.push(Line::from(vec![
         Span::styled(" 快速开始 ", Style::default().fg(p.panel).bg(p.accent2).add_modifier(Modifier::BOLD)),
         Span::styled(
-            "  Enter 发送 / 生成中自动排队 · Ctrl+N 新会话 · Shift+Enter / Ctrl+J 换行 · 输入 / 打开命令菜单",
+            "  Enter 发送 / 生成中自动排队 · Ctrl+N 新会话 · Shift+Enter / Ctrl+J 换行 · Alt+Enter 全屏/复原 · 输入 / 打开命令菜单",
             Style::default().fg(p.text),
         ),
     ]));
@@ -2894,10 +2925,20 @@ pub(super) struct InputLayout {
     pub lines: Vec<String>,
     pub cursor_row: usize,
     pub cursor_col: usize,
+    pub cursor_visible: bool,
     pub visible_rows: usize,
+    pub total_rows: usize,
+    pub top: usize,
+    pub max_scroll: usize,
 }
 
-pub(super) fn layout_input(text: &str, cursor: usize, width: usize, max_rows: usize) -> InputLayout {
+pub(super) fn layout_input(
+    text: &str,
+    cursor: usize,
+    width: usize,
+    max_rows: usize,
+    manual_top: Option<usize>,
+) -> InputLayout {
     let width = width.max(1);
     let max_rows = max_rows.max(1);
     let chars: Vec<char> = text.chars().collect();
@@ -2929,18 +2970,24 @@ pub(super) fn layout_input(text: &str, cursor: usize, width: usize, max_rows: us
     let total_rows = lines.len().max(1);
     let (crow, ccol) = cursor_pos.unwrap_or((0, 0));
     let visible_rows = total_rows.min(max_rows);
-    let window_start = (crow + 1).saturating_sub(visible_rows).min(total_rows.saturating_sub(visible_rows));
-    let window_lines: Vec<String> = lines.into_iter().skip(window_start).take(visible_rows).collect();
-    let _ = total_rows;
+    let max_scroll = total_rows.saturating_sub(visible_rows);
+    let auto_top = (crow + 1).saturating_sub(visible_rows).min(max_scroll);
+    let top = manual_top.unwrap_or(auto_top).min(max_scroll);
+    let cursor_visible = crow >= top && crow < top + visible_rows;
+    let window_lines: Vec<String> = lines.into_iter().skip(top).take(visible_rows).collect();
     InputLayout {
         lines: window_lines,
-        cursor_row: crow.saturating_sub(window_start),
+        cursor_row: crow.saturating_sub(top),
         cursor_col: ccol,
+        cursor_visible,
         visible_rows,
+        total_rows,
+        top,
+        max_scroll,
     }
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &InputLayout) {
+fn draw_input(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette, layout: &InputLayout) {
     let focused = app.pane_focus == PaneFocus::Input;
     let base_border = if app.active_generating() { p.border } else { p.accent };
     let border = if focused { base_border } else { p.border };
@@ -2982,6 +3029,22 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
         title
     };
     let title = if focused { format!("▶{title}") } else { title };
+    let title = if app.input_fullscreen {
+        format!("{} · 全屏 · Alt+Enter 恢复 ", title.trim_end())
+    } else {
+        title
+    };
+    let title = if layout.max_scroll > 0 {
+        format!(
+            "{} · 行 {}-{}/{} ",
+            title.trim_end(),
+            layout.top + 1,
+            layout.top + layout.visible_rows,
+            layout.total_rows
+        )
+    } else {
+        title
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -2995,7 +3058,13 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
     }
     let text_rect = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height);
     if app.editor.is_empty() {
-        let placeholder = if app.active_generating() || !app.queue.is_empty() {
+        let placeholder = if app.input_fullscreen {
+            if app.active_generating() || !app.queue.is_empty() {
+                "全屏输入…  Enter 加入排队 · Shift+Enter 换行 · Alt+Enter 恢复 · 滚轮/PgUp/PgDn 滚动"
+            } else {
+                "全屏输入…  输入 / 打开命令 · Shift+Enter 换行 · Alt+Enter 恢复 · 滚轮/PgUp/PgDn 滚动"
+            }
+        } else if app.active_generating() || !app.queue.is_empty() {
             "给 RMAT 发消息…  回车加入排队 · Alt+↑历史 ↓命令 ←语音 →上传 · ? 帮助"
         } else {
             "给 RMAT 发消息…  输入 / 打开命令 · Alt+↑历史 ↓命令 ←语音 →上传 · ? 帮助"
@@ -3013,11 +3082,53 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App, p: &Palette, layout: &In
             .collect();
         frame.render_widget(Paragraph::new(Text::from(lines)).style(Style::default().bg(p.panel)), text_rect);
     }
-    // 只在没有弹层且输入框聚焦时显示输入光标；登录弹层会自行放置光标。
-    if app.overlay.is_none() && app.pane_focus == PaneFocus::Input {
+    // 更新输入框视口/滚动条状态，供鼠标滚轮、点击/拖动滚动条与连续滚动使用。
+    app.input_view_top = layout.top;
+    app.input_total_rows = layout.total_rows;
+    app.input_visible_rows = layout.visible_rows;
+    if !app.input_scroll_manual {
+        app.input_scroll = layout.top;
+    }
+    if layout.max_scroll > 0 {
+        let sb_color = if focused { border } else { p.border };
+        draw_scrollbar_bg(
+            frame,
+            area,
+            layout.top,
+            layout.total_rows,
+            layout.visible_rows,
+            sb_color,
+            p,
+            p.panel,
+        );
+    }
+    // 只在没有弹层且输入框聚焦且光标位于当前视口时显示输入光标；登录弹层会自行放置光标。
+    if app.overlay.is_none() && app.pane_focus == PaneFocus::Input && layout.cursor_visible {
         let cx = text_rect.x + (layout.cursor_col as u16).min(text_rect.width.saturating_sub(1));
         let cy = text_rect.y + (layout.cursor_row as u16).min(text_rect.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(cx, cy));
+    }
+}
+
+fn draw_fullscreen_input(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
+    let status_h = 1u16;
+    let input_h = area.height.saturating_sub(status_h);
+    let input_area = Rect::new(area.x, area.y, area.width, input_h);
+    let status_area = Rect::new(area.x, area.y + input_h, area.width, status_h);
+    let width = area.width.saturating_sub(4).max(8) as usize;
+    let max_rows = input_h.saturating_sub(2).max(1) as usize;
+    let layout = layout_input(
+        &app.editor.text,
+        app.editor.cursor,
+        width,
+        max_rows,
+        app.input_scroll_manual.then_some(app.input_scroll),
+    );
+    app.ui_rects = UiRects { input: input_area, ..UiRects::default() };
+    draw_input(frame, input_area, app, p, &layout);
+    draw_status_bar(frame, status_area, app, p);
+    if app.pane_focus == PaneFocus::Input {
+        draw_command_popup(frame, input_area, input_area, app, p);
     }
 }
 
@@ -3036,21 +3147,28 @@ fn status_hints(app: &App, popup_open: bool) -> Vec<Span<'static>> {
     if popup_open {
         return vec![Span::raw(" ↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭 ")];
     }
+    if app.input_fullscreen {
+        return vec![
+            Span::raw(" "),
+            Span::styled("Alt+Enter 恢复", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" · 滚轮/PgUp/PgDn 滚动 · Enter 发送 · Shift+Enter 换行 · / 命令 · ? 帮助 "),
+        ];
+    }
     if app.active_generating() {
         return vec![
             Span::raw(" "),
             Span::styled("Esc 取消生成", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" · 输入后 Enter 加入排队 · F2 服务设置 · /help "),
+            Span::raw(" · 输入后 Enter 加入排队 · Alt+Enter 全屏 · F2 服务设置 · /help "),
         ];
     }
     if !app.queue.is_empty() {
         return vec![
             Span::raw(" "),
             Span::styled("Enter 追加排队", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" · F2 服务设置 · F12 设置 · ? 帮助 "),
+            Span::raw(" · Alt+Enter 全屏 · F2 服务设置 · F12 设置 · ? 帮助 "),
         ];
     }
-    vec![Span::raw(" Enter 发送 · Shift+Enter 换行 · Esc 清空/取消 · / 命令 · ? 帮助 ")]
+    vec![Span::raw(" Enter 发送 · Shift+Enter 换行 · Alt+Enter 全屏 · Esc 清空/取消 · / 命令 · ? 帮助 ")]
 }
 
 fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
@@ -3470,6 +3588,36 @@ mod footer_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_input_scrolls_and_tracks_cursor_visibility() {
+        let text = (1..=20).map(|i| format!("L{i}")).collect::<Vec<_>>().join("\n");
+        let cursor = text.chars().count();
+        let auto = layout_input(&text, cursor, 20, 5, None);
+        assert_eq!(auto.total_rows, 20);
+        assert_eq!(auto.visible_rows, 5);
+        assert_eq!(auto.max_scroll, 15);
+        assert_eq!(auto.top, 15);
+        assert_eq!(auto.lines.first().map(String::as_str), Some("L16"));
+        assert!(auto.cursor_visible);
+        assert_eq!(auto.cursor_row, 4);
+        let top = layout_input(&text, cursor, 20, 5, Some(0));
+        assert_eq!(top.top, 0);
+        assert!(!top.cursor_visible);
+        assert_eq!(top.lines.first().map(String::as_str), Some("L1"));
+        let clamped = layout_input(&text, cursor, 20, 5, Some(999));
+        assert_eq!(clamped.top, 15);
+        // 光标在首行且手动滚动到中部时，视口仍按手动位置展示
+        let mid = layout_input(&text, 2, 20, 5, Some(8));
+        assert_eq!(mid.top, 8);
+        assert!(!mid.cursor_visible);
+        assert_eq!(mid.lines.first().map(String::as_str), Some("L9"));
+        // 长行软换行后总行数增加
+        let wrapped = layout_input(&"a".repeat(45), 45, 20, 5, None);
+        assert_eq!(wrapped.total_rows, 3);
+        assert_eq!(wrapped.visible_rows, 3);
+        assert!(wrapped.cursor_visible);
+    }
 
     #[test]
     fn command_popup_expands_right_and_scales_with_window() {

@@ -24,6 +24,7 @@ mod progress;
 pub use self::progress::ProgressInfo;
 mod history_delete;
 mod input_history;
+mod input_view;
 mod local_services;
 mod network;
 mod quick_config;
@@ -1312,6 +1313,14 @@ pub struct App {
 
     // 窗格焦点与历史输入/命令选择弹层
     pub pane_focus: PaneFocus,
+    // 输入框全屏、滚动与鼠标支持（Alt+Enter 切换全屏/复原）
+    pub input_fullscreen: bool,
+    pub input_scroll: usize,
+    pub input_scroll_manual: bool,
+    pub input_view_top: usize,
+    pub input_total_rows: usize,
+    pub input_visible_rows: usize,
+    pub input_scrollbar_drag: bool,
     pub input_history_selected: usize,
     pub input_history_scroll: usize,
     pub input_history_preview_scroll: usize,
@@ -1683,6 +1692,13 @@ impl App {
             rounds_selected: 0,
             rounds_scroll: 0,
             pane_focus: PaneFocus::Input,
+            input_fullscreen: false,
+            input_scroll: 0,
+            input_scroll_manual: false,
+            input_view_top: 0,
+            input_total_rows: 1,
+            input_visible_rows: 1,
+            input_scrollbar_drag: false,
             input_history_selected: 0,
             input_history_scroll: 0,
             input_history_preview_scroll: 0,
@@ -7780,6 +7796,115 @@ mod tests {
         let search = app.service_search.as_ref().unwrap();
         assert_eq!(search.error.as_deref(), Some("network down"));
         assert!(!search.searching);
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn input_fullscreen_alt_enter_scrollbar_and_mouse_support() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::layout::Rect;
+        let (mut app, root) = test_app();
+        app.editor.set_text("第一行\n第二行");
+        app.editor.cursor = 2;
+        // Alt+Enter 切换输入框全屏/复原，不再插入换行；文本与光标保持不变
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(app.input_fullscreen);
+        assert_eq!(app.editor.text, "第一行\n第二行");
+        assert_eq!(app.editor.cursor, 2);
+        assert_eq!(app.pane_focus, PaneFocus::Input);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(!app.input_fullscreen);
+        // Shift+Enter / Ctrl+J 仍插入换行（在光标位置插入）
+        let newlines = app.editor.text.matches(char::from(10)).count();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(app.editor.text.matches(char::from(10)).count(), newlines + 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.editor.text.matches(char::from(10)).count(), newlines + 2);
+        // 多行长文本 → 滚动条/鼠标状态
+        let long: String = (1..=40).map(|i| format!("第{i}行")).collect::<Vec<_>>().join("\n");
+        app.editor.set_text(long);
+        app.input_total_rows = 40;
+        app.input_visible_rows = 10;
+        app.input_view_top = 30;
+        app.input_scroll = 30;
+        app.input_scroll_manual = false;
+        app.ui_rects.input = Rect::new(0, 0, 40, 12);
+        app.pane_focus = PaneFocus::Input;
+        // 滚轮向上滚动 3 行，向下滚回
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.input_scroll_manual);
+        assert_eq!(app.input_scroll, 27);
+        assert_eq!(app.input_view_top, 27);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.input_scroll, 30);
+        // 点击滚动条顶部 → 跳到首行，并进入拖动状态
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 39,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.input_scrollbar_drag);
+        assert_eq!(app.input_scroll, 0);
+        assert_eq!(app.input_view_top, 0);
+        // 拖动滚动条到轨道底部 → 到最大滚动位置
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 39,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.input_scroll > 0 && app.input_scroll <= 30);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 39,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.input_scroll, 30);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 39,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.input_scrollbar_drag);
+        // 点击文本区恢复光标跟随并聚焦输入框
+        app.pane_focus = PaneFocus::Results;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.pane_focus, PaneFocus::Input);
+        assert!(!app.input_scroll_manual);
+        // 全屏下 PgUp/PgDn 滚动输入视口，且不被普通按键重置
+        app.input_fullscreen = true;
+        app.input_total_rows = 40;
+        app.input_visible_rows = 10;
+        app.input_view_top = 30;
+        app.input_scroll = 30;
+        app.input_scroll_manual = false;
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.input_scroll, 22);
+        assert!(app.input_scroll_manual);
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.input_scroll, 30);
+        // 输入字符时恢复自动跟随（下一次绘制重新以光标为准）
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(!app.input_scroll_manual);
+        app.input_fullscreen = false;
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

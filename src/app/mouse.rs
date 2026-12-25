@@ -19,7 +19,18 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.handle_mouse_scroll(mouse.column, mouse.row, true),
             MouseEventKind::ScrollDown => self.handle_mouse_scroll(mouse.column, mouse.row, false),
-            MouseEventKind::Down(MouseButton::Left) => self.handle_mouse_click(mouse.column, mouse.row),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.input_scrollbar_drag = false;
+                self.handle_mouse_click(mouse.column, mouse.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.input_scrollbar_drag {
+                    self.update_input_scroll_from_mouse(mouse.row);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.input_scrollbar_drag = false;
+            }
             _ => {}
         }
     }
@@ -48,6 +59,10 @@ impl App {
             return;
         }
         let rects = self.ui_rects;
+        if hit(rects.input, col, row) {
+            self.scroll_input_view(up, 3);
+            return;
+        }
         let step = 3usize;
         let apply = |value: &mut usize, max: Option<usize>| {
             if up {
@@ -76,6 +91,12 @@ impl App {
         let rects = self.ui_rects;
         if hit(rects.input, col, row) {
             self.pane_focus = PaneFocus::Input;
+            if self.input_scrollbar_at(col, row) {
+                self.input_scrollbar_drag = true;
+                self.update_input_scroll_from_mouse(row);
+            } else {
+                self.reset_input_scroll();
+            }
         } else if hit(rects.results, col, row) {
             self.pane_focus = PaneFocus::Results;
         } else if hit(rects.thinking, col, row) && self.show_reasoning {

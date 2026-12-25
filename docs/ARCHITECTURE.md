@@ -1,4 +1,4 @@
-# RMAT (RUST-MY-AI-TUI) 架构说明（v0.31.0）
+# RMAT (RUST-MY-AI-TUI) 架构说明（v0.32.0）
 
 ## 1. 设计目标
 
@@ -28,7 +28,8 @@ src/
 │   ├── perm.rs    权限弹层逻辑（预设、审批策略、工具类别、工作区）
 │   ├── session_ops.rs  重命名当前会话与导出聊天记录
 │   ├── project.rs      会话项目地址、项目分组与按项目筛选会话
-│   ├── mouse.rs        鼠标点击聚焦、滚轮滚动窗格与弹层
+│   ├── mouse.rs        鼠标点击聚焦、滚轮滚动窗格/输入框/弹层、输入框滚动条点击/拖动
+│   ├── input_view.rs   输入框全屏/复原（Alt+Enter）、视口滚动状态与鼠标滚动条映射
 │   ├── agent.rs        Agent 模式、编程助手命令与 MCP 状态/命令
 │   ├── context.rs      附件上传（/attach 与 Alt+→ 暂存区）、上下文用量估算与自动/手动上下文压缩（/compact、/autocompact）
 │   ├── catalog.rs     检测到的本地/在线模型清单、按模型参数覆盖与 token 用量汇总（F2 服务设置与旧面板共用）
@@ -248,7 +249,7 @@ src/
 
 - 终端查询应答：`TerminalPane::process` 在 `vt100` 解析输出后扫描本批次字节中的终端查询并由 `terminal_query_responses` 生成回复，通过 `send_bytes` 写回 PTY：`ESC[6n` → `ESC[row;colR`（crossterm/rtop 光标位置查询）、`ESC[?6n` → 私有 CPR、`ESC[5n` → `ESC[0n`、DA1 `ESC[c/`ESC[0c` → `ESC[?1;2c`、DA2 `ESC[>c/`ESC[>0c` → `ESC[>0;1;0c`、`ESC[18t` → `ESC[8;rows;colst`、Kitty 标志 `ESC[?u` → `ESC[?0u`、XTVERSION → RMAT。解决 rtop 等程序 “I/O error: cursor position could not be read” 及退出后 Shell 状态异常。
 - IME：`tui.rs` 不再 Push/Pop `KeyboardEnhancementFlags`（CSI u），恢复传统 UTF-8 输入通道，避免 foot 等终端在中文输入法模式下把 IME 提交编码为扩展序列/仅释放事件而丢失；`handle_editor_key` 对非 ASCII `KeyCode::Char(c)` 无论是否带 Ctrl/Alt/Shift 修饰都直接插入当前输入框或系统命令行（命令行保持焦点，主输入框自动切回 Input）。bracketed paste 仍启用；`handle_paste` 对命令行把换行转空格。
-- 鼠标捕获：`tui.rs` 启动时 `EnableBracketedPaste + EnableMouseCapture`，退出/失败清理时 `DisableMouseCapture` 后恢复；事件循环把 `Event::Mouse` 交给 `app::mouse::handle_mouse`。`UiRects`（results/thinking/tools/terminal/input/queue）在每帧 UI 绘制时登记；左键点击命中窗格/输入框切换 `PaneFocus`（终端聚焦自动展开，点击排队区打开 F10）；滚轮按指针命中的窗格滚动对应变量 ±3 行，弹层打开时按 `OverlayKind` 滚动 help/history_preview/picker/backend/projects/rounds/input_history_preview/commands 等字段。
+- 鼠标捕获：`tui.rs` 启动时 `EnableBracketedPaste + EnableMouseCapture`，退出/失败清理时 `DisableMouseCapture` 后恢复；事件循环把 `Event::Mouse` 交给 `app::mouse::handle_mouse`。`UiRects`（results/thinking/tools/terminal/input/queue）在每帧 UI 绘制时登记；左键点击命中窗格/输入框切换 `PaneFocus`（终端聚焦自动展开，点击排队区打开 F10；输入框滚动条区域点击/拖动滚动；点击输入文本区恢复光标跟随）；滚轮命中输入框时滚动输入视口（±3 行），否则按指针命中的窗格滚动对应变量 ±3 行，弹层打开时按 `OverlayKind` 滚动 help/history_preview/picker/backend/projects/rounds/input_history_preview/commands 等字段。
 
 ### 5.21 Agent 模式、编程助手与 MCP
 
@@ -278,13 +279,13 @@ src/
 - 工具暴露与系统提示：`local_tool_schemas()` 保持 6 个基础工具；新增 `local_network_tool_schemas()`（`web_search {query,max_results 1-10}`、`web_fetch {url,max_chars 500-40000}`）；`local_tools_with_mcp()` 仅当 `network_enabled` 时追加；`send_openai_like` 与 `context_usage()` 都追加 `local_network_prompt(network_enabled)` 以保持上下文估算与真实系统提示一致。
 - 联网门控（`network_tool_block_reason`）：关闭时不暴露 web 工具；即使模型历史/幻觉调用 web_search/web_fetch 也在审批前拒绝；拒绝网络类 MCP 与 HTTP/SSE MCP 服务器工具；`run_command` 通过 `command_requires_network` 启发式阻止常见联网命令（curl/wget/http/ssh/scp/git clone/fetch/pull/push/pip/npm/cargo install/apt/pacman/docker pull 等及含 http(s)/ftp/ws URL 的命令）；`process_next_local_tool` 与 `resolve_local_approval` 均复查，审批等待期间关闭联网后确认也会拒绝；网页工具仍为 Network 类别并走 F9 权限/审批。
 - 工具实现：`spawn_local_network_tool` 用 `tokio::spawn` + 共享 `reqwest::Client` 异步执行，结果经 `AppEvent::LocalToolDone` 走既有工具完成流程并写入工具面板；`web_fetch` 限制 http/https、20s 超时、最多 2 MiB 响应与最大字符数，HTML 去除 script/style/noscript/标签并解码实体转文本；`web_search` 依次尝试 DuckDuckGo HTML 与 Lite，解析 result__a/result-link 与 result__snippet/result-snippet、解码 uddg 跳转链接，最多 10 条，失败回退提示用 web_fetch；输出标注外部不可信数据。
-- 测试：`net::tests`（HTML 转文本/实体解码、DuckDuckGo 解析、URL scheme 校验、本地 HTTP web_fetch）、`network::tests`（stdin 密码验证成功/失败/空密码、联网命令识别、默认关闭+密码事件才开启+F9/命令开关+工具列表条件）；共 166 个单元测试；live 实测见 README。
+- 测试：`net::tests`（HTML 转文本/实体解码、DuckDuckGo 解析、URL scheme 校验、本地 HTTP web_fetch）、`network::tests`（stdin 密码验证成功/失败/空密码、联网命令识别、默认关闭+密码事件才开启+F9/命令开关+工具列表条件）；共 168 个单元测试；live 实测见 README。
 
 ### 5.22c 暂存附件列表面板（Alt+U）与按模型权限隔离（F9）
 
 - 暂存附件面板：新增 `OverlayKind::StagedAttachments`、`OverlayShortcut::StagedAttachments` 与 `App.staged_selected`；输入框焦点按 `Alt+U`（经 `overlay_shortcut_target` 也可再按关闭为开关）打开面板；`handle_staged_attachments_key` 支持 ↑↓/jk/Tab/Home/End 选择、`x/X/Delete/Backspace/d/D` 删除选中（`remove_selected_staged_attachment`）、`c/C` 清空全部（`clear_staged_attachments`）、Esc/Enter/q 关闭；仅操作 `pending_attachments` 暂存项，不删除磁盘文件；输入框标题在有待发送附件时显示 `· 附件 N · Alt+U 列表`；`draw_staged_attachments` 显示类型/名称/MIME/字节数/估算 token/路径，自动滚动并支持空列表提示；`/attach` 添加提示附带 Alt+U 指引。
 - F9 按模型隔离：Config 新增 `model_permissions`（BTreeMap；TOML 表 `[model_permissions."<active_model_key>"]`），F9/perm.rs 的预设、审批策略、类别开关、工作区编辑全部改为 `current_permissions_mut()`（首次修改复制全局 `[permissions]` 默认值）；`current_permissions()` 供 F9 渲染、`/status`、主界面摘要、`send_dsh`、并行 DSH 目标、多模型工作区构建、本地工具权限/审批与 DSH 审批事件使用；F9 弹层标题显示 `权限控制 · 当前模型专用 · 后端 · 模型` 及「仅当前模型生效」说明。切换模型/提供方后自动读取该模型独立权限；其他模型与全局默认保持不变；模型权限随 `persist_config` 保存并在 `Config::load` 规整。
-- 测试：`staged_attachments_panel_alt_u_lists_deletes_and_clears`、`f9_permissions_are_scoped_per_model_and_persisted`、更新后的 `permissions_overlay_cycles_presets_and_persists`；共 166 个单元测试；live 实测 Alt+U 面板列表/删除/清空且磁盘文件保留；F9 在 MockA 禁用写入只写入其 `model_permissions` 条目，切换 MockB 后显示并保留各自独立设置。
+- 测试：`staged_attachments_panel_alt_u_lists_deletes_and_clears`、`f9_permissions_are_scoped_per_model_and_persisted`、更新后的 `permissions_overlay_cycles_presets_and_persists`；共 168 个单元测试；live 实测 Alt+U 面板列表/删除/清空且磁盘文件保留；F9 在 MockA 禁用写入只写入其 `model_permissions` 条目，切换 MockB 后显示并保留各自独立设置。
 
 ### 5.23 多模型并行运行与模型状态面板
 
@@ -365,7 +366,7 @@ src/
 - 确认状态：`HistoryDeleteTarget::{Conversation{id,title,backend,project_path,remote_only}, Project{path,count}}` 与 `App.history_delete`；新增 `OverlayKind::HistoryDelete`，确认面板（`draw_history_delete`）显示目标、将删除文件范围与不可恢复提示，`Enter` 确认、`Esc/q/n` 取消返回来源弹层。F3 选中具体会话 `x`，F3 `X` 删除当前筛选/选中会话关联项目，项目选择器 `x/X` 删除选中项目；「新建会话」「全部项目」不可删除，正在生成/后台运行的会话或项目阻止删除。
 - 会话删除（`delete_conversation_local`）：`SessionStore::delete` 清理会话 JSON；`conversation_detail_path` 清理 `<项目>/.rmat/conversations/<id>/` 或全局 `conversations/<id>/`；移除 `model_workspace_links/model_spaces` 中相关引用；当前本地会话重置为同后端/模型/项目的空会话，当前 DSH 会话清除；DSH 会话加入持久化 tombstone（`deleted_remote_sessions.json`，`rebuild_history_entries` 过滤远端 DSH 会话），不删除 DSH 服务器历史。
 - 项目删除（`delete_project_local`）：枚举该项目所有本地会话并删除 JSON/全局明细、递归删除项目 `.rmat/` 整个目录（sessions/conversations/exports）、`SessionStore::unregister_project` 清除 `projects.json` 登记；清理工作区/模型引用、DSH 本地缓存并 tombstone 同 cwd/会话；清除当前项目地址与筛选、重置当前会话；保留项目源码和 `.rmat` 之外文件。所有文件错误汇总到 toast。
-- 测试：`f3_x_deletes_selected_conversation_local_files_after_confirm`、`project_x_deletes_project_rmat_and_keeps_source`；共 166 个单元测试；live 实测 F3 x 确认删除及项目选择器 x 删除 .rmat 且保留源码与清空 projects.json。
+- 测试：`f3_x_deletes_selected_conversation_local_files_after_confirm`、`project_x_deletes_project_rmat_and_keeps_source`；共 168 个单元测试；live 实测 F3 x 确认删除及项目选择器 x 删除 .rmat 且保留源码与清空 projects.json。
 
 ### 5.27i F1–F10 功能键分类整理（v0.28 旧版；v0.29 已重构为下方 5.33 的 F1–F12 体系）
 
@@ -425,7 +426,7 @@ src/
 - 本地/后台/并行模型生成：`active_local_progress` / `active_dsh_progress` / `model_run_progress_value` 计算：目标 token 取本会话已完成助手消息历史平均 completion（最多最近 8 条，≥32），否则 `max_tokens.clamp(96,512)`；当前 completion 优先 stats.completion_tokens，否则 `estimate_tokens(content+reasoning)`；tok/s 取 stats 或按已用时间估算；`token_progress` 计算百分比（0.02–0.95，接近/超过目标标「接近完成」并给安全 ETA）与剩余 token/tok/s 的 ETA（最小约 0.8s）。
 - DSH 回合：`active_dsh_progress` 依据 `approval_queue` / `run_state.pending_input` / 工具 WaitingApproval 显示「等待审批/输入」（无 ETA）；运行中工具显示「调用工具 i/n」与完成比例，ETA 用本会话已完成工具平均耗时（最多 8 个）减去当前工具已用；否则用本会话已完成助手平均 elapsed_ms 估算回合进度与剩余（超过平均标「接近完成」并给 ~1.2s 安全 ETA）；无历史则仅显示已用与阶段。
 - UI 集成：主界面待输出助手消息插入 `[████░░░░] 进度条 + summary`（`message_progress`）；思考窗格标题附 `active_progress().compact()`；顶部模型状态面板（`models.rs`）与模型状态右侧模型列表（`model_progress_for_key`）为运行中模型附 `compact()`；工具面板 `build_tool_lines` 用已完成工具平均耗时计算运行中工具的进度与「预计 ~ / 即将完成」；输入框标题显示录音/转写计时 `VoiceState.started_at` / `processing_started_at`；`active_progress_entries` 汇总活动/后台工作区/并行任务/语音转写进度。
-- 测试：`local_progress_uses_history_average_and_streaming_tokens`、`dsh_progress_handles_average_and_tool_stages`、`model_run_progress_reports_tokens_and_eta`、`releasing_alt_or_left_stops_recording` 及历史过滤断言；共 166 个单元测试。
+- 测试：`local_progress_uses_history_average_and_streaming_tokens`、`dsh_progress_handles_average_and_tool_stages`、`model_run_progress_reports_tokens_and_eta`、`releasing_alt_or_left_stops_recording` 及历史过滤断言；共 168 个单元测试。
 
 ### 5.34 F2 服务设置统一面板（v0.31.0）
 
@@ -437,6 +438,14 @@ src/
 - **模型设置与详细信息（层级 3）**：服务面板模型行 Enter 进入 `ServicesLevel::Model`（`services_model` 保存当前模型快照并随事件/探测刷新）。`model_panel_rows` 按后端生成：切换/激活模型；本地服务启动/停止/重启/检测；在线服务测试/重连/刷新账号余额；本地/在线提供方 8 项模型参数（温度/top_p/最大输出/上下文预算/top_k/推理强度/思考预算/自动参数标记；走 `model_params_for_key_mut` 并持久化，D 恢复继承全局）；DSH 推理强度/思考档位（读取 `dsh_catalog` 模型 efforts，按当前激活模型持久化 config.dsh.model 并通知活动 DSH 会话切换）；权限与审批 7 行（读取/权限预设、审批方式、写入/编辑文件、命令执行、网络访问、其他工具、工作区范围；复用 `perm.rs` `adjust_permission_row`/`selected_permissions_mut`/`permissions_editor`，实时保存 [model_permissions]）；历史会话/项目入口（复用 `open_history_overlay`，打开旧双栏历史/项目/删除面板）；刷新用量余额；本地模型更换模型（M，复用 `LocalModelPicker` 并返回服务设置）；本地联网开关 N（`toggle_local_network_from_ui`）。下方固定显示 `model_info_lines`：运行/激活/可用状态、模型键/端点、Token 总量/输入/输出/缓存读/缓存写、参与会话数、余额、推理强度、权限摘要与逐项读写/命令/网络/工具/审批、工作区范围、当前项目、本地联网开关、模型路径（匹配硬盘扫描模型或回退服务 model_dir/端点）与参数模式。←→ 小步调整参数/权限（Ctrl+←→ 大步），Enter 执行/编辑/切换，H 历史，M 更换模型，R 刷新，Esc 返回服务。
 - **事件与状态同步**：on_tick 在 Services 打开时每 24 tick 刷新服务/模型快照、每 72 tick 探测提供方与 Strata、每 5 秒扫描硬盘模型；`ProvidersDiscovered/StrataProbed/StrataInit/StrataOpDone/LocalServiceOpDone/LocalDiskModelsScanned` 刷新服务状态/模型快照/候选；`ServiceModelSearchResults` 更新在线搜索结果；`LocalServiceDownloadDone` 提示并重扫；模型激活使用 `services_activate_model`（Strata/提供方/DSH，切换后端/工作区/历史并保持服务设置弹层）。快捷键/帮助/侧栏标题/底栏标签/旧面板标题/命令说明/README/架构文档同步更新；侧栏底栏 F2 显示 服务设置（英文 Services），标签宽度 8、总宽 26。
 - **测试**：`f2_service_settings_local_and_online_flows_settings_and_details`（本地服务配置/模型自动发现/模型设置参数权限工作区持久化/信息详情/模型更换/在线提供方配置编辑/在线模型激活/DSH 连接设置与登录返回/硬盘模型入口）、`f2_local_service_panel_start_stop_and_disk_rescan`、`f2_dsh_model_reasoning_effort_and_model_details`、`f2_shortcut_migration_and_sidebar_label`，并更新 F12/快捷键/本地服务字段数测试；live tmux 实测见 README。
+
+### 5.35 输入框全屏、滚动条与鼠标支持（v0.32.0）
+
+- **状态与快捷键**：App 新增 `input_fullscreen`、`input_scroll`、`input_scroll_manual`、`input_view_top`、`input_total_rows`、`input_visible_rows`、`input_scrollbar_drag`；新增 `app/input_view.rs`（`toggle_input_fullscreen/reset_input_scroll/scroll_input_view/update_input_scroll_from_mouse/input_scrollbar_at`）。主界面 `handle_editor_key` 最前处理 `Alt+Enter`：切换输入框全屏/复原、聚焦输入框、清空手动滚动状态并提示；不再插入换行（换行仍为 Shift+Enter / Ctrl+J；弹层编辑器内 Alt+Enter 行为不变）。全屏/复原保留文本、光标、生成/排队/附件/语音状态。
+- **全屏渲染**：`ui::draw_inner` 在无弹层且 `input_fullscreen` 时调用 `draw_fullscreen_input`：输入框铺满整个终端（隐藏侧栏/头部/模型状态/对话/右列/排队区），底部保留 1 行状态栏（提示 Alt+Enter 恢复、滚轮/PgUp/PgDn 滚动、发送/换行/命令帮助）并可显示 toast；`ui_rects` 仅登记 input 区域；命令菜单仍在全屏输入框内显示；弹层打开时背景回到普通布局，弹层关闭后继续保持全屏。
+- **输入布局与滚动条**：`layout_input` 接收 `manual_top: Option<usize>` 并返回 `lines/total_rows/visible_rows/top/max_scroll/cursor_row/cursor_col/cursor_visible`。默认自动顶部跟随光标；手动滚动时使用 `input_scroll` 并允许光标在视口外隐藏；普通按键/粘贴/历史文本写入重置手动滚动。普通/全屏输入框在 `max_scroll > 0` 时于右侧边框调用 `draw_scrollbar_bg` 绘制轨道/滑块（背景 p.panel），标题显示行范围 `行 x-y/总行数`；`draw_input` 更新 App 的视口字段。
+- **鼠标与键盘滚动**：`handle_mouse` 新增 Drag/Up 处理；滚轮命中输入框调用 `scroll_input_view(up, 3)`；左键点击输入框文本区聚焦并恢复光标跟随，点击/拖动右侧滚动条（`input_scrollbar_at`）按轨道位置映射顶部行（`update_input_scroll_from_mouse`）并保持拖动状态；全屏且输入框聚焦时 `PgUp/PgDn` 滚动输入视口 ±8 行（普通模式仍滚动对话窗格）；普通输入框同样显示滚动条并支持滚轮/点击/拖动。
+- **测试与同步**：`input_fullscreen_alt_enter_scrollbar_and_mouse_support`、`layout_input_scrolls_and_tracks_cursor_visibility`；live tmux 验证 60 行输入全屏标题行范围、右侧滚动条滑块、PgUp 视口移动、SGR 鼠标滚轮上滚与 Alt+Enter 复原；帮助/状态栏/欢迎页/README/架构文档同步更新。
 
 ## 6. 渲染：左右分栏 + 排队区 + 监控侧栏
 
@@ -460,6 +469,6 @@ src/
 
 ## 8. 测试策略
 
-- **166 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点与快捷键开关（含 Alt+4 开关系统命令行）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障/本地联网密码验证与默认关闭校验/web_search/web_fetch 解析抓取与网络命令识别/Alt+U 暂存附件面板列表/删除/清空/F9 按模型隔离权限与持久化/命令菜单铺满与窗口缩放几何/历史按当前模型隔离并随模型/会话切换跟随/输入历史与有效命令按模型+会话分范围及 DSH new 占位迁移/DeepSeek 账号授权后检测（凭据/资料/可路由账号模型）与仅检测通过显示已登录/F1-F12 新快捷键映射与动态分发（F2 当前模型+项目历史、F3 全模型用量/余额、F4 全模型选择、F5 全模型权限实时生效、F6 控制台按模型独立参数实时生效、F7–F11 空绑定、F12 语言/主题/插件/快捷键去重/滚动开关设置持久化）/F1-F10 分类导航（F2 本地/在线分组与去重、F5 全部模型跨后端切换与档位、F7 参数分区顺序、F6 重复 U 移除、快捷键映射）、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
+- **168 个单元测试**：工具函数（折行/截断/标题/金额/token/系统监控解析）、输入编辑器/逻辑行光标/历史保留、配置路径迁移、配置/凭据/Provider/Permissions 序列化与解析、ModelParams clamp、硬件档位与合并、SSE 解析/跨分片 UTF-8、请求体参数、DSH 信封/事件/用量/钱包/目录/权限目录/会话权限投影、提供方模型合并与余额、上下文预算裁剪、权限工具分类与范围、导出格式/路径/0600 权限、$events mux/waterfall 解析、队列管理/暂停/自动续跑/审批弹窗/补充要求/自动策略/权限弹层持久化/重命名/退出确认（快捷键禁用、运行中确认、停止模型与直接退出、DSH 等待事件）、项目地址设置/新建继承/项目分组与筛选、DSH tool/call＋tool/result 合并、思考历史对话折叠/定位高亮/重置、需求提交时间/实时耗时/旧会话推导、启动恢复/项目目录会话存储迁移/项目导出限制、窗格焦点与快捷键开关（含 Alt+4 开关系统命令行）/多模型独立工作区并发切换与后台完成路由/历史输入记录与历史有效命令分离过滤/语音 Alt+← 按下/松开结束/进度与 ETA 估算/后台历史同步、真实 PTY Shell 执行/状态持久/中文输入/退出事件、队列 b 光标绑定移动、旧 .mt 项目目录迁移、本地模型工具调用解析/项目真实路径规整/本地工具读写编辑与越界拒绝/本地工具审批落盘、MCP 工具/结果/JSON-RPC 解析与禁用服务器过滤/Agent 模式与 MCP 命名/中文 IME 输入/鼠标点击与滚轮、附件识别与多模态 content parts/上下文用量估算/上下文压缩摘要与预算保障/本地联网密码验证与默认关闭校验/web_search/web_fetch 解析抓取与网络命令识别/Alt+U 暂存附件面板列表/删除/清空/F9 按模型隔离权限与持久化/命令菜单铺满与窗口缩放几何/历史按当前模型隔离并随模型/会话切换跟随/输入历史与有效命令按模型+会话分范围及 DSH new 占位迁移/DeepSeek 账号授权后检测（凭据/资料/可路由账号模型）与仅检测通过显示已登录/F1-F12 新快捷键映射与动态分发（F2 当前模型+项目历史、F3 全模型用量/余额、F4 全模型选择、F5 全模型权限实时生效、F6 控制台按模型独立参数实时生效、F7–F11 空绑定、F12 语言/主题/插件/快捷键去重/滚动开关设置持久化）/F1-F10 分类导航（F2 本地/在线分组与去重、F5 全部模型跨后端切换与档位、F7 参数分区顺序、F6 重复 U 移除、快捷键映射）、多模型状态/并行流式 token 与完成写入/无连接跳过、项目对话明细文件夹与逐轮清理/思考工具选择与详情/Alt+1..4 与自定义快捷键、排队快捷面板/输入框方向键/历史有效输入与最近命令/语音输入/上传面板/命令与路径 TAB 补全/Shift+数字取消、App 调参/多提供方会话隔离/历史条目/命令菜单。
 - **8 个集成测试**（进程内 HTTP Mock）：本地 SSE/参数/探测/鉴权；DSH Basic Auth/握手/列表/错误认证；DSH 回合轮询与 cancel；DSH 账号资料与钱包；提供方探测与余额；stream_options 重试；`$events/result` 使用事件流 Cookie 回传；假 strata CLI 控制面。
 - **实时联调**：Rust demo mock（rmat-demo）、本机 DSH Web + 可控工具调用 Mock（触发 write 工具的沙箱拒绝 → 升级审批 → 确认/拒绝/补充要求/自动批准/类别拒绝），验证审批事件流与队列叠加；tmux 抓屏验证监控侧栏、排队固定区、F9/F10、Alt 队列快捷键、保存/重命名、DSH 导出与 120×30 小窗口；多模型并发实测（两个在线提供方同时流式运行、Ctrl+Tab/Alt+./Alt+, 切换后项目/会话/记录独立、后台完成写回、模型状态右侧模型列表运行状态、F8 侧栏底栏网格对齐、Alt+4 系统命令行开关）；凭据加密迁移实测（旧明文配置启动后自动变为 rmat-enc:v1 密文且无明文残留）；进度/ETA 实测（慢速流式模型运行中显示进度条、已用、预计 ~Xs 与 tok/s；松开 Alt 结束录音由单元测试与终端按键释放协议接入验证）；历史面板仅展示过滤后的输入记录/有效命令。`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 全绿。

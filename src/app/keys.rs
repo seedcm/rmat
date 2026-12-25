@@ -280,6 +280,7 @@ impl App {
             return;
         }
         self.pane_focus = PaneFocus::Input;
+        self.reset_input_scroll();
         self.editor.insert_str(text);
         self.menu_selected = 0;
     }
@@ -289,6 +290,18 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         const PANE_SCROLL_STEP: usize = 3;
+        // Alt+Enter：切换输入框全屏 / 复原（不插入换行）。
+        if alt && !ctrl && !shift && key.code == KeyCode::Enter {
+            self.toggle_input_fullscreen();
+            return;
+        }
+        let fullscreen_input_scroll = self.input_fullscreen
+            && self.pane_focus == PaneFocus::Input
+            && !ctrl
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+        if !fullscreen_input_scroll {
+            self.reset_input_scroll();
+        }
         // Alt+`：打开排队需求快捷面板（展示全部排队项，Enter 选择取消/插队/后排）
         if alt && !ctrl && matches!(key.code, KeyCode::Char('`')) {
             self.open_queue_picker_overlay();
@@ -498,10 +511,10 @@ impl App {
         }
         match key.code {
             KeyCode::Enter => {
-                if shift || alt {
+                if shift {
                     self.editor.insert_newline();
                     self.menu_selected = 0;
-                } else {
+                } else if !alt {
                     self.handle_enter();
                 }
             }
@@ -587,14 +600,18 @@ impl App {
             KeyCode::Up => self.handle_editor_up(),
             KeyCode::Down => self.handle_editor_down(),
             KeyCode::PageUp => {
-                if ctrl {
+                if self.input_fullscreen && self.pane_focus == PaneFocus::Input && !ctrl {
+                    self.scroll_input_view(true, 8);
+                } else if ctrl {
                     self.think_scroll = self.think_scroll.saturating_add(10).min(1_000_000);
                 } else {
                     self.scroll_up(10);
                 }
             }
             KeyCode::PageDown => {
-                if ctrl {
+                if self.input_fullscreen && self.pane_focus == PaneFocus::Input && !ctrl {
+                    self.scroll_input_view(false, 8);
+                } else if ctrl {
                     self.think_scroll = self.think_scroll.saturating_sub(10);
                 } else {
                     self.scroll_down(10);
@@ -1063,6 +1080,7 @@ impl App {
                 self.overlay = None;
                 self.pane_focus = PaneFocus::Input;
                 self.editor.set_text(cmd);
+                self.reset_input_scroll();
                 self.menu_selected = 0;
                 self.handle_enter();
             }
@@ -1305,6 +1323,7 @@ impl App {
                     self.history_entry_at(self.input_history_selected).map(ToString::to_string)
                 {
                     self.editor.set_text(text);
+                    self.reset_input_scroll();
                     self.menu_selected = 0;
                     self.overlay = None;
                     self.pane_focus = PaneFocus::Input;
